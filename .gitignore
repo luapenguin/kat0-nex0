@@ -1,5 +1,31 @@
-# Object file
-*.o
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
 
-# Ada Library Information
-*.ali
+# Local SQLite databases and WAL files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Temporary Python PoC environments (if used locally)
+.venv/
+__pycache__/
+*.pyc
+
+# Logs and traces
+*.log
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+*~
+*.swp
