@@ -16,7 +16,7 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 
 | Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v3`), *append-only* history, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
+| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v5`, `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
 | **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nex0`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
 | **Context Optimization Engine** | Reduces handoff token overhead via incremental checkpoints, `blake3` deduplication, SQLite FTS5 selective retrieval, `payload_ref` spilling, progressive MCP discovery, and a local 512-token LLMLingua-2 token-classification pipeline with verbatim span shielding (`VerbatimShield`), automatic uncompressed fallback, and disaggregated `token_metrics` strictly separated from runtime-reported usage. |
 | **Workspace Permission Manager** | Authorizes the project directory once (per session or persistent/revocable grant) via ACP `session/request_permission`, enforces descriptor-based `cap-std` filesystem confinement and bidirectional Codex/Antigravity approval mediation, blocks `sudo`, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. |
@@ -74,6 +74,14 @@ kat0-nex0 context bench-retrieval
 ```
 
 Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/kat0-nex0/kat0-nex0.db` with owner-only Unix permissions (`0700` / `0600`).
+
+### Verifying the active runtime and model
+
+Rather than asking the LLM to self-report its identity, `kat0-nex0` verifies model selection at the protocol boundary:
+
+- **In Zed:** when starting a session or switching `(runtime, model, reasoning)`, `kat0-nex0` emits a concise, runtime-confirmed thought banner (`[kat0-nex0] active: <runtime> · <model> (confirmed by runtime)` or `[kat0-nex0] handoff: ...`), controlled by `session.announce_active_model` (default `true`) and never written into `session_events`.
+- **In the CLI:** `kat0-nex0 session show <session_id>` displays `@ <runtime>/<model>` for every persisted event and token-metric row (falling back to `@ <runtime>` on legacy pre-v5 rows).
+- **On the wire:** launch with `kat0-nex0 --trace-wire acp` to inspect secret-redacted JSON-RPC exchanges (`session/set_config_option`, `turn/start`, `session/prompt`) directly.
 
 ## Verification
 
