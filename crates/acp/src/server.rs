@@ -421,6 +421,7 @@ impl AcpServer {
 
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
             mcp_mgr.bind_workspace(Some(cwd.clone())).await;
+            mcp_mgr.bind_session(Some(session_id.clone())).await;
         }
 
         {
@@ -506,6 +507,11 @@ impl AcpServer {
             .list_runtime_sessions(session_id.clone())
             .await
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+        if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
+            mcp_mgr.bind_workspace(Some(cwd.clone())).await;
+            mcp_mgr.bind_session(Some(session_id.clone())).await;
+        }
 
         let catalog = self.ensure_catalog().await;
         let config_options = {
@@ -888,6 +894,7 @@ async fn execute_reserved_prompt(
     // Bind local MCP manager to the active session workspace and turn attribution.
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
         mcp_mgr.bind_workspace(Some(cwd.clone())).await;
+        mcp_mgr.bind_session(Some(session_id.clone())).await;
     }
     {
         let mut attr = state.active_turn_attribution.write().await;
@@ -1648,7 +1655,12 @@ async fn build_handoff_if_needed(
     let retrieved_events = if state.config.context.retrieval.enabled && min_confirmed > 0 {
         state
             .store
-            .search_events(session_id.clone(), prompt_text.to_owned(), 5)
+            .search_events(
+                session_id.clone(),
+                prompt_text.to_owned(),
+                5,
+                Some(EventId(min_confirmed)),
+            )
             .await
             .unwrap_or_default()
             .into_iter()

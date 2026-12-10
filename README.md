@@ -68,8 +68,9 @@ kat0-nex0 workspace trust /path/to/repo
 kat0-nex0 workspace revoke /path/to/repo
 kat0-nex0 workspace audit --workspace /path/to/repo
 
-# Run the reproducible multilingual Context Optimization benchmark
+# Run the reproducible multilingual Context Optimization and Retrieval benchmarks
 kat0-nex0 context bench --iterations 10
+kat0-nex0 context bench-retrieval
 ```
 
 Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/kat0-nex0/kat0-nex0.db` with owner-only Unix permissions (`0700` / `0600`).

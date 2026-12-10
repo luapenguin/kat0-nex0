@@ -1,1 +1,1 @@
-0c74e8d8efb4210fcb882ecf6b1a41fbc7b124a51cc3566e2eeb47a10a99470a  target/release/kat0-nex0
+72772e042a21c5b64a75cf476874daba01eebe97817c5c7fd680e9d5bd5895ba  target/release/kat0-nex0

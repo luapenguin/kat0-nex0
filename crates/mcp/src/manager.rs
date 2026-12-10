@@ -16,6 +16,7 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{McpServerInjection, validate_local_http_url};
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::session::SessionId;
 use kat0_nex0_store::AsyncSqliteStore;
 use tokio::sync::Mutex;
 
@@ -332,6 +333,15 @@ impl LocalMcpManager {
                 .service()
                 .set_workspace_root(workspace_root.clone())
                 .await;
+        }
+    }
+
+    /// Binds all active local broker instances to `session_id` to scope built-in
+    /// read-only `session_recall` and `resolve_payload_ref` tool calls.
+    pub async fn bind_session(&self, session_id: Option<SessionId>) {
+        let brokers = self.brokers.lock().await;
+        for broker in brokers.iter() {
+            broker.service().set_session_id(session_id.clone()).await;
         }
     }
 

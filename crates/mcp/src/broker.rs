@@ -29,6 +29,7 @@ use kat0_nex0_core::mcp::{McpToolDescriptor, McpToolGrant, format_untrusted_mcp_
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
+use kat0_nex0_core::session::{ContentHash, SessionId};
 use kat0_nex0_store::AsyncSqliteStore;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -48,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::ToolRegistry;
 use crate::{
     BrokerBindTarget, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
-    PROGRESSIVE_SEARCH_TOOL,
+    PROGRESSIVE_SEARCH_TOOL, RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL,
 };
 
 /// Environment variable name used solely for passing the ephemeral per-session
@@ -198,6 +199,7 @@ pub struct McpBrokerService {
     redactor: Arc<RwLock<SecretRedactor>>,
     store: Option<AsyncSqliteStore>,
     workspace_root: Arc<RwLock<Option<CanonicalWorkspaceRoot>>>,
+    session_id: Arc<RwLock<Option<SessionId>>>,
     prompter: Arc<dyn McpPermissionPrompter>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
@@ -232,6 +234,7 @@ impl McpBrokerService {
             redactor: Arc::new(RwLock::new(redactor)),
             store,
             workspace_root: Arc::new(RwLock::new(workspace_root)),
+            session_id: Arc::new(RwLock::new(None)),
             prompter,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
@@ -243,6 +246,13 @@ impl McpBrokerService {
     pub async fn set_workspace_root(&self, root: Option<CanonicalWorkspaceRoot>) {
         let mut guard = self.workspace_root.write().await;
         *guard = root;
+    }
+
+    /// Updates the active logical [`SessionId`] scoping built-in read-only
+    /// `session_recall` and `resolve_payload_ref` tool invocations.
+    pub async fn set_session_id(&self, session_id: Option<SessionId>) {
+        let mut guard = self.session_id.write().await;
+        *guard = session_id;
     }
 
     /// Immediately revokes this broker service instance so all subsequent tool
@@ -506,6 +516,25 @@ impl McpBrokerService {
             ));
         };
 
+        if self.store.is_some()
+            && let Some(builtin) = build_builtin_session_tools()
+                .into_iter()
+                .find(|t| t.name.as_ref() == name)
+        {
+            let body = serde_json::to_string_pretty(&json!({
+                "name": builtin.name,
+                "server": "kat0-nex0",
+                "description": builtin.description,
+                "input_schema": *builtin.input_schema,
+                "sensitive": false,
+                "external_resource": false,
+            }))
+            .unwrap_or_else(|_| "{}".to_owned());
+            return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text(body),
+            ])));
+        }
+
         let Some(tool) = self.registry.describe(name).await else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(format!("unknown local MCP tool '{name}'")),
@@ -555,7 +584,236 @@ impl McpBrokerService {
                 ));
             }
         };
+        if target_name == SESSION_RECALL_TOOL {
+            return self.handle_session_recall(inner_args).await;
+        }
+        if target_name == RESOLVE_PAYLOAD_REF_TOOL {
+            return self.handle_resolve_payload_ref(inner_args).await;
+        }
         self.execute_target_tool(target_name, inner_args).await
+    }
+
+    async fn handle_session_recall(
+        &self,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "MCP access has been centrally revoked for this session; tool call denied.",
+                ),
+            ])));
+        }
+
+        let Some(store) = &self.store else {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("session_recall unavailable: no local session store attached."),
+            ])));
+        };
+        let Some(session_id) = self.session_id.read().await.clone() else {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("session_recall denied: no active session bound to broker."),
+            ])));
+        };
+
+        let Some(query) = arguments
+            .as_ref()
+            .and_then(|m| m.get("query"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ErrorData::invalid_params(
+                "missing required non-empty string parameter 'query'",
+                None,
+            ));
+        };
+        let bounded_query = truncate_utf8(query, 1024).to_owned();
+        let limit = arguments
+            .as_ref()
+            .and_then(|m| m.get("limit"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(5)
+            .clamp(1, 10);
+
+        let events = match store
+            .search_events(session_id.clone(), bounded_query, limit, None)
+            .await
+        {
+            Ok(ev) => ev,
+            Err(err) => {
+                let redacted = self
+                    .redact_str(&format!("session_recall query error: {err}"))
+                    .await;
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(redacted),
+                ])));
+            }
+        };
+
+        let mut items = Vec::with_capacity(events.len());
+        for ev in events {
+            let safe_content = self.redact_str(&ev.content).await;
+            items.push(json!({
+                "event_id": ev.event_id.0,
+                "kind": ev.kind.as_str(),
+                "criticality": ev.criticality.as_str(),
+                "runtime_id": ev.runtime_id.as_str(),
+                "created_at_ms": ev.created_at_ms,
+                "content": safe_content,
+            }));
+        }
+
+        let raw_json = serde_json::to_string_pretty(&json!({
+            "session_id": session_id.as_str(),
+            "match_count": items.len(),
+            "events": items,
+        }))
+        .unwrap_or_else(|_| "{\"events\":[]}".to_owned());
+
+        let max_bytes = self.config.limits.max_tool_output_bytes;
+        let bounded = if raw_json.len() > max_bytes {
+            let truncated = truncate_utf8(&raw_json, max_bytes);
+            format!("{truncated}\n[truncated to {max_bytes} bytes by kat0-nex0 payload limits]")
+        } else {
+            raw_json
+        };
+
+        let framed = format_untrusted_mcp_output("kat0-nex0", SESSION_RECALL_TOOL, &bounded);
+        Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+            ContentBlock::text(framed),
+        ])))
+    }
+
+    async fn handle_resolve_payload_ref(
+        &self,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "MCP access has been centrally revoked for this session; tool call denied.",
+                ),
+            ])));
+        }
+
+        let Some(store) = &self.store else {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "resolve_payload_ref unavailable: no local session store attached.",
+                ),
+            ])));
+        };
+        let Some(session_id) = self.session_id.read().await.clone() else {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "resolve_payload_ref denied: no active session bound to broker.",
+                ),
+            ])));
+        };
+
+        let Some(raw_hash) = arguments
+            .as_ref()
+            .and_then(|m| m.get("blob_hash"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ErrorData::invalid_params(
+                "missing required non-empty string parameter 'blob_hash'",
+                None,
+            ));
+        };
+        let stripped = raw_hash.strip_prefix("payload_ref:").unwrap_or(raw_hash);
+        let hash = match ContentHash::from_hex(stripped) {
+            Ok(h) => h,
+            Err(err) => {
+                return Err(ErrorData::invalid_params(
+                    format!("invalid 'blob_hash': {err}"),
+                    None,
+                ));
+            }
+        };
+
+        // Strict per-session isolation: refuse blobs not referenced by the active session.
+        let allowed = match store
+            .session_references_blob(session_id.clone(), hash.clone())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let redacted = self
+                    .redact_str(&format!("resolve_payload_ref authorization error: {err}"))
+                    .await;
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(redacted),
+                ])));
+            }
+        };
+        if !allowed {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(format!(
+                    "access denied: payload_ref '{}' is not referenced by the active session",
+                    hash.as_str()
+                )),
+            ])));
+        }
+
+        let blob = match store.get_payload_blob(hash.clone()).await {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(format!(
+                        "payload_ref '{}' not found in local store",
+                        hash.as_str()
+                    )),
+                ])));
+            }
+            Err(err) => {
+                let redacted = self
+                    .redact_str(&format!("resolve_payload_ref read error: {err}"))
+                    .await;
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(redacted),
+                ])));
+            }
+        };
+
+        let raw_text = String::from_utf8_lossy(&blob.content_bytes);
+        let redacted_content = self.redact_str(&raw_text).await;
+        let limit_cap = self.config.limits.max_tool_output_bytes.max(1);
+        let requested_max = arguments
+            .as_ref()
+            .and_then(|m| m.get("max_bytes"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(limit_cap)
+            .clamp(1, limit_cap);
+        let offset = arguments
+            .as_ref()
+            .and_then(|m| m.get("offset"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+
+        let (slice, start_byte, end_byte) =
+            slice_utf8_window(&redacted_content, offset, requested_max);
+        let has_more = end_byte < redacted_content.len();
+        let body = format!(
+            "payload_ref:{} total_bytes={} slice={}..{} has_more={}\n{}",
+            hash.as_str(),
+            redacted_content.len(),
+            start_byte,
+            end_byte,
+            has_more,
+            slice
+        );
+        let bounded = truncate_utf8(&body, limit_cap.saturating_add(256));
+        let framed = format_untrusted_mcp_output("kat0-nex0", RESOLVE_PAYLOAD_REF_TOOL, bounded);
+        Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+            ContentBlock::text(framed),
+        ])))
     }
 }
 
@@ -576,7 +834,7 @@ impl ServerHandler for McpBrokerService {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = match self.config.discovery_mode {
+        let mut tools = match self.config.discovery_mode {
             McpDiscoveryMode::Progressive => build_progressive_tools(),
             McpDiscoveryMode::Direct => self
                 .registry
@@ -586,6 +844,9 @@ impl ServerHandler for McpBrokerService {
                 .map(descriptor_to_rmcp_tool)
                 .collect(),
         };
+        if self.store.is_some() {
+            tools.extend(build_builtin_session_tools());
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -595,6 +856,12 @@ impl ServerHandler for McpBrokerService {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
+        if name == SESSION_RECALL_TOOL {
+            return self.handle_session_recall(request.arguments).await;
+        }
+        if name == RESOLVE_PAYLOAD_REF_TOOL {
+            return self.handle_resolve_payload_ref(request.arguments).await;
+        }
         match self.config.discovery_mode {
             McpDiscoveryMode::Progressive => match name {
                 PROGRESSIVE_SEARCH_TOOL => self.handle_progressive_search(request.arguments).await,
@@ -604,7 +871,7 @@ impl ServerHandler for McpBrokerService {
                 PROGRESSIVE_CALL_TOOL => self.handle_progressive_call(request.arguments).await,
                 other => Err(ErrorData::invalid_params(
                     format!(
-                        "progressive discovery mode only exposes {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, and {PROGRESSIVE_CALL_TOOL} (got '{other}')"
+                        "progressive discovery mode only exposes {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}, {SESSION_RECALL_TOOL}, and {RESOLVE_PAYLOAD_REF_TOOL} (got '{other}')"
                     ),
                     None,
                 )),
@@ -881,6 +1148,40 @@ fn build_progressive_tools() -> Vec<Tool> {
     ]
 }
 
+fn build_builtin_session_tools() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            Cow::Borrowed(SESSION_RECALL_TOOL),
+            Cow::Borrowed(
+                "Search prior events in the active logical session using local SQLite FTS5 full-text search (read-only, strictly scoped to the current session).",
+            ),
+            Arc::new(json_object(json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (supports file paths, error codes, identifiers, English/Spanish terms)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Maximum number of matching session events to return (default 5)" }
+                }
+            }))),
+        ),
+        Tool::new(
+            Cow::Borrowed(RESOLVE_PAYLOAD_REF_TOOL),
+            Cow::Borrowed(
+                "Resolve a redacted spilled payload_ref:<hash> referenced by the active logical session (read-only, bounded, strictly scoped to the current session).",
+            ),
+            Arc::new(json_object(json!({
+                "type": "object",
+                "required": ["blob_hash"],
+                "properties": {
+                    "blob_hash": { "type": "string", "description": "64-char BLAKE3 hex hash (or 'payload_ref:<hex>') from the active session" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Optional UTF-8 byte offset for pagination (default 0)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Optional maximum byte slice to return (capped by payload limits)" }
+                }
+            }))),
+        ),
+    ]
+}
+
 fn descriptor_to_rmcp_tool(desc: McpToolDescriptor) -> Tool {
     let schema = match desc.input_schema {
         Value::Object(obj) => obj,
@@ -909,6 +1210,20 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &input[..end]
+}
+
+fn slice_utf8_window(input: &str, offset: usize, max_bytes: usize) -> (&str, usize, usize) {
+    if offset >= input.len() {
+        return ("", input.len(), input.len());
+    }
+    let mut start = offset;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &input[start..];
+    let slice = truncate_utf8(tail, max_bytes);
+    let end = start + slice.len();
+    (slice, start, end)
 }
 
 fn now_epoch_ms() -> i64 {

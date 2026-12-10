@@ -44,6 +44,10 @@ pub const PROGRESSIVE_SEARCH_TOOL: &str = "nex0_search_tools";
 pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nex0_describe_tool";
 /// Reserved intermediary tool name to invoke an authorized MCP tool.
 pub const PROGRESSIVE_CALL_TOOL: &str = "nex0_call_tool";
+/// Built-in read-only local MCP tool to search the active session's FTS5 event history.
+pub const SESSION_RECALL_TOOL: &str = "session_recall";
+/// Built-in read-only local MCP tool to resolve a `payload_ref:<hash>` belonging to the active session.
+pub const RESOLVE_PAYLOAD_REF_TOOL: &str = "resolve_payload_ref";
 
 /// Validated local listener binding for the local MCP broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -696,6 +700,193 @@ done
         assert_eq!(res.text, "pong-from-local-stdio");
 
         client.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builtin_session_recall_and_resolve_payload_ref_enforce_isolation_and_redaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::session::{
+            Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId,
+        };
+        use kat0_nex0_core::traits::NewSessionEvent;
+
+        let dir = TempDir::new()?;
+        let store = AsyncSqliteStore::open(&dir.path().join("recall.db")).await?;
+        let sid_a = SessionId::new("sess_recall_a")?;
+        let sid_b = SessionId::new("sess_recall_b")?;
+        let rt = RuntimeId::new("codex")?;
+        let turn = TurnId::new("turn_1")?;
+
+        store.ensure_session(sid_a.clone(), None, 1000).await?;
+        store.ensure_session(sid_b.clone(), None, 1000).await?;
+
+        let secret = "SUPER_PRIVATE_DB_CRED_8844";
+        let mut redactor = SecretRedactor::new();
+        redactor.register(SecretString::from(secret.to_owned()));
+
+        // Store two blobs: one referenced by sess_a, another ONLY referenced by sess_b.
+        let blob_a_content = format!("FULL_DIAGNOSTIC_LOG_A secret={secret} tail=END_OF_A");
+        let blob_a = PayloadBlob::from_bytes(blob_a_content.into_bytes(), 1001);
+        let hash_a = blob_a.blob_hash.clone();
+        store.put_payload_blob(blob_a).await?;
+
+        let blob_b =
+            PayloadBlob::from_bytes(b"CONFIDENTIAL_OTHER_SESSION_PAYLOAD_B".to_vec(), 1002);
+        let hash_b = blob_b.blob_hash.clone();
+        store.put_payload_blob(blob_b).await?;
+
+        store
+            .append_event(NewSessionEvent {
+                session_id: sid_a.clone(),
+                turn_id: turn.clone(),
+                runtime_id: rt.clone(),
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Critical,
+                content: format!(
+                    "Autenticación falló con E0382 en crates/acp/src/server.rs; log en payload_ref:{} token={secret}",
+                    hash_a.as_str()
+                ),
+                created_at_ms: 1003,
+            })
+            .await?;
+
+        store
+            .append_event(NewSessionEvent {
+                session_id: sid_b.clone(),
+                turn_id: turn.clone(),
+                runtime_id: rt,
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Critical,
+                content: format!(
+                    "Autenticación privada de otra sesión E0382 en payload_ref:{}",
+                    hash_b.as_str()
+                ),
+                created_at_ms: 1004,
+            })
+            .await?;
+
+        let service = McpBrokerService::new(
+            ToolRegistry::new(Vec::new()),
+            McpBrokerServiceConfig {
+                discovery_mode: McpDiscoveryMode::Progressive,
+                permissions: McpPermissions::default(),
+                limits: PayloadLimits {
+                    max_tool_output_bytes: 2048,
+                    ..PayloadLimits::default()
+                },
+            },
+            redactor,
+            Some(store.clone()),
+            None,
+            Arc::new(DenyOnAskPrompter),
+            Arc::new(NoopToolEventRecorder),
+        );
+
+        let mut broker =
+            LocalHttpBroker::start(BrokerBindTarget::ephemeral_loopback(), true, service).await?;
+        let token = broker
+            .session_token()
+            .ok_or("expected session token")?
+            .expose_secret()
+            .to_owned();
+        let mut cfg = StreamableHttpClientTransportConfig::with_uri(broker.endpoint_url());
+        cfg.auth_header = Some(token);
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
+        let client_info = ClientConfig::new(
+            Default::default(),
+            Implementation::new("test-recall-client", "0.1.0"),
+        );
+        let client = client_info.serve(transport).await?;
+
+        // 1. Built-in tools are advertised when store is attached.
+        let tools = client.peer().list_all_tools().await?;
+        let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+        assert!(names.contains(&SESSION_RECALL_TOOL.to_owned()));
+        assert!(names.contains(&RESOLVE_PAYLOAD_REF_TOOL.to_owned()));
+
+        // 2. Fail closed when no session_id is bound.
+        let unbound = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(SESSION_RECALL_TOOL)
+                    .with_arguments(json_map(json!({ "query": "E0382" }))),
+            )
+            .await?;
+        assert_eq!(unbound.is_error, Some(true));
+
+        // 3. Bind sess_a -> recall finds sess_a event with diacritic folding, redacts secret,
+        //    wraps in untrusted tags, and never leaks sess_b.
+        broker.service().set_session_id(Some(sid_a)).await;
+        let recall = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(SESSION_RECALL_TOOL).with_arguments(json_map(
+                    json!({ "query": "autenticacion E0382", "limit": 5 }),
+                )),
+            )
+            .await?;
+        assert_ne!(recall.is_error, Some(true));
+        let recall_text = recall
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(recall_text.contains("<untrusted_mcp_tool_output"));
+        assert!(recall_text.contains("crates/acp/src/server.rs"));
+        assert!(!recall_text.contains(secret));
+        assert!(recall_text.contains("[REDACTED]"));
+        assert!(!recall_text.contains("otra sesión"));
+
+        // 4. resolve_payload_ref succeeds for own session blob (supporting payload_ref: prefix
+        //    and pagination) and redacts secrets.
+        let resolved = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(RESOLVE_PAYLOAD_REF_TOOL).with_arguments(json_map(
+                    json!({
+                        "blob_hash": format!("payload_ref:{}", hash_a.as_str()),
+                        "offset": 0,
+                        "max_bytes": 40
+                    }),
+                )),
+            )
+            .await?;
+        assert_ne!(resolved.is_error, Some(true));
+        let resolved_text = resolved
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(resolved_text.contains("<untrusted_mcp_tool_output"));
+        assert!(resolved_text.contains("FULL_DIAGNOSTIC_LOG_A"));
+        assert!(resolved_text.contains("has_more=true"));
+        assert!(!resolved_text.contains(secret));
+
+        // 5. Cross-session blob access via resolve_payload_ref MUST be denied.
+        let cross_session = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL).with_arguments(json_map(json!({
+                    "name": RESOLVE_PAYLOAD_REF_TOOL,
+                    "arguments": { "blob_hash": hash_b.as_str() }
+                }))),
+            )
+            .await?;
+        assert_eq!(cross_session.is_error, Some(true));
+        let denied_text = cross_session
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(denied_text.contains("access denied"));
+        assert!(!denied_text.contains("CONFIDENTIAL_OTHER_SESSION_PAYLOAD_B"));
+
+        let _ = client.cancel().await;
+        broker.shutdown().await;
         Ok(())
     }
 
