@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Strictly local upstream MCP clients (`StreamableHttpMcpClient` over loopback
 //! and `StdioMcpClient` over isolated local child processes) plus the unified

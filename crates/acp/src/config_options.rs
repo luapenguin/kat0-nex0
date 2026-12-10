@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Translation between `kat0-nex0`'s [`UnifiedCatalog`] and official ACP v1
 //! `SessionConfigOption` selectors (`model` and `reasoning`).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! `kat0-nex0` CLI binary and ACP entry point (Layer 3 adapter).
 

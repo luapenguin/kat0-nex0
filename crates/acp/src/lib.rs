@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Frontend Agent Client Protocol (ACP) v1 server for Zed and compatible editors
 //! (Layer 2).

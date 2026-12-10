@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Correlated ACP bridge connecting `kat0-nex0-mcp`'s local broker to the
 //! frontend ACP stream (`session/request_permission` for `Ask` escalations and

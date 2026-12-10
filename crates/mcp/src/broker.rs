@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Hardened local MCP broker (`McpBrokerService` + `LocalHttpBroker` on
 //! `127.0.0.1:0` with constant-time per-session authentication + isolated

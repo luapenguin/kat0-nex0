@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Shared Session Engine domain types: identifiers, append-only events,
 //! conservative checkpoints, turn states, and handoff envelopes.

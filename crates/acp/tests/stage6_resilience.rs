@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Stage 6 concurrency, multi-instance WAL, mid-turn failure, and zero-orphan
 //! shutdown resilience integration tests.

@@ -1,4 +1,4 @@
-# cargo-deny configuration for kat0-nex0 (Apache-2.0)
+# cargo-deny configuration for kat0-nex0
 
 [graph]
 targets = [
@@ -30,6 +30,17 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "BSL-1.0",
+]
+
+# The workspace crates use AGPL v3. External dependencies use the allowlist above.
+exceptions = [
+    { crate = "kat0-nex0", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-acp", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-context", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-core", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-mcp", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-runtimes", allow = ["AGPL-3.0-only"] },
+    { crate = "kat0-nex0-store", allow = ["AGPL-3.0-only"] },
 ]
 
 [bans]

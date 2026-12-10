@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! High-level lifecycle manager for `kat0-nex0`'s strictly local MCP layer.
 //!

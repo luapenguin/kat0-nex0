@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pure domain contracts for native runtime adapters, unified model catalogs,
 //! catalog caching, and conversational turns (Layer 0/1, zero I/O).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Local SQLite persistence (`rusqlite` bundled + FTS5) with WAL mode,
 //! `busy_timeout`, restrictive Unix permissions, versioned migrations, and a

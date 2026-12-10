@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Reproducible Context Optimization benchmark suite (Stage 5 Go/No-Go #5).
 //!
