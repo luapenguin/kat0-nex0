@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::McpToolGrant;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
+};
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
@@ -155,6 +157,15 @@ enum StoreCommand {
         workspace_root: CanonicalWorkspaceRoot,
         revoked_at_ms: i64,
         reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    RecordPermissionAudit {
+        record: PermissionAuditRecord,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListPermissionAudit {
+        workspace_root: Option<CanonicalWorkspaceRoot>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<PermissionAuditRecord>, CoreError>>,
     },
 }
 
@@ -543,6 +554,29 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Appends an immutable audit entry into `permission_audit` (isolated from LLM context).
+    pub async fn record_permission_audit(
+        &self,
+        record: PermissionAuditRecord,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::RecordPermissionAudit { record, reply })
+            .await
+    }
+
+    /// Lists recent entries from `permission_audit`, optionally filtered by `workspace_root`.
+    pub async fn list_permission_audit(
+        &self,
+        workspace_root: Option<CanonicalWorkspaceRoot>,
+        limit: usize,
+    ) -> Result<Vec<PermissionAuditRecord>, CoreError> {
+        self.request(|reply| StoreCommand::ListPermissionAudit {
+            workspace_root,
+            limit,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -702,6 +736,16 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             reply,
         } => {
             let _ = reply.send(store.revoke_all_mcp_tool_grants(&workspace_root, revoked_at_ms));
+        }
+        StoreCommand::RecordPermissionAudit { record, reply } => {
+            let _ = reply.send(store.record_permission_audit(&record));
+        }
+        StoreCommand::ListPermissionAudit {
+            workspace_root,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(store.list_permission_audit(workspace_root.as_ref(), limit));
         }
     }
 }

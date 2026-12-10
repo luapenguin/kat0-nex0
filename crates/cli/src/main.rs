@@ -164,6 +164,15 @@ enum WorkspaceAction {
         /// Path to the workspace directory to revoke.
         path: PathBuf,
     },
+    /// Inspect immutable permission audit records (isolated from LLM context).
+    Audit {
+        /// Optional workspace directory filter.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Maximum number of recent audit entries to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 struct AppPaths {
@@ -423,6 +432,29 @@ async fn format_session_show(
         ));
     }
 
+    Ok(out)
+}
+
+async fn format_workspace_audit(
+    store: &AsyncSqliteStore,
+    workspace_root: Option<CanonicalWorkspaceRoot>,
+    limit: usize,
+) -> Result<String, CoreError> {
+    let entries = store.list_permission_audit(workspace_root, limit).await?;
+    if entries.is_empty() {
+        return Ok("No permission audit records found.\n".to_owned());
+    }
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(&format!(
+            "#{}\t{}\t{}\t{}\t{}\n",
+            entry.audit_id.unwrap_or(0),
+            entry.recorded_at_ms,
+            entry.scope,
+            entry.action,
+            entry.workspace_root.as_str()
+        ));
+    }
     Ok(out)
 }
 
@@ -805,6 +837,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                         println!("Workspace was not trusted: {}", root.as_str());
                     }
                 }
+                WorkspaceAction::Audit { workspace, limit } => {
+                    let filter_root = match workspace {
+                        Some(path) => Some(canonicalize_workspace(&path)?),
+                        None => None,
+                    };
+                    let report = format_workspace_audit(&store, filter_root, limit).await?;
+                    print!("{report}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1012,6 +1052,25 @@ mod tests {
         assert!(rendered.contains("[in_progress] t-1: Verify handoff"));
         assert!(rendered.contains("HEAD: deadbee"));
         assert!(rendered.contains("Implement session show"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn format_workspace_audit_renders_isolated_permission_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let ws = CanonicalWorkspaceRoot::new("/workspace/audit-demo")?;
+        store
+            .set_workspace_trust(ws.clone(), TrustScope::Persistent, 1_700_000_000_000)
+            .await?;
+        store
+            .revoke_workspace_trust(ws.clone(), 1_700_000_000_100)
+            .await?;
+
+        let rendered = format_workspace_audit(&store, Some(ws), 10).await?;
+        assert!(rendered.contains("revoke"));
+        assert!(rendered.contains("grant"));
+        assert!(rendered.contains("/workspace/audit-demo"));
         Ok(())
     }
 }

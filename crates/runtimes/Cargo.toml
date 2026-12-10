@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 agent-client-protocol.workspace = true
+cap-std.workspace = true
 kat0-nex0-core.workspace = true
 kat0-nex0-store.workspace = true
 secrecy.workspace = true

@@ -7,33 +7,43 @@
 //! secret-redacted STDIO framing without modifying `~/.gemini/config/mcp_config.json`
 //! or extracting Google OAuth credentials.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, EnvVariable, HttpHeader, Implementation, InitializeRequest,
-    InitializeResponse, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
-    StopReason, TextContent,
+    CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities,
+    HttpHeader, Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
+    McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionNotification, SessionUpdate, StopReason, TextContent,
+    ToolKind,
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+};
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
-    RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
+    BoxFuture, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle, PromptInput,
+    ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
+    TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::jsonrpc::{ChildJsonRpcClient, ChildStdinHandle};
+use crate::jsonrpc::{
+    ChildJsonRpcClient, ChildStdinHandle, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
+    JsonRpcError,
+};
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
@@ -87,8 +97,14 @@ impl AntigravityAcpAdapter {
             self.tracer.clone(),
         )?;
 
+        let client_caps = ClientCapabilities::new()
+            .fs(FileSystemCapabilities::new()
+                .read_text_file(true)
+                .write_text_file(true))
+            .terminal(true);
         let init_req = InitializeRequest::new(ProtocolVersion::V1)
-            .client_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")));
+            .client_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
+            .client_capabilities(client_caps);
         let init_params = serde_json::to_value(&init_req).map_err(|err| {
             CoreError::Runtime(format!("failed to serialize ACP initialize request: {err}"))
         })?;
@@ -194,11 +210,13 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         model_id: &str,
         reasoning_effort: Option<&str>,
         mcp_servers: &[McpServerInjection],
+        sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         let cwd_path = PathBuf::from(cwd.as_str());
         let model_id = model_id.to_owned();
         let reasoning_effort = reasoning_effort.map(str::to_owned);
         let injected_mcp: Vec<McpServer> = mcp_servers.iter().map(to_acp_mcp_server).collect();
+        let sandbox_profile = sandbox.profile.clone();
 
         Box::pin(async move {
             let mut guard = self.state.lock().await;
@@ -208,9 +226,15 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             if !injected_mcp.is_empty() {
                 new_req = new_req.mcp_servers(injected_mcp);
             }
-            let params = serde_json::to_value(&new_req).map_err(|err| {
+            let mut params = serde_json::to_value(&new_req).map_err(|err| {
                 CoreError::Runtime(format!("failed to serialize ACP session/new: {err}"))
             })?;
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "_meta".to_owned(),
+                    json!({ "sandboxProfile": sandbox_profile }),
+                );
+            }
             let raw = active
                 .client
                 .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
@@ -296,10 +320,18 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 CoreError::Runtime(format!("failed to serialize ACP session/prompt: {err}"))
             })?;
 
+            let session_id = input.session_id.clone();
+            let workspace_root = input.workspace_root.clone();
+            let runtime_id = self.runtime_id.clone();
+            let mediator = input.host_mediator.clone();
+            let terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let next_term_seq = Arc::new(AtomicU64::new(1));
+
             let mut accumulated = String::new();
             let raw_resp = active
                 .client
-                .send_request(
+                .send_request_with_handler(
                     "session/prompt",
                     params,
                     ACP_TURN_TIMEOUT,
@@ -307,6 +339,18 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         if method == "session/update" {
                             handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
                         }
+                    },
+                    move |req_method, req_params| {
+                        handle_acp_client_callback(
+                            session_id.clone(),
+                            workspace_root.clone(),
+                            runtime_id.clone(),
+                            mediator.clone(),
+                            Arc::clone(&terminals),
+                            Arc::clone(&next_term_seq),
+                            req_method,
+                            req_params,
+                        )
                     },
                 )
                 .await
@@ -679,4 +723,283 @@ fn now_epoch_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_acp_client_callback(
+    session_id: SessionId,
+    workspace_root: CanonicalWorkspaceRoot,
+    runtime_id: RuntimeId,
+    mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>>,
+    next_term_seq: Arc<AtomicU64>,
+    method: String,
+    params: Value,
+) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
+    Box::pin(async move {
+        let Some(mediator) = mediator else {
+            return Err(JsonRpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("ACP client callback '{method}' has no active host mediator"),
+            ));
+        };
+
+        match method.as_str() {
+            "session/request_permission" => {
+                let req: RequestPermissionRequest =
+                    serde_json::from_value(params).map_err(|err| {
+                        JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!("invalid session/request_permission: {err}"),
+                        )
+                    })?;
+
+                let op = classify_acp_permission_request(&req);
+                let decision = mediator
+                    .authorize_operation(
+                        session_id,
+                        workspace_root,
+                        runtime_id,
+                        op,
+                        PermissionDecision::Allow,
+                    )
+                    .await
+                    .unwrap_or(PermissionDecision::Deny);
+
+                let outcome = if decision == PermissionDecision::Allow {
+                    req.options
+                        .iter()
+                        .find(|o| {
+                            matches!(
+                                o.kind,
+                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+                            )
+                        })
+                        .map(|o| {
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                o.option_id.clone(),
+                            ))
+                        })
+                        .unwrap_or(RequestPermissionOutcome::Cancelled)
+                } else {
+                    req.options
+                        .iter()
+                        .find(|o| {
+                            matches!(
+                                o.kind,
+                                PermissionOptionKind::RejectOnce
+                                    | PermissionOptionKind::RejectAlways
+                            )
+                        })
+                        .map(|o| {
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                o.option_id.clone(),
+                            ))
+                        })
+                        .unwrap_or(RequestPermissionOutcome::Cancelled)
+                };
+
+                serde_json::to_value(RequestPermissionResponse::new(outcome)).map_err(|err| {
+                    JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}"))
+                })
+            }
+            "fs/read_text_file" => {
+                let Some(path) = params.get("path").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "fs/read_text_file missing string 'path'",
+                    ));
+                };
+                let content = mediator
+                    .read_file(session_id, workspace_root, runtime_id, path.to_owned())
+                    .await
+                    .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                Ok(json!({ "content": content }))
+            }
+            "fs/write_text_file" => {
+                let Some(path) = params.get("path").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "fs/write_text_file missing string 'path'",
+                    ));
+                };
+                let Some(content) = params.get("content").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "fs/write_text_file missing string 'content'",
+                    ));
+                };
+                mediator
+                    .write_file(
+                        session_id,
+                        workspace_root,
+                        runtime_id,
+                        path.to_owned(),
+                        content.to_owned(),
+                    )
+                    .await
+                    .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                Ok(json!({}))
+            }
+            "terminal/create" => {
+                let Some(command) = params.get("command").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "terminal/create missing string 'command'",
+                    ));
+                };
+                let args: Vec<String> = params
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let output = mediator
+                    .run_command(
+                        session_id,
+                        workspace_root,
+                        runtime_id,
+                        command.to_owned(),
+                        args,
+                    )
+                    .await
+                    .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                let seq = next_term_seq.fetch_add(1, Ordering::Relaxed);
+                let term_id = format!("nex0-term-{seq}");
+                terminals.lock().await.insert(term_id.clone(), output);
+                Ok(json!({ "terminalId": term_id }))
+            }
+            "terminal/output" => {
+                let Some(term_id) = params.get("terminalId").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "terminal/output missing 'terminalId'",
+                    ));
+                };
+                let guard = terminals.lock().await;
+                let Some(entry) = guard.get(term_id) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!("unknown terminalId '{term_id}'"),
+                    ));
+                };
+                Ok(json!({
+                    "output": entry.output,
+                    "truncated": entry.truncated,
+                    "exitStatus": { "exitCode": entry.exit_code }
+                }))
+            }
+            "terminal/wait_for_exit" => {
+                let Some(term_id) = params.get("terminalId").and_then(Value::as_str) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "terminal/wait_for_exit missing 'terminalId'",
+                    ));
+                };
+                let guard = terminals.lock().await;
+                let Some(entry) = guard.get(term_id) else {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!("unknown terminalId '{term_id}'"),
+                    ));
+                };
+                Ok(json!({ "exitCode": entry.exit_code }))
+            }
+            "terminal/kill" => Ok(json!({})),
+            "terminal/release" => {
+                if let Some(term_id) = params.get("terminalId").and_then(Value::as_str) {
+                    terminals.lock().await.remove(term_id);
+                }
+                Ok(json!({}))
+            }
+            other => Err(JsonRpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("unsupported ACP client callback '{other}'"),
+            )),
+        }
+    })
+}
+
+fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationKind {
+    let fields = &req.tool_call.fields;
+    let raw_input = fields.raw_input.as_ref();
+
+    // 1. Check explicit command in rawInput or title when kind == Execute.
+    if matches!(fields.kind, Some(ToolKind::Execute))
+        || raw_input.and_then(|v| v.get("command")).is_some()
+    {
+        if let Some(cmd) = raw_input
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+        {
+            let args: Vec<String> = raw_input
+                .and_then(|v| v.get("args"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if args.is_empty() {
+                let parts: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
+                if let Some((head, tail)) = parts.split_first() {
+                    return OperationKind::TerminalCommand {
+                        command: head.clone(),
+                        args: tail.to_vec(),
+                    };
+                }
+            }
+            return OperationKind::TerminalCommand {
+                command: cmd.to_owned(),
+                args,
+            };
+        }
+        if let Some(title) = fields.title.as_deref() {
+            let parts: Vec<String> = title.split_whitespace().map(str::to_owned).collect();
+            if let Some((head, tail)) = parts.split_first() {
+                return OperationKind::TerminalCommand {
+                    command: head.clone(),
+                    args: tail.to_vec(),
+                };
+            }
+        }
+    }
+
+    // 2. Check file path in rawInput or locations.
+    let path_opt = raw_input
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            fields
+                .locations
+                .as_ref()
+                .and_then(|locs| locs.first())
+                .map(|loc| loc.path.to_string_lossy().into_owned())
+        });
+
+    if let Some(path) = path_opt {
+        return match fields.kind {
+            Some(ToolKind::Read | ToolKind::Search) => OperationKind::FilesystemRead { path },
+            Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
+                OperationKind::FilesystemWrite { path }
+            }
+            _ => OperationKind::FilesystemWrite { path },
+        };
+    }
+
+    // 3. Conservative fallback: classify title as an unclassified command (evaluates to Ask).
+    OperationKind::TerminalCommand {
+        command: fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "unknown-tool".to_owned()),
+        args: Vec::new(),
+    }
 }

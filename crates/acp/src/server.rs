@@ -19,9 +19,11 @@ use agent_client_protocol::v1::schema::{
 use kat0_nex0_context::{HandoffBuilder, HandoffInput, NoopCompressor};
 use kat0_nex0_core::config::Nex0Config;
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::runtime::{NativeSessionHandle, PromptInput, TurnEvent, TurnEventSink};
+use kat0_nex0_core::runtime::{
+    NativeSessionHandle, PromptInput, RuntimeHostMediator, TurnEvent, TurnEventSink,
+};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
     RuntimeId, SessionEvent, SessionId, TokenBudget, ToolOutputRef, TurnId, TurnState,
@@ -45,6 +47,7 @@ use crate::config_options::{SessionSelection, build_config_options};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
 };
+use crate::permissions::WorkspacePermissionManager;
 
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
@@ -61,6 +64,7 @@ struct LogicalSessionState {
     selection: SessionSelection,
     native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
     turn_in_progress: bool,
+    cancel_requested: bool,
     active_turn: Option<ActiveTurn>,
 }
 
@@ -69,10 +73,11 @@ struct ServerState {
     config: Nex0Config,
     store: AsyncSqliteStore,
     registry: AgentRegistry,
-    redactor: RwLock<SecretRedactor>,
+    redactor: Arc<RwLock<SecretRedactor>>,
     catalog: Mutex<Option<UnifiedCatalog>>,
     sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
+    permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
     active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
     config_path: Option<PathBuf>,
     db_path: Option<PathBuf>,
@@ -119,10 +124,11 @@ impl AcpServer {
                 config,
                 store,
                 registry,
-                redactor: RwLock::new(redactor),
+                redactor: Arc::new(RwLock::new(redactor)),
                 catalog: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
                 mcp_manager: RwLock::new(None),
+                permission_manager: RwLock::new(None),
                 active_turn_attribution: Arc::new(RwLock::new(None)),
                 config_path,
                 db_path,
@@ -164,6 +170,19 @@ impl AcpServer {
         });
 
         let outbound_rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let perm_manager = Arc::new(WorkspacePermissionManager::new(
+            self.state.config.permissions.clone(),
+            self.state.config.workspace.clone(),
+            self.state.config.limits,
+            self.state.store.clone(),
+            Arc::clone(&self.state.redactor),
+            Arc::clone(&outbound_rpc),
+        ));
+        {
+            let mut slot = self.state.permission_manager.write().await;
+            *slot = Some(perm_manager);
+        }
+
         let prompter = Arc::new(AcpMcpPrompter::new(
             Arc::clone(&outbound_rpc),
             Arc::clone(&self.state.active_turn_attribution),
@@ -277,6 +296,8 @@ impl AcpServer {
                 InboundFrame::Notification { method, params } => {
                     if method == "session/cancel" {
                         self.handle_session_cancel(params).await;
+                    } else if method == "nex0/workspace/revoke" {
+                        self.handle_workspace_revoke_notification(params).await;
                     }
                 }
                 InboundFrame::Response { id, result, error } => {
@@ -286,13 +307,14 @@ impl AcpServer {
         }
 
         // Reap or abort in-flight turn tasks, shut down local MCP brokers/servers,
-        // and terminate every supervised runtime process group.
+        // drop outbound RPC holders, and terminate every supervised runtime process group.
         prompt_tasks.abort_all();
         while prompt_tasks.join_next().await.is_some() {}
         if let Some(mcp_mgr) = self.state.mcp_manager.write().await.take() {
             mcp_mgr.shutdown().await;
             drop(mcp_mgr);
         }
+        let _ = self.state.permission_manager.write().await.take();
         self.state.registry.shutdown_all().await;
 
         drop(outbound_rpc);
@@ -400,6 +422,7 @@ impl AcpServer {
                     selection,
                     native_sessions: HashMap::new(),
                     turn_in_progress: false,
+                    cancel_requested: false,
                     active_turn: None,
                 },
             );
@@ -487,6 +510,7 @@ impl AcpServer {
                     ),
                     native_sessions: HashMap::new(),
                     turn_in_progress: false,
+                    cancel_requested: false,
                     active_turn: None,
                 });
             entry.cwd = cwd;
@@ -583,8 +607,11 @@ impl AcpServer {
         };
 
         let active_handle = {
-            let sessions = self.state.sessions.lock().await;
-            sessions.get(&session_id).and_then(|s| {
+            let mut sessions = self.state.sessions.lock().await;
+            sessions.get_mut(&session_id).and_then(|s| {
+                if s.turn_in_progress {
+                    s.cancel_requested = true;
+                }
                 s.active_turn
                     .as_ref()
                     .map(|t| (t.runtime_id.clone(), t.native_session.clone()))
@@ -596,6 +623,59 @@ impl AcpServer {
         {
             let _ = adapter.cancel_turn(&native_session).await;
         }
+    }
+
+    async fn handle_workspace_revoke_notification(&self, params: Value) {
+        let Some(raw_path) = params
+            .get("workspaceRoot")
+            .or_else(|| params.get("path"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let Ok(root) = canonicalize_cwd(Path::new(raw_path)) else {
+            return;
+        };
+        let _ = self.revoke_workspace_hot(&root).await;
+    }
+
+    /// Hot-revokes workspace trust (in-memory session trust + persisted SQLite
+    /// trust), revokes active MCP grants for `root`, and cancels any active
+    /// runtime turn currently executing inside `root`.
+    pub async fn revoke_workspace_hot(
+        &self,
+        root: &CanonicalWorkspaceRoot,
+    ) -> Result<bool, CoreError> {
+        let mut revoked = false;
+        if let Some(perm_mgr) = self.state.permission_manager.read().await.clone() {
+            revoked = perm_mgr.revoke_workspace_hot(root).await?;
+        }
+        if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
+            let _ = mcp_mgr.revoke_all(Some(root)).await;
+        }
+
+        // Cancel every active or starting turn bound to the revoked workspace immediately.
+        let active_handles: Vec<(RuntimeId, NativeSessionHandle)> = {
+            let mut sessions = self.state.sessions.lock().await;
+            sessions
+                .values_mut()
+                .filter(|s| &s.cwd == root)
+                .filter_map(|s| {
+                    if s.turn_in_progress {
+                        s.cancel_requested = true;
+                    }
+                    s.active_turn
+                        .as_ref()
+                        .map(|t| (t.runtime_id.clone(), t.native_session.clone()))
+                })
+                .collect()
+        };
+        for (runtime_id, native_session) in active_handles {
+            if let Some(adapter) = self.state.registry.adapter(&runtime_id) {
+                let _ = adapter.cancel_turn(&native_session).await;
+            }
+        }
+        Ok(revoked)
     }
 }
 
@@ -659,6 +739,7 @@ async fn execute_session_prompt(
             ));
         };
         session.turn_in_progress = true;
+        session.cancel_requested = false;
         let existing = session.native_sessions.get(&model.runtime_id).cloned();
         (
             session.cwd.clone(),
@@ -685,6 +766,7 @@ async fn execute_session_prompt(
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
             session.turn_in_progress = false;
+            session.cancel_requested = false;
             session.active_turn = None;
         }
     }
@@ -793,17 +875,32 @@ async fn execute_reserved_prompt(
         }
     };
 
-    set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+    let cancelled_early =
+        set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+    if cancelled_early {
+        let _ = adapter.cancel_turn(&native_session).await;
+        *state.active_turn_attribution.write().await = None;
+        return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
+    }
 
     let turn_redactor = state.redactor.read().await.clone();
+    let host_mediator: Option<Arc<dyn RuntimeHostMediator>> = state
+        .permission_manager
+        .read()
+        .await
+        .clone()
+        .map(|mgr| mgr as Arc<dyn RuntimeHostMediator>);
     let input = PromptInput {
         session_id: session_id.clone(),
+        workspace_root: cwd.clone(),
         turn_id: turn_id.clone(),
         native_session: native_session.clone(),
         model_id: model.model_id.clone(),
         reasoning_effort: reasoning.clone(),
         handoff_context: handoff_pkg.map(|pkg| pkg.rendered),
         prompt: prompt_text.clone(),
+        host_mediator: host_mediator.clone(),
     };
 
     // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
@@ -839,7 +936,15 @@ async fn execute_reserved_prompt(
                 reasoning.as_deref(),
             )
             .await?;
-            set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+            let cancelled_early =
+                set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+            if cancelled_early {
+                let _ = adapter.cancel_turn(&native_session).await;
+                *state.active_turn_attribution.write().await = None;
+                return serde_json::to_value(PromptResponse::new(StopReason::Cancelled)).map_err(
+                    |err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")),
+                );
+            }
 
             let reconstructed = build_handoff_if_needed(
                 state,
@@ -871,12 +976,14 @@ async fn execute_reserved_prompt(
 
             let retry_input = PromptInput {
                 session_id: session_id.clone(),
+                workspace_root: cwd.clone(),
                 turn_id: turn_id.clone(),
                 native_session,
                 model_id: model.model_id.clone(),
                 reasoning_effort: reasoning,
                 handoff_context: reconstructed.map(|pkg| pkg.rendered),
                 prompt: prompt_text,
+                host_mediator,
             };
 
             adapter
@@ -957,8 +1064,12 @@ async fn start_and_register_native_session(
         Some(mgr) => mgr.injections().to_vec(),
         None => Vec::new(),
     };
+    let sandbox = match state.permission_manager.read().await.clone() {
+        Some(mgr) => mgr.native_sandbox_policy(session_id, cwd).await,
+        None => NativeSandboxPolicy::from_config(&state.config.permissions, false),
+    };
     let started = adapter
-        .start_session(session_id, cwd, model_id, reasoning, &injections)
+        .start_session(session_id, cwd, model_id, reasoning, &injections, &sandbox)
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     state
@@ -985,14 +1096,16 @@ async fn set_active_turn(
     session_id: &SessionId,
     runtime_id: &RuntimeId,
     native_session: &NativeSessionHandle,
-) {
+) -> bool {
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
         session.active_turn = Some(ActiveTurn {
             runtime_id: runtime_id.clone(),
             native_session: native_session.clone(),
         });
+        return session.cancel_requested;
     }
+    false
 }
 
 fn make_turn_sink(

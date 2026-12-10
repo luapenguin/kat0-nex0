@@ -5,12 +5,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mcp::McpServerInjection;
-use crate::permissions::CanonicalWorkspaceRoot;
+use crate::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+};
 use crate::session::{RuntimeId, SessionId, TurnId, TurnState};
 
 /// Boxed `Send` future alias keeping [`RuntimeAdapter`] dyn-compatible without
@@ -152,11 +155,71 @@ pub struct NativeSessionHandle {
     pub native_session_id: String,
 }
 
-/// Request payload passed to [`RuntimeAdapter::run_turn`].
+/// Mediated result of a sandboxed workspace command executed on behalf of a runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediatedCommandOutput {
+    /// Process exit code, when terminated normally.
+    pub exit_code: Option<i32>,
+    /// Bounded, redacted combined stdout/stderr output.
+    pub output: String,
+    /// `true` when output was truncated to configured limits.
+    pub truncated: bool,
+}
+
+/// Bidirectional host-mediation boundary (`proxy-approver`) injected into
+/// runtime adapters during turns so `codex app-server` (`requestApproval`) and
+/// ACP runtimes (`session/request_permission`, `fs/*`, `terminal/*`) enforce
+/// the exact same centralized workspace policy, `cap-std` containment, and
+/// `kat0-nex0 ∩ runtime` intersection.
+pub trait RuntimeHostMediator: Send + Sync {
+    /// Authorizes `operation` within `workspace_root`, escalating to the user
+    /// when effective policy evaluates to `Ask` and never weakening `Deny`.
+    fn authorize_operation(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        operation: OperationKind,
+        runtime_decision: PermissionDecision,
+    ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>>;
+
+    /// Reads a workspace file strictly through `cap-std` after authorization.
+    fn read_file(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        path: String,
+    ) -> BoxFuture<'_, Result<String, CoreError>>;
+
+    /// Writes a workspace file strictly through `cap-std` after authorization.
+    fn write_file(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        path: String,
+        content: String,
+    ) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// Runs a command constrained to `workspace_root` after authorization.
+    fn run_command(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        runtime_id: RuntimeId,
+        command: String,
+        args: Vec<String>,
+    ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>>;
+}
+
+/// Request payload passed to [`RuntimeAdapter::run_turn`].
+#[derive(Clone)]
 pub struct PromptInput {
     /// Logical session identifier owned by `kat0-nex0`.
     pub session_id: SessionId,
+    /// Canonical workspace root bound to this turn.
+    pub workspace_root: CanonicalWorkspaceRoot,
     /// Turn identifier assigned by `kat0-nex0`.
     pub turn_id: TurnId,
     /// Native session/thread handle on the target runtime.
@@ -170,6 +233,24 @@ pub struct PromptInput {
     pub handoff_context: Option<String>,
     /// User prompt text to send to the runtime.
     pub prompt: String,
+    /// Optional bidirectional host mediator handling runtime approval, `fs/*`,
+    /// and `terminal/*` callbacks.
+    pub host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
+}
+
+impl std::fmt::Debug for PromptInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptInput")
+            .field("session_id", &self.session_id)
+            .field("workspace_root", &self.workspace_root)
+            .field("turn_id", &self.turn_id)
+            .field("native_session", &self.native_session)
+            .field("model_id", &self.model_id)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("has_handoff", &self.handoff_context.is_some())
+            .field("has_host_mediator", &self.host_mediator.is_some())
+            .finish()
+    }
 }
 
 impl PromptInput {
@@ -224,7 +305,8 @@ pub trait RuntimeAdapter: Send + Sync {
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>>;
 
     /// Starts or resumes a native runtime session bound to `cwd`, optionally
-    /// injecting strictly local MCP servers managed by `kat0-nex0`.
+    /// injecting strictly local MCP servers and native sandbox policy managed
+    /// by `kat0-nex0`.
     fn start_session(
         &self,
         logical_session_id: &SessionId,
@@ -232,6 +314,7 @@ pub trait RuntimeAdapter: Send + Sync {
         model_id: &str,
         reasoning_effort: Option<&str>,
         mcp_servers: &[McpServerInjection],
+        sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>>;
 
     /// Executes a single turn, forwarding incremental chunks to `sink`.

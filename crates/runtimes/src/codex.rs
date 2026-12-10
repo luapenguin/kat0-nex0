@@ -12,18 +12,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::McpServerInjection;
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+};
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
     BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
-    RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
+    RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator, TurnEvent, TurnEventSink,
+    TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::jsonrpc::{ChildJsonRpcClient, ChildStdinHandle};
+use crate::jsonrpc::{ChildJsonRpcClient, ChildStdinHandle, ERR_METHOD_NOT_FOUND, JsonRpcError};
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
@@ -68,11 +71,13 @@ impl CodexAppServerAdapter {
         &'a self,
         guard: &'a mut Option<ChildJsonRpcClient>,
         mcp_servers: &[McpServerInjection],
+        sandbox: Option<&NativeSandboxPolicy>,
     ) -> Result<&'a mut ChildJsonRpcClient, CoreError> {
-        let desired_key = mcp_injection_fingerprint(mcp_servers);
+        let desired_key = codex_launch_fingerprint(mcp_servers, sandbox);
         let should_respawn = if guard.is_some() {
             let current_key = self.injected_mcp_key.lock().await;
-            !mcp_servers.is_empty() && current_key.as_deref() != Some(desired_key.as_str())
+            (!mcp_servers.is_empty() || sandbox.is_some())
+                && current_key.as_deref() != Some(desired_key.as_str())
         } else {
             false
         };
@@ -82,7 +87,7 @@ impl CodexAppServerAdapter {
         }
 
         if guard.is_none() {
-            let (mut args, extra_env) = build_codex_ephemeral_mcp_args(mcp_servers);
+            let (mut args, extra_env) = build_codex_ephemeral_args(mcp_servers, sandbox);
             args.extend(self.config.args.iter().cloned());
 
             let mut spawned = ChildJsonRpcClient::spawn_with_env(
@@ -149,7 +154,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         Box::pin(async move {
             let version = self.binary_version().await?;
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard, &[]).await?;
+            let client = self.ensure_initialized(&mut guard, &[], None).await?;
             let result = client
                 .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
                 .await?;
@@ -179,18 +184,24 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         model_id: &str,
         reasoning_effort: Option<&str>,
         mcp_servers: &[McpServerInjection],
+        sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         let cwd_str = cwd.as_str().to_owned();
         let model = model_id.to_owned();
         let effort = reasoning_effort.map(str::to_owned);
         let injected = mcp_servers.to_vec();
+        let sandbox = sandbox.clone();
         Box::pin(async move {
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard, &injected).await?;
+            let client = self
+                .ensure_initialized(&mut guard, &injected, Some(&sandbox))
+                .await?;
 
             let mut params = json!({
                 "cwd": cwd_str,
                 "model": model,
+                "sandbox": sandbox.profile,
+                "approvalPolicy": map_codex_approval_policy(&sandbox),
             });
             if let Some(eff) = effort
                 && let Some(obj) = params.as_object_mut()
@@ -226,7 +237,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
     ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
         Box::pin(async move {
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard, &[]).await?;
+            let client = self.ensure_initialized(&mut guard, &[], None).await?;
 
             let effective_prompt = input.effective_prompt();
             let mut params = json!({
@@ -245,19 +256,45 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 obj.insert("effort".to_owned(), Value::String(effort));
             }
 
+            let session_id = input.session_id.clone();
+            let workspace_root = input.workspace_root.clone();
+            let runtime_id = self.runtime_id.clone();
+            let mediator = input.host_mediator.clone();
+
             let mut accumulated = String::new();
             let mut streamed_completion: Option<(TurnState, Option<u64>, Option<u64>)> = None;
 
             let start_result = client
-                .send_request("turn/start", params, CODEX_RPC_TIMEOUT, |method, notif| {
-                    handle_codex_notification(
-                        method,
-                        notif,
-                        &mut accumulated,
-                        &mut streamed_completion,
-                        sink.as_mut(),
-                    );
-                })
+                .send_request_with_handler(
+                    "turn/start",
+                    params,
+                    CODEX_RPC_TIMEOUT,
+                    |method, notif| {
+                        handle_codex_notification(
+                            method,
+                            notif,
+                            &mut accumulated,
+                            &mut streamed_completion,
+                            sink.as_mut(),
+                        );
+                    },
+                    {
+                        let session_id = session_id.clone();
+                        let workspace_root = workspace_root.clone();
+                        let runtime_id = runtime_id.clone();
+                        let mediator = mediator.clone();
+                        move |req_method, req_params| {
+                            handle_codex_server_request(
+                                session_id.clone(),
+                                workspace_root.clone(),
+                                runtime_id.clone(),
+                                mediator.clone(),
+                                req_method,
+                                req_params,
+                            )
+                        }
+                    },
+                )
                 .await
                 .map_err(classify_codex_session_error)?;
 
@@ -294,17 +331,30 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 done
             } else {
                 client
-                    .read_notifications_until(CODEX_TURN_TIMEOUT, |method, notif| {
-                        let mut done = None;
-                        handle_codex_notification(
-                            method,
-                            notif,
-                            &mut accumulated,
-                            &mut done,
-                            sink.as_mut(),
-                        );
-                        done
-                    })
+                    .read_notifications_until_with_handler(
+                        CODEX_TURN_TIMEOUT,
+                        |method, notif| {
+                            let mut done = None;
+                            handle_codex_notification(
+                                method,
+                                notif,
+                                &mut accumulated,
+                                &mut done,
+                                sink.as_mut(),
+                            );
+                            done
+                        },
+                        move |req_method, req_params| {
+                            handle_codex_server_request(
+                                session_id.clone(),
+                                workspace_root.clone(),
+                                runtime_id.clone(),
+                                mediator.clone(),
+                                req_method,
+                                req_params,
+                            )
+                        },
+                    )
                     .await?
             };
 
@@ -532,8 +582,26 @@ fn sanitize_codex_key(name: &str) -> String {
         .collect()
 }
 
-fn mcp_injection_fingerprint(mcp_servers: &[McpServerInjection]) -> String {
-    let mut parts = Vec::with_capacity(mcp_servers.len());
+fn map_codex_approval_policy(sandbox: &NativeSandboxPolicy) -> &'static str {
+    if !sandbox.workspace_trusted || sandbox.approval_policy == "always" {
+        "untrusted"
+    } else {
+        // Never emit "never": keep Codex's native escalation gate active.
+        "on-request"
+    }
+}
+
+fn codex_launch_fingerprint(
+    mcp_servers: &[McpServerInjection],
+    sandbox: Option<&NativeSandboxPolicy>,
+) -> String {
+    let mut parts = Vec::with_capacity(mcp_servers.len() + 1);
+    if let Some(sb) = sandbox {
+        parts.push(format!(
+            "sandbox:{}:{}:{}",
+            sb.profile, sb.approval_policy, sb.workspace_trusted
+        ));
+    }
     for inj in mcp_servers {
         match inj {
             McpServerInjection::LoopbackHttp { name, url, .. } => {
@@ -552,14 +620,26 @@ fn mcp_injection_fingerprint(mcp_servers: &[McpServerInjection]) -> String {
     parts.join("|")
 }
 
-/// Builds ephemeral `codex -c mcp_servers.<name>.*` arguments and session-only
-/// environment variables without ever touching `~/.codex/config.toml` or
-/// forwarding upstream MCP credentials.
-fn build_codex_ephemeral_mcp_args(
+/// Builds ephemeral `codex -c ...` overrides for native sandboxing and strictly
+/// local MCP servers without ever touching `~/.codex/config.toml` or forwarding
+/// upstream MCP credentials.
+fn build_codex_ephemeral_args(
     mcp_servers: &[McpServerInjection],
+    sandbox: Option<&NativeSandboxPolicy>,
 ) -> (Vec<String>, Vec<(String, String)>) {
     let mut args = Vec::new();
     let mut extra_env = Vec::new();
+
+    if let Some(sb) = sandbox {
+        let encoded_sandbox =
+            serde_json::to_string(&sb.profile).unwrap_or_else(|_| "\"workspace-write\"".to_owned());
+        args.push("-c".to_owned());
+        args.push(format!("sandbox_mode={encoded_sandbox}"));
+
+        let approval = map_codex_approval_policy(sb);
+        args.push("-c".to_owned());
+        args.push(format!("approval_policy=\"{approval}\""));
+    }
 
     for (idx, server) in mcp_servers.iter().enumerate() {
         let key = sanitize_codex_key(server.name());
@@ -615,4 +695,135 @@ fn build_codex_ephemeral_mcp_args(
     }
 
     (args, extra_env)
+}
+
+fn handle_codex_server_request(
+    session_id: SessionId,
+    workspace_root: CanonicalWorkspaceRoot,
+    runtime_id: RuntimeId,
+    mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    method: String,
+    params: Value,
+) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
+    Box::pin(async move {
+        let Some(mediator) = mediator else {
+            return Err(JsonRpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("client callback '{method}' has no active permission mediator"),
+            ));
+        };
+
+        let operations = match method.as_str() {
+            "requestApproval" | "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                extract_codex_command_operations(&params)
+            }
+            "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                extract_codex_file_operations(&params)
+            }
+            other => {
+                return Err(JsonRpcError::new(
+                    ERR_METHOD_NOT_FOUND,
+                    format!("unsupported Codex approval callback '{other}'"),
+                ));
+            }
+        };
+
+        if operations.is_empty() {
+            return Ok(json!({ "decision": "decline" }));
+        }
+
+        let mut all_allowed = true;
+        for op in operations {
+            let decision = mediator
+                .authorize_operation(
+                    session_id.clone(),
+                    workspace_root.clone(),
+                    runtime_id.clone(),
+                    op,
+                    PermissionDecision::Allow,
+                )
+                .await
+                .unwrap_or(PermissionDecision::Deny);
+            if decision != PermissionDecision::Allow {
+                all_allowed = false;
+                break;
+            }
+        }
+
+        let decision_str = if all_allowed { "accept" } else { "decline" };
+        Ok(json!({ "decision": decision_str }))
+    })
+}
+
+fn extract_codex_command_operations(params: &Value) -> Vec<OperationKind> {
+    if let Some(arr) = params.get("command").and_then(Value::as_array) {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some((cmd, args)) = parts.split_first() {
+            return vec![OperationKind::TerminalCommand {
+                command: cmd.clone(),
+                args: args.to_vec(),
+            }];
+        }
+    }
+    if let Some(cmd_str) = params.get("command").and_then(Value::as_str) {
+        let explicit_args: Vec<String> = params
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !explicit_args.is_empty() {
+            return vec![OperationKind::TerminalCommand {
+                command: cmd_str.to_owned(),
+                args: explicit_args,
+            }];
+        }
+        let tokens: Vec<String> = cmd_str.split_whitespace().map(str::to_owned).collect();
+        if let Some((cmd, args)) = tokens.split_first() {
+            return vec![OperationKind::TerminalCommand {
+                command: cmd.clone(),
+                args: args.to_vec(),
+            }];
+        }
+    }
+    // Check if requestApproval carries file paths instead of a command.
+    extract_codex_file_operations(params)
+}
+
+fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
+    let mut ops = Vec::new();
+    if let Some(path) = params.get("path").and_then(Value::as_str) {
+        let is_read = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("read"));
+        ops.push(if is_read {
+            OperationKind::FilesystemRead {
+                path: path.to_owned(),
+            }
+        } else {
+            OperationKind::FilesystemWrite {
+                path: path.to_owned(),
+            }
+        });
+    }
+    if let Some(paths) = params.get("paths").and_then(Value::as_array) {
+        for p in paths.iter().filter_map(Value::as_str) {
+            ops.push(OperationKind::FilesystemWrite { path: p.to_owned() });
+        }
+    }
+    if let Some(changes) = params.get("fileChanges").and_then(Value::as_object) {
+        for path in changes.keys() {
+            ops.push(OperationKind::FilesystemWrite { path: path.clone() });
+        }
+    }
+    ops
 }

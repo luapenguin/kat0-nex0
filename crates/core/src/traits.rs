@@ -6,7 +6,9 @@ use secrecy::SecretString;
 
 use crate::error::CoreError;
 use crate::mcp::McpToolGrant;
-use crate::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use crate::permissions::{
+    CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
+};
 use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{
     Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
@@ -191,6 +193,16 @@ pub trait SessionStore {
         workspace_root: &CanonicalWorkspaceRoot,
         revoked_at_ms: i64,
     ) -> Result<usize, CoreError>;
+
+    /// Appends an immutable entry into `permission_audit` (isolated from LLM context).
+    fn record_permission_audit(&self, record: &PermissionAuditRecord) -> Result<(), CoreError>;
+
+    /// Lists recent entries from `permission_audit`, optionally filtered by `workspace_root`.
+    fn list_permission_audit(
+        &self,
+        workspace_root: Option<&CanonicalWorkspaceRoot>,
+        limit: usize,
+    ) -> Result<Vec<PermissionAuditRecord>, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

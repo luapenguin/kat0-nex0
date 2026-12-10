@@ -410,8 +410,34 @@ impl ChildJsonRpcClient {
         method: &str,
         params: Value,
         timeout: Duration,
-        mut on_notification: impl FnMut(&str, &Value),
+        on_notification: impl FnMut(&str, &Value),
     ) -> Result<Value, CoreError> {
+        self.send_request_with_handler(method, params, timeout, on_notification, |req_m, _| {
+            let msg = format!("client callback '{req_m}' is not handled in this context");
+            Box::pin(async move { Err(JsonRpcError::new(ERR_METHOD_NOT_FOUND, msg)) })
+        })
+        .await
+    }
+
+    /// Sends a JSON-RPC request and awaits the matching response within `timeout`,
+    /// forwarding notifications to `on_notification` and mediating inbound
+    /// child-initiated requests (`requestApproval`, `session/request_permission`,
+    /// `fs/*`, `terminal/*`) via `on_request`.
+    pub(crate) async fn send_request_with_handler<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        mut on_notification: impl FnMut(&str, &Value),
+        mut on_request: F,
+    ) -> Result<Value, CoreError>
+    where
+        F: FnMut(
+            String,
+            Value,
+        )
+            -> kat0_nex0_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+    {
         let request_id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let expected_id = json!(request_id);
@@ -455,15 +481,14 @@ impl ChildJsonRpcClient {
                         on_notification(&notif_method, &notif_params);
                     }
                     InboundFrame::Request {
-                        id, method: req_m, ..
+                        id,
+                        method: req_m,
+                        params: req_p,
                     } => {
-                        // Stage 1 PoC: politely decline unsolicited client callbacks until Stage 4
-                        // Workspace Permission Manager wires proxy-approver mediation.
-                        let err = JsonRpcError::new(
-                            ERR_METHOD_NOT_FOUND,
-                            format!("client callback '{req_m}' is not supported yet"),
-                        );
-                        let resp = build_response_err(id, &err);
+                        let resp = match on_request(req_m, req_p).await {
+                            Ok(val) => build_response_ok(id, val),
+                            Err(err) => build_response_err(id, &err),
+                        };
                         self.stdin.write_frame(&resp).await?;
                     }
                     InboundFrame::Response { id, result, error } => {
@@ -491,12 +516,21 @@ impl ChildJsonRpcClient {
         })?
     }
 
-    /// Reads notifications until `is_done` returns `Some(T)` or `timeout` elapses.
-    pub(crate) async fn read_notifications_until<T>(
+    /// Reads notifications until `on_notification` returns `Some(T)` or `timeout` elapses,
+    /// mediating any interleaved child-initiated requests via `on_request`.
+    pub(crate) async fn read_notifications_until_with_handler<T, F>(
         &mut self,
         timeout: Duration,
         mut on_notification: impl FnMut(&str, &Value) -> Option<T>,
-    ) -> Result<T, CoreError> {
+        mut on_request: F,
+    ) -> Result<T, CoreError>
+    where
+        F: FnMut(
+            String,
+            Value,
+        )
+            -> kat0_nex0_core::runtime::BoxFuture<'static, Result<Value, JsonRpcError>>,
+    {
         let wait_fut = async {
             loop {
                 let Some(line) = read_bounded_line(&mut self.stdout, self.limits).await? else {
@@ -523,12 +557,11 @@ impl ChildJsonRpcClient {
                             return Ok(done);
                         }
                     }
-                    InboundFrame::Request { id, method, .. } => {
-                        let err = JsonRpcError::new(
-                            ERR_METHOD_NOT_FOUND,
-                            format!("client callback '{method}' is not supported yet"),
-                        );
-                        let resp = build_response_err(id, &err);
+                    InboundFrame::Request { id, method, params } => {
+                        let resp = match on_request(method, params).await {
+                            Ok(val) => build_response_ok(id, val),
+                            Err(err) => build_response_err(id, &err),
+                        };
                         self.stdin.write_frame(&resp).await?;
                     }
                     InboundFrame::Response { .. } => {}

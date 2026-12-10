@@ -9,7 +9,8 @@ use std::time::Duration;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::McpToolGrant;
 use kat0_nex0_core::permissions::{
-    CanonicalWorkspaceRoot, PermissionDecision, TrustScope, WorkspaceTrustRecord,
+    CanonicalWorkspaceRoot, PermissionAuditRecord, PermissionDecision, TrustScope,
+    WorkspaceTrustRecord,
 };
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
@@ -1117,6 +1118,88 @@ impl SessionStore for SqliteStore {
             .map_err(|err| CoreError::Storage(format!("failed to commit revoke_all tx: {err}")))?;
         Ok(removed)
     }
+
+    fn record_permission_audit(&self, record: &PermissionAuditRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                record.workspace_root.as_str(),
+                &record.action,
+                &record.scope,
+                record.recorded_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to record permission_audit: {err}")))?;
+        Ok(())
+    }
+
+    fn list_permission_audit(
+        &self,
+        workspace_root: Option<&CanonicalWorkspaceRoot>,
+        limit: usize,
+    ) -> Result<Vec<PermissionAuditRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let cap = i64::try_from(limit.max(1)).unwrap_or(100);
+        let mut out = Vec::new();
+        if let Some(root) = workspace_root {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
+                     FROM permission_audit
+                     WHERE workspace_root = ?1
+                     ORDER BY audit_id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            let mut rows = stmt
+                .query(params![root.as_str(), cap])
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| CoreError::Storage(err.to_string()))?
+            {
+                out.push(parse_audit_row(row)?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
+                     FROM permission_audit
+                     ORDER BY audit_id DESC
+                     LIMIT ?1",
+                )
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            let mut rows = stmt
+                .query(params![cap])
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| CoreError::Storage(err.to_string()))?
+            {
+                out.push(parse_audit_row(row)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn parse_audit_row(row: &rusqlite::Row<'_>) -> Result<PermissionAuditRecord, CoreError> {
+    let raw_id: i64 = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let audit_id =
+        u64::try_from(raw_id).map_err(|_| CoreError::Storage("negative audit_id".to_owned()))?;
+    let ws: String = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let action: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let scope: String = row.get(3).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let recorded_at_ms: i64 = row.get(4).map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(PermissionAuditRecord {
+        audit_id: Some(audit_id),
+        workspace_root: CanonicalWorkspaceRoot::new(ws)?,
+        action,
+        scope,
+        recorded_at_ms,
+    })
 }
 
 /// Sanitizes arbitrary user/prompt text into a safe SQLite FTS5 `OR`-joined
