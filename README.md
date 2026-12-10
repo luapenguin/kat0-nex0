@@ -2,40 +2,40 @@
 
 > **Multiple agents. One session. Shared tools. Fewer tokens.**
 
-Orquestador multiagente multiproveedor en **Rust** centrado en sesión para **Zed Editor** y cualquier cliente compatible con **ACP (Agent Client Protocol)**.
+A session-centric, multi-provider agent orchestrator written in **Rust** for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Estado:** En fase de diseño y preparación de prueba de concepto (PoC). Todavía no existe un binario ni una implementación publicada.
+> **Status:** In the design and proof-of-concept (PoC) preparation phase. No binary or implementation has been published yet.
 
-## ¿Qué problema resuelve?
+## What problem does it solve?
 
-`kat0-nex0` permite que distintos agentes de IA —comenzando por **Codex** (`codex app-server`) y **Antigravity** (`agy acp`), con soporte futuro para **OpenCode** y otros runtimes ACP— continúen el trabajo dentro de una **misma sesión lógica**, conservando historial, decisiones, estado de tareas, resultados de herramientas y cambios del proyecto sin tener que repetir contexto al cambiar de agente.
+`kat0-nex0` lets different AI agents continue working within the **same logical session** without having to repeat context when switching agents. It preserves conversation history, decisions, task state, tool results, and project changes. Initial targets are **Codex** (`codex app-server`) and **Antigravity** (`agy acp`), with **OpenCode** and other ACP runtimes planned for later.
 
-`kat0-nex0` utiliza directamente los binarios oficiales instalados: **no** reemplaza Zed ni los runtimes externos, **no** fusiona binarios y **no** intercepta tráfico privado de inferencia ni extrae tokens OAuth de suscripciones personales.
+`kat0-nex0` uses the installed official binaries directly. It does **not** replace Zed or external runtimes, merge binaries, intercept private inference traffic, or extract OAuth tokens from personal subscriptions.
 
-## Los cuatro pilares
+## The four pillars
 
-| Pilar | Responsabilidad |
+| Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Una sesión lógica compartida (SQLite WAL + FTS5, historial *append-only*, checkpoints y handoffs incrementales) mapeada a las sesiones nativas de cada agente. |
-| **Centralized MCP Manager** | Configurar **MCPHub** una sola vez en `kat0-nex0` y exponer un broker MCP local autenticado a los agentes compatibles sin modificar sus configuraciones globales ni exponer credenciales upstream. |
-| **Context Optimization Engine** | Reducir los tokens transferidos en cada handoff mediante checkpoints incrementales, recuperación selectiva, deduplicación (`blake3`), descubrimiento progresivo de herramientas MCP y compresión local con **LLMLingua-2** (protegiendo código, diffs, comandos, instrucciones y errores críticos). |
-| **Workspace Permission Manager** | Autorizar el directorio del proyecto una sola vez (por sesión o de forma persistente y revocable) y traducir una política común a los sandboxes y aprobaciones de cada runtime, aplicando siempre la intersección de permisos (`kat0-nex0 ∩ runtime ∩ SO ∩ MCPHub`). |
+| **Shared Session Engine** | Maintain a shared logical session (SQLite WAL + FTS5, *append-only* history, checkpoints, and incremental handoffs) mapped to each agent's native sessions. |
+| **Centralized MCP Manager** | Configure **MCPHub** once in `kat0-nex0` and expose an authenticated local MCP broker to compatible agents without modifying their global settings or exposing upstream credentials. |
+| **Context Optimization Engine** | Reduce the number of tokens transferred in each handoff through incremental checkpoints, selective retrieval, deduplication (`blake3`), progressive MCP tool discovery, and local compression with **LLMLingua-2**, while preserving code, diffs, commands, instructions, and critical errors. |
+| **Workspace Permission Manager** | Authorize the project directory once (per session or through a persistent, revocable grant) and translate a common policy into each runtime's sandbox and approval mechanisms, always enforcing the intersection of permissions (`kat0-nex0 ∩ runtime ∩ OS ∩ MCPHub`). |
 
-## Runtimes y protocolos objetivo
+## Target runtimes and protocols
 
-- **Frontend:** Servidor **ACP** para Zed u otros clientes compatibles (`kat0-nex0 acp`).
-- **Runtimes nativos iniciales:**
+- **Frontend:** An **ACP** server for Zed or other compatible clients (`kat0-nex0 acp`).
+- **Native runtimes:**
   - OpenAI Codex CLI (`codex app-server`)
   - Google Antigravity CLI (`agy acp --process-per-session`)
-  - OpenCode (`opencode acp`, planificado para etapas posteriores)
-- **Herramientas:** Cliente/broker **MCP** hacia MCPHub (Streamable HTTP autenticado).
+  - OpenCode (`opencode acp`, planned for a later stage)
+- **Tools:** An **MCP** client and broker that connects to MCPHub over authenticated Streamable HTTP.
 
-## Roadmap previsto
+## Roadmap
 
-1. **PoC de validación de riesgos:** selector ACP unificado en Zed, handoff bidireccional (`Codex → Antigravity → Codex`), broker MCPHub con perfiles limpios, permisos de workspace en sandboxes reales y benchmark local de LLMLingua-2.
-2. **`v0.1.0` — MVP integrado:** los cuatro pilares integrados en binario nativo en Rust con pruebas automatizadas y de seguridad.
-3. **`v0.2.0+` — Optimización y colaboración:** refinamiento del backend de compresión nativo, delegación/revisión multiagente, soporte adicional de runtimes y concurrencia acotada.
+1. **Risk validation PoC:** A unified ACP selector in Zed, bidirectional handoffs (`Codex → Antigravity → Codex`), an MCPHub broker tested with clean profiles, workspace permissions tested in real sandboxes, and a local LLMLingua-2 benchmark.
+2. **`v0.1.0` — Integrated MVP:** All four pillars integrated into a native Rust binary, with automated tests and security tests.
+3. **`v0.2.0+` — Optimization and collaboration:** Improvements to the native compression backend, multi-agent delegation and review, support for more runtimes, and bounded concurrency.
 
-## Licencia
+## License
 
-Distribuido bajo la licencia **Apache-2.0**. Consulta [LICENSE](LICENSE) para más detalles.
+Distributed under the **Apache-2.0** license. See [LICENSE](LICENSE) for details.
