@@ -83,11 +83,15 @@ kat0-pipeline check --strict-portable kat0-pipeline.toml
 kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
 ```
 
-The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests, pushes to `main` and `development`, and manual runs. It uploads HTML, JSON, and JUnit reports. Regenerate the workflow with `kat0-pipeline` 0.17.0 and verify that it is in sync.
+The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests, pushes to `main` and `development`, and manual runs. It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.17.0 exporter emits checkout v5. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
 
 ```bash
 kat0-pipeline export-ci --github --check-portable
-kat0-pipeline export-ci --github --check-portable --check
+sed -i \
+  -e '2c\# Source: kat0-pipeline.toml | See README.md for the SHA-256 checkout override.' \
+  -e 's|actions/checkout@v5|actions/checkout@v6.0.3|' \
+  .github/workflows/kat0-pipeline.yml
+git diff -- .github/workflows/kat0-pipeline.yml
 ```
 
 Release binaries and their checksums are uploaded separately through GitHub Releases.
