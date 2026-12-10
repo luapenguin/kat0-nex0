@@ -13,13 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, Implementation, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
-    SessionNotification, SessionUpdate, StopReason, TextContent,
+    CancelNotification, ContentBlock, EnvVariable, HttpHeader, Implementation, InitializeRequest,
+    InitializeResponse, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    StopReason, TextContent,
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
@@ -27,6 +29,7 @@ use kat0_nex0_core::runtime::{
     RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -190,16 +193,21 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         cwd: &CanonicalWorkspaceRoot,
         model_id: &str,
         reasoning_effort: Option<&str>,
+        mcp_servers: &[McpServerInjection],
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         let cwd_path = PathBuf::from(cwd.as_str());
         let model_id = model_id.to_owned();
         let reasoning_effort = reasoning_effort.map(str::to_owned);
+        let injected_mcp: Vec<McpServer> = mcp_servers.iter().map(to_acp_mcp_server).collect();
 
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
 
-            let new_req = NewSessionRequest::new(cwd_path);
+            let mut new_req = NewSessionRequest::new(cwd_path);
+            if !injected_mcp.is_empty() {
+                new_req = new_req.mcp_servers(injected_mcp);
+            }
             let params = serde_json::to_value(&new_req).map_err(|err| {
                 CoreError::Runtime(format!("failed to serialize ACP session/new: {err}"))
             })?;
@@ -355,13 +363,49 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
     }
 }
 
+fn to_acp_mcp_server(injection: &McpServerInjection) -> McpServer {
+    match injection {
+        McpServerInjection::LoopbackHttp {
+            name,
+            url,
+            ephemeral_session_token,
+        } => {
+            let mut headers = Vec::new();
+            if let Some(tok) = ephemeral_session_token {
+                headers.push(HttpHeader::new(
+                    "Authorization",
+                    format!("Bearer {}", tok.expose_secret()),
+                ));
+            }
+            McpServer::Http(McpServerHttp::new(name.clone(), url.clone()).headers(headers))
+        }
+        McpServerInjection::Stdio {
+            name,
+            command,
+            args,
+            env,
+        } => {
+            let env_vars: Vec<EnvVariable> = env
+                .iter()
+                .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+                .collect();
+            McpServer::Stdio(
+                McpServerStdio::new(name.clone(), PathBuf::from(command))
+                    .args(args.clone())
+                    .env(env_vars),
+            )
+        }
+    }
+}
+
 fn parse_init_capabilities(raw: &Value) -> RuntimeCapabilities {
     if let Ok(parsed) = serde_json::from_value::<InitializeResponse>(raw.clone()) {
         return RuntimeCapabilities {
             load_session: parsed.agent_capabilities.load_session,
             resume_session: false,
             reasoning_options: false,
-            mcp_injection: parsed.agent_capabilities.mcp_capabilities.http,
+            // ACP v1 mandates STDIO mcpServers and optionally advertises HTTP mcpCapabilities.
+            mcp_injection: true,
         };
     }
 

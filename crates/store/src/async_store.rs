@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::McpToolGrant;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
@@ -130,6 +131,30 @@ enum StoreCommand {
     GetPayloadBlob {
         blob_hash: ContentHash,
         reply: oneshot::Sender<Result<Option<PayloadBlob>, CoreError>>,
+    },
+    SetMcpToolGrant {
+        grant: McpToolGrant,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    GetMcpToolGrant {
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+        reply: oneshot::Sender<Result<Option<McpToolGrant>, CoreError>>,
+    },
+    ListMcpToolGrants {
+        workspace_root: CanonicalWorkspaceRoot,
+        reply: oneshot::Sender<Result<Vec<McpToolGrant>, CoreError>>,
+    },
+    RevokeMcpToolGrant {
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+        revoked_at_ms: i64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    RevokeAllMcpToolGrants {
+        workspace_root: CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+        reply: oneshot::Sender<Result<usize, CoreError>>,
     },
 }
 
@@ -456,6 +481,68 @@ impl AsyncSqliteStore {
         self.request(|reply| StoreCommand::GetPayloadBlob { blob_hash, reply })
             .await
     }
+
+    /// Persists or updates a workspace-scoped MCP tool authorization grant.
+    pub async fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::SetMcpToolGrant { grant, reply })
+            .await
+    }
+
+    /// Fetches a persisted MCP tool grant for `(workspace_root, tool_name)`.
+    pub async fn get_mcp_tool_grant(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+    ) -> Result<Option<McpToolGrant>, CoreError> {
+        self.request(|reply| StoreCommand::GetMcpToolGrant {
+            workspace_root,
+            tool_name,
+            reply,
+        })
+        .await
+    }
+
+    /// Lists all persisted MCP tool grants for `workspace_root`.
+    pub async fn list_mcp_tool_grants(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+    ) -> Result<Vec<McpToolGrant>, CoreError> {
+        self.request(|reply| StoreCommand::ListMcpToolGrants {
+            workspace_root,
+            reply,
+        })
+        .await
+    }
+
+    /// Revokes a single persisted MCP tool grant for `(workspace_root, tool_name)`.
+    pub async fn revoke_mcp_tool_grant(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+        revoked_at_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.request(|reply| StoreCommand::RevokeMcpToolGrant {
+            workspace_root,
+            tool_name,
+            revoked_at_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Revokes all persisted MCP tool grants for `workspace_root`.
+    pub async fn revoke_all_mcp_tool_grants(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+    ) -> Result<usize, CoreError> {
+        self.request(|reply| StoreCommand::RevokeAllMcpToolGrants {
+            workspace_root,
+            revoked_at_ms,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -583,6 +670,38 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
         }
         StoreCommand::GetPayloadBlob { blob_hash, reply } => {
             let _ = reply.send(store.get_payload_blob(&blob_hash));
+        }
+        StoreCommand::SetMcpToolGrant { grant, reply } => {
+            let _ = reply.send(store.set_mcp_tool_grant(&grant));
+        }
+        StoreCommand::GetMcpToolGrant {
+            workspace_root,
+            tool_name,
+            reply,
+        } => {
+            let _ = reply.send(store.get_mcp_tool_grant(&workspace_root, &tool_name));
+        }
+        StoreCommand::ListMcpToolGrants {
+            workspace_root,
+            reply,
+        } => {
+            let _ = reply.send(store.list_mcp_tool_grants(&workspace_root));
+        }
+        StoreCommand::RevokeMcpToolGrant {
+            workspace_root,
+            tool_name,
+            revoked_at_ms,
+            reply,
+        } => {
+            let _ =
+                reply.send(store.revoke_mcp_tool_grant(&workspace_root, &tool_name, revoked_at_ms));
+        }
+        StoreCommand::RevokeAllMcpToolGrants {
+            workspace_root,
+            revoked_at_ms,
+            reply,
+        } => {
+            let _ = reply.send(store.revoke_all_mcp_tool_grants(&workspace_root, revoked_at_ms));
         }
     }
 }

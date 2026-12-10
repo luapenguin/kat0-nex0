@@ -13,6 +13,7 @@ use std::time::Duration;
 use kat0_nex0_acp::AcpServer;
 use kat0_nex0_core::config::{Nex0Config, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nex0_core::runtime::{
@@ -149,6 +150,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
         _cwd: &CanonicalWorkspaceRoot,
         _model_id: &str,
         _reasoning_effort: Option<&str>,
+        _mcp_servers: &[McpServerInjection],
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         Box::pin(async move {
             let seq = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1438,6 +1440,326 @@ async fn external_workspace_edit_and_large_output_spilling_enter_handoff()
         handoff.contains("(600 bytes)"),
         "expected spilled 600-byte payload_ref metadata: {handoff}"
     );
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool_events()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
+    use kat0_nex0_mcp::PROGRESSIVE_CALL_TOOL;
+    use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+    use secrecy::ExposeSecret;
+    use serde_json::Map;
+
+    // A simulated runtime that invokes the injected local loopback broker during its turn.
+    struct BrokerCallingRuntime {
+        runtime_id: RuntimeId,
+        injected: StdMutex<Vec<McpServerInjection>>,
+    }
+
+    impl RuntimeAdapter for BrokerCallingRuntime {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("mock-mcp-1.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: self.runtime_id.clone(),
+                    binary_version: "mock-mcp-1.0".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        reasoning_options: false,
+                        mcp_injection: true,
+                    },
+                    models: vec![ModelDescriptor {
+                        runtime_id: self.runtime_id.clone(),
+                        provider: "OpenAI".to_owned(),
+                        model_id: "gpt-5.3-codex".to_owned(),
+                        display_name: "GPT-5.3 Codex".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                    }],
+                    discovered_at_ms: 1_700_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            mcp_servers: &[McpServerInjection],
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            if let Ok(mut guard) = self.injected.lock() {
+                *guard = mcp_servers.to_vec();
+            }
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: self.runtime_id.clone(),
+                    native_session_id: "native-mcp-1".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            _input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            let injected = self.injected.lock().map(|g| g.clone()).unwrap_or_default();
+            Box::pin(async move {
+                let Some(McpServerInjection::LoopbackHttp {
+                    url,
+                    ephemeral_session_token,
+                    ..
+                }) = injected.first()
+                else {
+                    return Err(CoreError::Runtime(
+                        "expected LoopbackHttp local broker injection".to_owned(),
+                    ));
+                };
+
+                let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.clone());
+                if let Some(tok) = ephemeral_session_token {
+                    cfg.auth_header = Some(tok.expose_secret().to_owned());
+                }
+                let transport =
+                    StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
+                let client_info = ClientConfig::new(
+                    Default::default(),
+                    Implementation::new("mock-runtime-client", "0.1.0"),
+                );
+                let mcp_client = client_info
+                    .serve(transport)
+                    .await
+                    .map_err(|e| CoreError::Runtime(format!("broker connect failed: {e}")))?;
+
+                let mut call_args = Map::new();
+                call_args.insert("name".to_owned(), Value::String("local_status".to_owned()));
+                let res = mcp_client
+                    .peer()
+                    .call_tool(
+                        CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL).with_arguments(call_args),
+                    )
+                    .await
+                    .map_err(|e| CoreError::Runtime(format!("broker tool call failed: {e}")))?;
+                let _ = mcp_client.cancel().await;
+
+                let text = res
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default();
+                sink(TurnEvent::TextDelta(text.clone()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: text,
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let mcp_script = dir.path().join("local_stdio_mcp.sh");
+    std::fs::write(
+        &mcp_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"local-stdio","version":"1.0.0"}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"local_status","description":"Return local workspace status","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"local-stdio-ok"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )?;
+    std::fs::set_permissions(&mcp_script, std::fs::Permissions::from_mode(0o700))?;
+
+    let mut cfg = Nex0Config::default();
+    cfg.mcp.access_mode = McpAccessMode::LocalBroker;
+    cfg.mcp.servers.insert(
+        "local_stdio".to_owned(),
+        McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Individual,
+            transport: "stdio".to_owned(),
+            url: None,
+            command: Some(mcp_script.to_string_lossy().into_owned()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            token_env: None,
+            token_file: None,
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+    );
+
+    let db_path = dir.path().join("acp-mcp.db");
+    let store = AsyncSqliteStore::open(&db_path).await?;
+    let runtime = Arc::new(BrokerCallingRuntime {
+        runtime_id: RuntimeId::new("codex")?,
+        injected: StdMutex::new(Vec::new()),
+    });
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(store.clone()),
+    );
+    let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+    let server = AcpServer::new(cfg, store.clone(), registry, SecretRedactor::new(), tracer);
+
+    let (mut client_to_srv, srv_read) = tokio::io::duplex(65_536);
+    let (srv_write, client_from_srv) = tokio::io::duplex(65_536);
+    let server_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(srv_read), srv_write).await });
+    let mut client_reader = BufReader::new(client_from_srv);
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": {
+                "cwd": dir.path().canonicalize()?,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let session_id_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // First turn triggers MCP Ask -> ACP session/request_permission -> client replies allow_always.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [{"type": "text", "text": "check local status"}]
+            }
+        }),
+    )
+    .await?;
+
+    let mut permission_prompts = 0_usize;
+    let prompt_resp_1 = loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(10), client_reader.read_line(&mut line))
+            .await??;
+        assert!(n > 0, "unexpected EOF waiting for prompt 1");
+        let frame: Value = serde_json::from_str(&line)?;
+        if frame.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            permission_prompts += 1;
+            let req_id = frame["id"].clone();
+            send_json(
+                &mut client_to_srv,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "outcome": {
+                            "outcome": "selected",
+                            "optionId": "allow_always"
+                        }
+                    }
+                }),
+            )
+            .await?;
+            continue;
+        }
+        if frame.get("id") == Some(&json!(2)) {
+            break frame;
+        }
+    };
+    assert_eq!(permission_prompts, 1);
+    assert_eq!(prompt_resp_1["result"]["stopReason"], "end_turn");
+
+    // Second turn reuses persisted mcp_tool_grants without prompting again.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [{"type": "text", "text": "check local status again"}]
+            }
+        }),
+    )
+    .await?;
+    let (prompt_resp_2, _) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(prompt_resp_2["result"]["stopReason"], "end_turn");
+
+    // Verify ToolCall + ToolResult recorded in Event Store with untrusted delimiters.
+    let session_id = SessionId::new(&session_id_str)?;
+    let events = store.list_events_after(session_id, None).await?;
+    let tool_calls: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ToolCall)
+        .collect();
+    let tool_results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ToolResult)
+        .collect();
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_results.len(), 2);
+    assert!(
+        tool_results[0]
+            .content
+            .contains("<untrusted_mcp_tool_output")
+    );
+    assert!(tool_results[0].content.contains("local-stdio-ok"));
 
     drop(client_to_srv);
     server_task.await??;

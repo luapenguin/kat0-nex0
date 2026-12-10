@@ -56,8 +56,31 @@ pub enum PermissionDecision {
 }
 
 impl PermissionDecision {
+    /// Stable database string tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parses a stored permission decision tag.
+    pub fn parse(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "deny" => Ok(Self::Deny),
+            _ => Err(CoreError::InvalidIdentifier {
+                kind: "PermissionDecision",
+                reason: "unknown permission decision",
+            }),
+        }
+    }
+
     /// Computes the security-preserving intersection of two layers:
-    /// `kat0-nex0 ∩ runtime ∩ OS ∩ MCPHub`.
+    /// `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`.
     ///
     /// A `Deny` from any layer can never be turned into `Ask` or `Allow`,
     /// and an `Ask` can never be weakened into `Allow`.

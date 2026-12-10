@@ -1,14 +1,32 @@
 [package]
 name = "kat0-nex0-mcp"
-description = "Centralized MCP Manager: isolated credentials, loopback broker validation, and tool policy evaluation."
+description = "Centralized local MCP Manager: isolated credentials, strictly local STDIO/loopback clients, hardened local broker, and tool policy evaluation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+axum.workspace = true
+constant_time_eq.workspace = true
+directories.workspace = true
+getrandom.workspace = true
 kat0-nex0-core.workspace = true
+kat0-nex0-store.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
 secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

@@ -6,21 +6,25 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use kat0_nex0_acp::AcpServer;
 use kat0_nex0_context::{HandoffBuilder, NoopCompressor, count_tokens};
-use kat0_nex0_core::config::{McpServerConfig, Nex0Config, SUPPORTED_SCHEMA_VERSION};
+use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nex0_core::session::{SessionId, TokenBudget};
 use kat0_nex0_core::traits::CredentialProvider;
 use kat0_nex0_mcp::{
-    BrokerBindTarget, EnvCredentialProvider, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL,
-    PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
+    BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, EnvCredentialProvider,
+    McpBrokerService, McpBrokerServiceConfig, McpDiscoveryMode, McpPolicyEvaluator,
+    NoopToolEventRecorder, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
+    PROGRESSIVE_SEARCH_TOOL, ToolRegistry, build_local_upstream_client,
+    detect_duplicate_mcp_configs, serve_stdio_bridge,
 };
 use kat0_nex0_runtimes::{
     AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, RuntimeProbeReport,
@@ -54,7 +58,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Validate configuration, local SQLite WAL/FTS5 store, MCPHub readiness, and native runtimes.
+    /// Validate configuration, local SQLite WAL/FTS5 store, local MCP readiness, and native runtimes.
     Doctor,
     /// Start the Agent Client Protocol (ACP) stdio server for Zed and compatible clients.
     Acp,
@@ -68,6 +72,14 @@ enum Commands {
         #[command(subcommand)]
         action: ModelsAction,
     },
+    /// Inspect local MCP server configuration and manage persisted MCP tool grants.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Internal isolated STDIO bridge exposing kat0-nex0's local MCP broker.
+    #[command(hide = true)]
+    McpBridge,
     /// Inspect persisted logical sessions.
     Session {
         #[command(subcommand)]
@@ -77,6 +89,30 @@ enum Commands {
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// List configured local MCP servers and access mode.
+    List,
+    /// List persisted MCP tool grants for a workspace.
+    Grants {
+        /// Path to the workspace directory.
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Revoke persisted MCP tool grants for a workspace.
+    Revoke {
+        /// Path to the workspace directory.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Specific tool name to revoke (required unless --all is passed).
+        #[arg(long)]
+        tool: Option<String>,
+        /// Revoke every persisted MCP tool grant for the workspace.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -184,39 +220,6 @@ fn build_redactor_and_tracer(
         redactor.clone(),
     )?;
     Ok((redactor, tracer))
-}
-
-fn describe_server_credentials(server: &McpServerConfig, creds: &dyn CredentialProvider) -> String {
-    let mut sources = Vec::new();
-    if let Some(env_key) = &server.token_env {
-        let status = if creds.is_available(env_key) {
-            "present"
-        } else {
-            "missing"
-        };
-        sources.push(format!("env:{env_key}={status}"));
-    }
-    if let Some(file_path) = &server.token_file {
-        let status = if Path::new(file_path).exists() {
-            "present"
-        } else {
-            "missing"
-        };
-        sources.push(format!("token_file={status}"));
-    }
-    if let (Some(service), Some(account)) = (&server.keyring_service, &server.keyring_account) {
-        sources.push(format!("keyring:{service}/{account}=configured"));
-    }
-    if let Some(cmd) = &server.token_command
-        && let Some(program) = cmd.first()
-    {
-        sources.push(format!("token_command:{program}=configured"));
-    }
-    if sources.is_empty() {
-        "no-token-configured".to_owned()
-    } else {
-        sources.join(", ")
-    }
 }
 
 fn now_epoch_ms() -> i64 {
@@ -486,11 +489,13 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     );
 
     let broker_bind = BrokerBindTarget::ephemeral_loopback();
+    let cred_resolver = BrokerCredentialResolver::default();
     let policy_eval = McpPolicyEvaluator::new(config.permissions.mcp.clone());
     let default_unknown =
         policy_eval.evaluate_call("unknown", false, false, PermissionDecision::Allow);
     println!(
-        "[ok]   mcp:    mode={}, broker={broker_bind:?}, discovery={}, unknown_tool={default_unknown:?}",
+        "[ok]   mcp:    enabled={}, mode={}, broker={broker_bind:?}, discovery={}, unknown_tool={default_unknown:?}",
+        config.mcp.enabled,
         config.mcp.access_mode.as_str(),
         config.mcp.tool_discovery,
     );
@@ -499,12 +504,33 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
             "       progressive tools: {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}"
         );
     }
-    for (name, server) in &config.mcp.servers {
-        let cred_status = describe_server_credentials(server, &creds);
-        println!(
-            "       server '{name}': {} ({}, {cred_status})",
-            server.url, server.transport
-        );
+    if config.mcp.servers.is_empty() {
+        println!("       servers: none configured (local MCPs and MCPHub are optional)");
+    } else {
+        for (name, server) in &config.mcp.servers {
+            let cred_status = cred_resolver.describe_sources(server);
+            let target = server
+                .url
+                .as_deref()
+                .or(server.command.as_deref())
+                .unwrap_or("(unconfigured)");
+            println!(
+                "       server '{name}': role={}, transport={}, target={target}, enabled={}, creds=[{cred_status}]",
+                server.role.as_str(),
+                server.transport,
+                server.enabled,
+            );
+        }
+        let duplicates = detect_duplicate_mcp_configs(&config.mcp.servers);
+        for dup in duplicates {
+            println!(
+                "       [warn] duplicate global MCP '{}' in {} ({}): {}",
+                dup.entry_name,
+                dup.runtime_or_editor,
+                dup.config_path.display(),
+                dup.detail
+            );
+        }
     }
 
     let reports = probe_configured_runtimes(&config).await;
@@ -531,8 +557,144 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
             let registry =
                 AgentRegistry::from_config(&config, tracer.clone(), Some(store.clone()))?;
-            let server = AcpServer::new(config, store, registry, redactor, tracer);
+            let server = AcpServer::with_mcp_paths(
+                config,
+                store,
+                registry,
+                redactor,
+                tracer,
+                Some(paths.config_path),
+                Some(paths.db_path),
+            );
             server.serve_stdio().await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Mcp { action } => {
+            let (config, _) = load_config(&paths.config_path)?;
+            match action {
+                McpAction::List => {
+                    let cred_resolver = BrokerCredentialResolver::default();
+                    println!(
+                        "mode={}\tenabled={}\tdiscovery={}",
+                        config.mcp.access_mode.as_str(),
+                        config.mcp.enabled,
+                        config.mcp.tool_discovery
+                    );
+                    if config.mcp.servers.is_empty() {
+                        println!("No local MCP servers configured.");
+                    } else {
+                        for (name, server) in &config.mcp.servers {
+                            let target = server
+                                .url
+                                .as_deref()
+                                .or(server.command.as_deref())
+                                .unwrap_or("-");
+                            println!(
+                                "{name}\trole={}\ttransport={}\tenabled={}\t{target}\tcreds={}",
+                                server.role.as_str(),
+                                server.transport,
+                                server.enabled,
+                                cred_resolver.describe_sources(server)
+                            );
+                        }
+                    }
+                }
+                McpAction::Grants { workspace } => {
+                    let store = AsyncSqliteStore::open(&paths.db_path).await?;
+                    let root = canonicalize_workspace(&workspace)?;
+                    let grants = store.list_mcp_tool_grants(root.clone()).await?;
+                    if grants.is_empty() {
+                        println!("No MCP tool grants stored for {}.", root.as_str());
+                    } else {
+                        for grant in grants {
+                            println!(
+                                "{}\t{}\t{}",
+                                grant.tool_name,
+                                grant.decision.as_str(),
+                                grant.workspace_root.as_str()
+                            );
+                        }
+                    }
+                }
+                McpAction::Revoke {
+                    workspace,
+                    tool,
+                    all,
+                } => {
+                    let store = AsyncSqliteStore::open(&paths.db_path).await?;
+                    let root = canonicalize_workspace(&workspace)?;
+                    if all {
+                        let count = store
+                            .revoke_all_mcp_tool_grants(root.clone(), now_epoch_ms())
+                            .await?;
+                        println!("Revoked {count} MCP tool grant(s) for {}.", root.as_str());
+                    } else if let Some(tool_name) = tool {
+                        let removed = store
+                            .revoke_mcp_tool_grant(root.clone(), tool_name.clone(), now_epoch_ms())
+                            .await?;
+                        if removed {
+                            println!(
+                                "Revoked MCP tool grant '{tool_name}' for {}.",
+                                root.as_str()
+                            );
+                        } else {
+                            println!(
+                                "No MCP tool grant '{tool_name}' found for {}.",
+                                root.as_str()
+                            );
+                        }
+                    } else {
+                        return Err(CoreError::InvalidConfig(
+                            "specify either --tool <name> or --all".to_owned(),
+                        ));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::McpBridge => {
+            let (config, _) = load_config(&paths.config_path)?;
+            let store = AsyncSqliteStore::open(&paths.db_path).await?;
+            let cred_resolver = BrokerCredentialResolver::default();
+            let mut redactor = SecretRedactor::new();
+
+            let mut clients = Vec::new();
+            for (name, server_cfg) in &config.mcp.servers {
+                if !server_cfg.enabled {
+                    continue;
+                }
+                let client = build_local_upstream_client(
+                    name,
+                    server_cfg,
+                    config.limits.max_message_bytes,
+                    &cred_resolver,
+                    &mut redactor,
+                )
+                .await?;
+                clients.push(client);
+            }
+
+            let registry = ToolRegistry::new(clients);
+            if config.mcp.auto_discover {
+                let _ = registry.refresh().await;
+            }
+
+            let service = McpBrokerService::new(
+                registry.clone(),
+                McpBrokerServiceConfig {
+                    discovery_mode: McpDiscoveryMode::from_config_str(&config.mcp.tool_discovery),
+                    permissions: config.permissions.mcp.clone(),
+                    limits: config.limits,
+                },
+                redactor,
+                Some(store),
+                None,
+                Arc::new(DenyOnAskPrompter),
+                Arc::new(NoopToolEventRecorder),
+            );
+            let res = serve_stdio_bridge(service).await;
+            registry.shutdown_all().await;
+            res?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Agents { action } => {
@@ -708,9 +870,29 @@ mod tests {
 
     #[test]
     fn wire_tracer_redacts_configured_mcp_secret() -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+
+        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
         use kat0_nex0_core::redaction::WireDirection;
 
-        let cfg = Nex0Config::default();
+        let mut cfg = Nex0Config::default();
+        cfg.mcp.servers.insert(
+            "mcphub".to_owned(),
+            McpServerConfig {
+                enabled: true,
+                role: McpServerRole::Broker,
+                transport: "streamable-http".to_owned(),
+                url: Some("http://127.0.0.1:3000/mcp".to_owned()),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                token_env: Some("MCPHUB_TOKEN".to_owned()),
+                token_file: None,
+                keyring_service: None,
+                keyring_account: None,
+                token_command: None,
+            },
+        );
         let creds = StaticCredentialProvider {
             expected_key: "MCPHUB_TOKEN",
             secret: "tok_live_mcphub_secret_999",
@@ -730,24 +912,29 @@ mod tests {
 
     #[test]
     fn describe_server_credentials_lists_gui_sources_without_leaking_values() {
+        use std::collections::BTreeMap;
+
+        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
+
         let server = McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Broker,
             transport: "streamable-http".to_owned(),
-            url: "http://127.0.0.1:3000/mcp".to_owned(),
+            url: Some("http://127.0.0.1:3000/mcp".to_owned()),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
             token_env: Some("MCPHUB_TOKEN".to_owned()),
             token_file: None,
             keyring_service: Some("kat0-nex0".to_owned()),
             keyring_account: Some("mcphub".to_owned()),
             token_command: Some(vec!["pass".to_owned(), "show".to_owned()]),
         };
-        let creds = StaticCredentialProvider {
-            expected_key: "MCPHUB_TOKEN",
-            secret: "never-printed-secret",
-        };
-        let summary = describe_server_credentials(&server, &creds);
-        assert!(summary.contains("env:MCPHUB_TOKEN=present"));
+        let resolver = BrokerCredentialResolver::default();
+        let summary = resolver.describe_sources(&server);
+        assert!(summary.contains("env:MCPHUB_TOKEN="));
         assert!(summary.contains("keyring:kat0-nex0/mcphub=configured"));
         assert!(summary.contains("token_command:pass=configured"));
-        assert!(!summary.contains("never-printed-secret"));
     }
 
     #[tokio::test]

@@ -75,12 +75,30 @@ impl ManagedProcess {
         stdout: Stdio,
         stderr: Stdio,
     ) -> Result<Self, std::io::Error> {
+        Self::spawn_with_env(program, args, current_dir, &[], stdin, stdout, stderr)
+    }
+
+    /// Spawns `program` with separated `args`, optional working directory, and
+    /// explicit extra environment variables inside its own Unix process group.
+    pub(crate) fn spawn_with_env(
+        program: &str,
+        args: &[String],
+        current_dir: Option<&Path>,
+        extra_env: &[(String, String)],
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Result<Self, std::io::Error> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
             .kill_on_drop(true);
+
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
 
         if let Some(dir) = current_dir {
             cmd.current_dir(dir);

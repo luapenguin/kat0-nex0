@@ -7,7 +7,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use kat0_nex0_core::mcp::McpToolGrant;
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, PermissionDecision, TrustScope, WorkspaceTrustRecord,
+};
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionEvent,
@@ -944,6 +947,175 @@ impl SessionStore for SqliteStore {
             content_bytes,
             created_at_ms,
         }))
+    }
+
+    fn set_mcp_tool_grant(&self, grant: &McpToolGrant) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| CoreError::Storage(format!("failed to begin grant tx: {err}")))?;
+        tx.execute(
+            "INSERT INTO mcp_tool_grants (workspace_root, tool_name, decision, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace_root, tool_name) DO UPDATE SET
+                 decision = excluded.decision,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                grant.workspace_root.as_str(),
+                &grant.tool_name,
+                grant.decision.as_str(),
+                grant.updated_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to upsert mcp_tool_grant: {err}")))?;
+        tx.execute(
+            "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                grant.workspace_root.as_str(),
+                format!("mcp_grant:{}", grant.tool_name),
+                grant.decision.as_str(),
+                grant.updated_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to audit mcp_tool_grant: {err}")))?;
+        tx.commit()
+            .map_err(|err| CoreError::Storage(format!("failed to commit grant tx: {err}")))?;
+        Ok(())
+    }
+
+    fn get_mcp_tool_grant(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        tool_name: &str,
+    ) -> Result<Option<McpToolGrant>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT decision, updated_at_ms
+                 FROM mcp_tool_grants
+                 WHERE workspace_root = ?1 AND tool_name = ?2",
+                params![workspace_root.as_str(), tool_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        match row {
+            None => Ok(None),
+            Some((raw_decision, updated_at_ms)) => Ok(Some(McpToolGrant {
+                workspace_root: workspace_root.clone(),
+                tool_name: tool_name.to_owned(),
+                decision: PermissionDecision::parse(&raw_decision)?,
+                updated_at_ms,
+            })),
+        }
+    }
+
+    fn list_mcp_tool_grants(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+    ) -> Result<Vec<McpToolGrant>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT tool_name, decision, updated_at_ms
+                 FROM mcp_tool_grants
+                 WHERE workspace_root = ?1
+                 ORDER BY tool_name ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query(params![workspace_root.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+        {
+            let tool_name: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let decision_raw: String = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let updated_at_ms: i64 = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+            out.push(McpToolGrant {
+                workspace_root: workspace_root.clone(),
+                tool_name,
+                decision: PermissionDecision::parse(&decision_raw)?,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn revoke_mcp_tool_grant(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        tool_name: &str,
+        revoked_at_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| CoreError::Storage(format!("failed to begin revoke tx: {err}")))?;
+        let removed = tx
+            .execute(
+                "DELETE FROM mcp_tool_grants
+                 WHERE workspace_root = ?1 AND tool_name = ?2",
+                params![workspace_root.as_str(), tool_name],
+            )
+            .map_err(|err| CoreError::Storage(format!("failed to revoke mcp_tool_grant: {err}")))?;
+        if removed > 0 {
+            tx.execute(
+                "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    workspace_root.as_str(),
+                    format!("mcp_revoke:{tool_name}"),
+                    "revoked",
+                    revoked_at_ms,
+                ],
+            )
+            .map_err(|err| {
+                CoreError::Storage(format!("failed to audit mcp_tool_grant revoke: {err}"))
+            })?;
+        }
+        tx.commit()
+            .map_err(|err| CoreError::Storage(format!("failed to commit revoke tx: {err}")))?;
+        Ok(removed > 0)
+    }
+
+    fn revoke_all_mcp_tool_grants(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| CoreError::Storage(format!("failed to begin revoke_all tx: {err}")))?;
+        let removed = tx
+            .execute(
+                "DELETE FROM mcp_tool_grants WHERE workspace_root = ?1",
+                params![workspace_root.as_str()],
+            )
+            .map_err(|err| {
+                CoreError::Storage(format!("failed to revoke all mcp_tool_grants: {err}"))
+            })?;
+        if removed > 0 {
+            tx.execute(
+                "INSERT INTO permission_audit (workspace_root, action, scope, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    workspace_root.as_str(),
+                    "mcp_revoke_all",
+                    "revoked",
+                    revoked_at_ms,
+                ],
+            )
+            .map_err(|err| CoreError::Storage(format!("failed to audit mcp_revoke_all: {err}")))?;
+        }
+        tx.commit()
+            .map_err(|err| CoreError::Storage(format!("failed to commit revoke_all tx: {err}")))?;
+        Ok(removed)
     }
 }
 

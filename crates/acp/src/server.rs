@@ -4,7 +4,7 @@
 //! transports for deterministic contract tests).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +28,7 @@ use kat0_nex0_core::session::{
     WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::NewSessionEvent;
+use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager};
 use kat0_nex0_runtimes::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError,
     build_notification, build_response_err, build_response_ok, parse_frame, read_bounded_line,
@@ -37,10 +38,13 @@ use kat0_nex0_runtimes::{AgentRegistry, UnifiedCatalog, capture_workspace_snapsh
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 
 use crate::config_options::{SessionSelection, build_config_options};
+use crate::mcp_bridge::{
+    AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
+};
 
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
@@ -65,15 +69,19 @@ struct ServerState {
     config: Nex0Config,
     store: AsyncSqliteStore,
     registry: AgentRegistry,
-    redactor: SecretRedactor,
+    redactor: RwLock<SecretRedactor>,
     catalog: Mutex<Option<UnifiedCatalog>>,
     sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
+    mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
+    active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    config_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
     next_session_seq: AtomicU64,
     next_turn_seq: AtomicU64,
 }
 
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nex0`'s
-/// shared session store and native runtime adapters.
+/// shared session store, local MCP manager, and native runtime adapters.
 #[derive(Debug)]
 pub struct AcpServer {
     state: Arc<ServerState>,
@@ -91,14 +99,33 @@ impl AcpServer {
         redactor: SecretRedactor,
         tracer: WireTracer,
     ) -> Self {
+        Self::with_mcp_paths(config, store, registry, redactor, tracer, None, None)
+    }
+
+    /// Creates a new [`AcpServer`] carrying explicit `config_path` and `db_path`
+    /// for STDIO MCP bridge spawning when `mcp.broker.transport = "stdio"`.
+    #[must_use]
+    pub fn with_mcp_paths(
+        config: Nex0Config,
+        store: AsyncSqliteStore,
+        registry: AgentRegistry,
+        redactor: SecretRedactor,
+        tracer: WireTracer,
+        config_path: Option<PathBuf>,
+        db_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             state: Arc::new(ServerState {
                 config,
                 store,
                 registry,
-                redactor,
+                redactor: RwLock::new(redactor),
                 catalog: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
+                mcp_manager: RwLock::new(None),
+                active_turn_attribution: Arc::new(RwLock::new(None)),
+                config_path,
+                db_path,
                 next_session_seq: AtomicU64::new(1),
                 next_turn_seq: AtomicU64::new(1),
             }),
@@ -135,6 +162,61 @@ impl AcpServer {
                 }
             }
         });
+
+        let outbound_rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let prompter = Arc::new(AcpMcpPrompter::new(
+            Arc::clone(&outbound_rpc),
+            Arc::clone(&self.state.active_turn_attribution),
+        ));
+        let mut active_redactor = self.state.redactor.read().await.clone();
+        let recorder = Arc::new(AcpMcpEventRecorder::new(
+            self.state.store.clone(),
+            active_redactor.clone(),
+            self.state.config.limits,
+            Arc::clone(&self.state.active_turn_attribution),
+        ));
+        let cred_resolver = BrokerCredentialResolver::default();
+        match LocalMcpManager::start(
+            &self.state.config,
+            Some(self.state.store.clone()),
+            &mut active_redactor,
+            &cred_resolver,
+            prompter,
+            recorder,
+            None,
+            self.state.config_path.clone(),
+            self.state.db_path.clone(),
+        )
+        .await
+        {
+            Ok((manager, report)) => {
+                {
+                    let mut redactor_slot = self.state.redactor.write().await;
+                    *redactor_slot = active_redactor;
+                }
+                for dup in &report.duplicate_warnings {
+                    tracing::warn!(
+                        "duplicate global MCP entry '{}' in {} ({}): {}",
+                        dup.entry_name,
+                        dup.runtime_or_editor,
+                        dup.config_path.display(),
+                        dup.detail
+                    );
+                }
+                for warn in &report.discovery_warnings {
+                    tracing::warn!(
+                        "local MCP server '{}' discovery warning: {}",
+                        warn.server_name,
+                        warn.reason
+                    );
+                }
+                let mut slot = self.state.mcp_manager.write().await;
+                *slot = Some(Arc::new(manager));
+            }
+            Err(err) => {
+                tracing::warn!("local MCP manager initialization degraded cleanly: {err}");
+            }
+        }
 
         let mut prompt_tasks: JoinSet<()> = JoinSet::new();
 
@@ -197,15 +279,23 @@ impl AcpServer {
                         self.handle_session_cancel(params).await;
                     }
                 }
-                InboundFrame::Response { .. } => {}
+                InboundFrame::Response { id, result, error } => {
+                    outbound_rpc.resolve_response(id, result, error).await;
+                }
             }
         }
 
-        // Reap or abort in-flight turn tasks and shut down every supervised runtime group.
+        // Reap or abort in-flight turn tasks, shut down local MCP brokers/servers,
+        // and terminate every supervised runtime process group.
         prompt_tasks.abort_all();
         while prompt_tasks.join_next().await.is_some() {}
+        if let Some(mcp_mgr) = self.state.mcp_manager.write().await.take() {
+            mcp_mgr.shutdown().await;
+            drop(mcp_mgr);
+        }
         self.state.registry.shutdown_all().await;
 
+        drop(outbound_rpc);
         drop(out_tx);
         let _ = writer_task.await;
         Ok(())
@@ -296,6 +386,10 @@ impl AcpServer {
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
         let config_options = build_config_options(&catalog, &selection);
+
+        if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
+            mcp_mgr.bind_workspace(Some(cwd.clone())).await;
+        }
 
         {
             let mut sessions = self.state.sessions.lock().await;
@@ -638,7 +732,7 @@ async fn execute_reserved_prompt(
     .await?;
 
     if let Some(pkg) = &handoff_pkg {
-        let redacted_handoff = state.redactor.redact(&pkg.rendered);
+        let redacted_handoff = state.redactor.read().await.redact(&pkg.rendered);
         state
             .store
             .append_event(NewSessionEvent {
@@ -655,7 +749,7 @@ async fn execute_reserved_prompt(
     }
 
     // 3. Append the user's current prompt as a protected critical event.
-    let redacted_prompt = state.redactor.redact(&prompt_text);
+    let redacted_prompt = state.redactor.read().await.redact(&prompt_text);
     let user_prompt_event = state
         .store
         .append_event(NewSessionEvent {
@@ -669,6 +763,19 @@ async fn execute_reserved_prompt(
         })
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    // Bind local MCP manager to the active session workspace and turn attribution.
+    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+        mcp_mgr.bind_workspace(Some(cwd.clone())).await;
+    }
+    {
+        let mut attr = state.active_turn_attribution.write().await;
+        *attr = Some(ActiveTurnAttribution {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            runtime_id: model.runtime_id.clone(),
+        });
+    }
 
     // 4. Obtain or start the native runtime session.
     let mut native_session = match existing_native {
@@ -688,6 +795,7 @@ async fn execute_reserved_prompt(
 
     set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
 
+    let turn_redactor = state.redactor.read().await.clone();
     let input = PromptInput {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
@@ -700,7 +808,7 @@ async fn execute_reserved_prompt(
 
     // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
     let outcome = match adapter
-        .run_turn(input, make_turn_sink(out_tx, &session_id, &state.redactor))
+        .run_turn(input, make_turn_sink(out_tx, &session_id, &turn_redactor))
         .await
     {
         Ok(outcome) => outcome,
@@ -709,7 +817,7 @@ async fn execute_reserved_prompt(
                 "native session '{}' lost for runtime '{}': {}; reconstructing conservatively",
                 native_session.native_session_id,
                 model.runtime_id,
-                state.redactor.redact(&reason)
+                turn_redactor.redact(&reason)
             );
             state
                 .store
@@ -745,7 +853,7 @@ async fn execute_reserved_prompt(
             .await?;
 
             if let Some(pkg) = &reconstructed {
-                let redacted_handoff = state.redactor.redact(&pkg.rendered);
+                let redacted_handoff = turn_redactor.redact(&pkg.rendered);
                 state
                     .store
                     .append_event(NewSessionEvent {
@@ -774,18 +882,23 @@ async fn execute_reserved_prompt(
             adapter
                 .run_turn(
                     retry_input,
-                    make_turn_sink(out_tx, &session_id, &state.redactor),
+                    make_turn_sink(out_tx, &session_id, &turn_redactor),
                 )
                 .await
                 .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
         }
-        Err(err) => return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string())),
+        Err(err) => {
+            *state.active_turn_attribution.write().await = None;
+            return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string()));
+        }
     };
+
+    *state.active_turn_attribution.write().await = None;
 
     // 6. Persist redacted reply (spilling oversized outputs to payload_blobs).
     let mut last_event_id = user_prompt_event.event_id;
     if !outcome.final_text.is_empty() {
-        let redacted_reply = state.redactor.redact(&outcome.final_text);
+        let redacted_reply = turn_redactor.redact(&outcome.final_text);
         let stored_content = maybe_spill_large_output(
             &state.store,
             redacted_reply,
@@ -840,8 +953,12 @@ async fn start_and_register_native_session(
     model_id: &str,
     reasoning: Option<&str>,
 ) -> Result<NativeSessionHandle, JsonRpcError> {
+    let injections = match state.mcp_manager.read().await.clone() {
+        Some(mgr) => mgr.injections().to_vec(),
+        None => Vec::new(),
+    };
     let started = adapter
-        .start_session(session_id, cwd, model_id, reasoning)
+        .start_session(session_id, cwd, model_id, reasoning, &injections)
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     state
@@ -932,7 +1049,11 @@ async fn capture_and_record_workspace_drift(
     };
 
     if drifted {
-        let diff_summary = state.redactor.redact(&effective_snap.render_summary());
+        let diff_summary = state
+            .redactor
+            .read()
+            .await
+            .redact(&effective_snap.render_summary());
         state
             .store
             .append_event(NewSessionEvent {

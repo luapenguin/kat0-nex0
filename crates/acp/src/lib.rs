@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod config_options;
+mod mcp_bridge;
 mod server;
 
 pub use server::AcpServer;

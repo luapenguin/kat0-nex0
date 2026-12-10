@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod error;
+pub mod mcp;
 pub mod permissions;
 pub mod redaction;
 pub mod runtime;
