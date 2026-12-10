@@ -2,35 +2,43 @@
 
 ## Scope and status
 
-`kat0-nex0` is under active development toward its MVP (`v0.1.0`). This document defines the architecture's mandatory security invariants and explains how to report vulnerabilities responsibly.
+`kat0-nex0` (`v0.1.0` MVP) enforces strict security invariants across its modular Rust workspace (`kat0-nex0-core`, `kat0-nex0-context`, `kat0-nex0-store`, `kat0-nex0-mcp`, `kat0-nex0-runtimes`, `kat0-nex0-acp`, and the `kat0-nex0` CLI). This document defines those non-negotiable invariants and explains how to report vulnerabilities responsibly.
 
 ## Non-negotiable security invariants
 
 1. **Memory safety and explicit error handling:**
-   - `#![forbid(unsafe_code)]` is enforced throughout the core workspace.
-   - No `unwrap()`, `expect()`, `panic!()`, `dbg!()`, `todo!()`, or `unimplemented!()` in production code paths.
+   - `#![forbid(unsafe_code)]` is enforced across the entire workspace.
+   - No `unwrap()`, `expect()`, `panic!()`, `dbg!()`, `todo!()`, or `unimplemented!()` in production code paths (enforced by workspace Clippy lints and AST audits).
 2. **Native authentication integrity:**
-   - `kat0-nex0` invokes the installed official binaries directly (`codex`, `agy`, and eventually `opencode`).
+   - `kat0-nex0` invokes the installed official binaries directly (`codex`, `agy`, and future ACP runtimes).
    - It **never** extracts OAuth tokens, proxies private inference traffic, or merges official binaries.
-3. **MCPHub broker isolation:**
-   - MCPHub's upstream URL and credentials are kept exclusively in the local broker process. Credentials are handled by `CredentialProvider` and wrapped with `secrecy`.
-   - Credentials are **never** exposed in child process environment variables, prompts, history, logs, or `--trace-wire` traces.
-   - The local broker runs either over *loopback* only (`127.0.0.1` on an ephemeral port) with per-session authentication or over isolated STDIO.
-   - `kat0-nex0` **never** automatically modifies `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or Zed's `context_servers` settings.
-4. **Workspace authorization and defense in depth:**
+3. **Strictly local MCP management and credential isolation:**
+   - MCP servers and MCPHub are optional (`mcp.servers = {}` by default). When configured, every server must use a strictly local transport (`stdio` or loopback `http://127.0.0.1` / `http://[::1]` without embedded `userinfo`). Remote MCP URLs are rejected during configuration validation and runtime startup.
+   - Upstream MCP credentials are resolved strictly inside `kat0-nex0` via `BrokerCredentialResolver` (`token_env`, owner-only `0600` `token_file`, OS `keyring`, or shell-free `token_command`) and wrapped with `secrecy` / `zeroize`.
+   - Upstream credentials are **never** exposed in child process environment variables, prompts, history, logs, `--trace-wire` traces, or compressed context.
+   - Local HTTP brokers bind exclusively to ephemeral loopback addresses (`127.0.0.1:0`) with constant-time per-session Bearer authentication (or isolated per-session STDIO bridges).
+   - `kat0-nex0` **never** modifies `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or Zed's `context_servers` settings (read-only duplicate detection only).
+4. **Workspace authorization, `cap-std` confinement, and defense in depth:**
    - The `cwd` received over ACP provides context only. It **never** grants trust or acts as a sandbox.
-   - Effective permissions are always the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCPHub`. No layer or adapter can weaken a `Deny` or an `Ask` decision.
-   - Policy tables (`workspace_policies`, `mcp_tool_grants`) and the audit table (`permission_audit`) are stored separately from the tables that provide context to models. Prompt injection cannot modify them.
+   - Filesystem mediation uses descriptor-based `cap-std` confinement inside `CanonicalWorkspaceRoot`, blocking `..` traversal, sibling-prefix bypasses, and symlink escapes.
+   - Effective permissions are always the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. No layer or adapter can weaken a `Deny` or `Ask` decision.
+   - `sudo` and personal credential paths (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `.env`, etc.) are denied by default.
+   - Policy tables (`workspace_policies`, `mcp_tool_grants`) and the audit table (`permission_audit`) are stored separately from session event tables delivered to language models. Prompt injection cannot modify them.
+   - Hot workspace revocation (`nex0/workspace/revoke`) immediately clears persisted trust and cancels active turns running in that workspace.
    - On Unix, the local data directory (`~/.local/share/nex0/`) and SQLite database (`nex0.db`) are protected by restrictive owner-only permissions (`0700` and `0600`, respectively).
-5. **Boundary validation and subprocess isolation:**
-   - The configuration file (`~/.config/nex0/nex0.toml`) is validated with `#[serde(deny_unknown_fields)]`. Message sizes, tool output sizes, and handoff budgets are bounded.
-   - Subprocesses are launched with `tokio::process::Command` and separate arguments (no shell). On Unix, they are isolated in process groups (`process_group(0)`) and shut down using `rustix::process`: `SIGTERM`, then a grace period, then `SIGKILL` if needed.
+5. **Local context optimization and verbatim protection:**
+   - Prompt compression runs strictly locally (`context.compression.execution = "local"` is enforced); remote generative compression APIs are forbidden.
+   - Critical directives, task state, Git diffs, fenced code blocks, compiler errors, and exact CLI commands are never subjected to lossy compression (`VerbatimShield` verifies 100% span restoration and falls back automatically to `uncompressed` on any mismatch or error).
+   - Original append-only history is stored intact separately from compressed handoff views.
+6. **Boundary validation and zero-orphan subprocess isolation:**
+   - `~/.config/nex0/nex0.toml` is validated with `#[serde(deny_unknown_fields)]`, bounded `max_handoff_tokens` (`1..=128_000`), bounded payload quotas (`PayloadLimits`), and explicit permission profiles (`workspace-write` | `read-only`).
+   - Subprocesses are launched with `tokio::process::Command` (or `std::process::Command` in the optional `llmlingua-reference` feature) using separated arguments (no shell interpolation). On Unix, child runtimes run in isolated process groups (`process_group(0)`) and shut down cleanly via `rustix::process` (`SIGTERM` → grace period → `SIGKILL`) on `EOF` or termination, leaving zero orphan processes.
 
 ## Explicit limits
 
 - `kat0-nex0` does not replace operating system sandboxes or the native restrictions of external runtimes.
-- Turns in the `uncertain` state whose external effects have not been confirmed are not retried automatically.
-- MCP tool output and prior agent history are explicitly marked as untrusted data to guard against prompt injection.
+- Turns in the `uncertain` state whose external effects have not been confirmed are never retried automatically and never advance checkpoints.
+- MCP tool outputs and prior agent narratives are explicitly framed as untrusted data to mitigate prompt injection.
 
 ## Responsible vulnerability reporting
 

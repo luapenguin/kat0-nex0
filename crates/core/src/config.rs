@@ -91,10 +91,46 @@ impl Nex0Config {
                 "orchestrator.max_parallel_agents must be >= 1".to_owned(),
             ));
         }
-        if self.context.max_handoff_tokens == 0 {
+        if self.context.max_handoff_tokens == 0 || self.context.max_handoff_tokens > 128_000 {
             return Err(CoreError::InvalidConfig(
-                "context.max_handoff_tokens must be > 0".to_owned(),
+                "context.max_handoff_tokens must be in 1..=128000".to_owned(),
             ));
+        }
+        if self.context.compression.execution != "local" {
+            return Err(CoreError::InvalidConfig(format!(
+                "context.compression.execution must be 'local' (remote compression APIs are forbidden), got '{}'",
+                self.context.compression.execution
+            )));
+        }
+        if !matches!(
+            self.context.compression.backend.as_str(),
+            "local" | "llmlingua-2-local" | "reference" | "noop"
+        ) {
+            return Err(CoreError::InvalidConfig(format!(
+                "context.compression.backend must be 'local', 'llmlingua-2-local', 'reference', or 'noop', got '{}'",
+                self.context.compression.backend
+            )));
+        }
+        if self.context.compression.fallback != "uncompressed" {
+            return Err(CoreError::InvalidConfig(format!(
+                "context.compression.fallback must be 'uncompressed', got '{}'",
+                self.context.compression.fallback
+            )));
+        }
+        if self.context.compression.enabled && !self.context.compression.preserve_critical_content {
+            return Err(CoreError::InvalidConfig(
+                "context.compression.preserve_critical_content must remain true when compression is enabled"
+                    .to_owned(),
+            ));
+        }
+        if !matches!(
+            self.permissions.profile.as_str(),
+            "workspace-write" | "read-only"
+        ) {
+            return Err(CoreError::InvalidConfig(format!(
+                "permissions.profile must be 'workspace-write' or 'read-only', got '{}'",
+                self.permissions.profile
+            )));
         }
         if !self.agents.contains_key(&self.orchestrator.default_agent) {
             return Err(CoreError::InvalidConfig(format!(
@@ -586,7 +622,7 @@ fn default_incremental() -> String {
 }
 
 const fn default_max_handoff_tokens() -> usize {
-    8000
+    4000
 }
 
 /// Local SQLite FTS5 retrieval settings.
@@ -668,7 +704,7 @@ fn default_model() -> String {
 }
 
 fn default_backend() -> String {
-    "reference".to_owned()
+    "local".to_owned()
 }
 
 fn default_fallback() -> String {
@@ -1012,10 +1048,55 @@ mod tests {
     fn default_config_roundtrips_and_validates() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = Nex0Config::default();
         cfg.validate()?;
+        assert_eq!(cfg.context.max_handoff_tokens, 4000);
+        assert_eq!(cfg.context.compression.backend, "local");
+        assert_eq!(cfg.context.compression.execution, "local");
+        assert!(cfg.context.compression.preserve_critical_content);
         let serialized = toml::to_string_pretty(&cfg)?;
         let reparsed = Nex0Config::from_toml_str(&serialized)?;
         assert_eq!(cfg, reparsed);
         Ok(())
+    }
+
+    #[test]
+    fn enforces_v010_compression_budget_and_permission_profile_boundaries() {
+        let remote_compression = r#"
+schema_version = 1
+[context.compression]
+execution = "remote"
+"#;
+        assert!(Nex0Config::from_toml_str(remote_compression).is_err());
+
+        let disable_critical_protection = r#"
+schema_version = 1
+[context.compression]
+enabled = true
+preserve_critical_content = false
+"#;
+        assert!(Nex0Config::from_toml_str(disable_critical_protection).is_err());
+
+        let huge_handoff_budget = r#"
+schema_version = 1
+[context]
+max_handoff_tokens = 250000
+"#;
+        assert!(Nex0Config::from_toml_str(huge_handoff_budget).is_err());
+
+        let bad_profile = r#"
+schema_version = 1
+[permissions]
+profile = "danger-full-access"
+"#;
+        assert!(Nex0Config::from_toml_str(bad_profile).is_err());
+
+        let valid_ro = r#"
+schema_version = 1
+[permissions]
+profile = "read-only"
+[context.compression]
+backend = "noop"
+"#;
+        assert!(Nex0Config::from_toml_str(valid_ro).is_ok());
     }
 
     #[test]

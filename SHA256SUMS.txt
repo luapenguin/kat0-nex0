@@ -1,0 +1,1 @@
+2127b0c43465fbf702b6da40b2b09243842b39965aeac49fa843443b3ad2dd71  target/release/kat0-nex0
