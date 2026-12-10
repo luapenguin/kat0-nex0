@@ -17,6 +17,17 @@ mod sqlite;
 pub use async_store::AsyncSqliteStore;
 pub use sqlite::StoreHealth;
 
+/// Runs a synchronous callback against a fresh in-memory SQLite v4 store
+/// (for offline retrieval benchmarks executed inside `spawn_blocking`).
+pub fn with_in_memory_store<T>(
+    f: impl FnOnce(
+        &dyn kat0_nex0_core::traits::SessionStore,
+    ) -> Result<T, kat0_nex0_core::error::CoreError>,
+) -> Result<T, kat0_nex0_core::error::CoreError> {
+    let store = sqlite::SqliteStore::open_in_memory()?;
+    f(&store)
+}
+
 #[cfg(test)]
 use sqlite::SqliteStore;
 
@@ -84,7 +95,7 @@ mod tests {
         }
 
         let reopened = SqliteStore::open(&db_path)?;
-        let matches = reopened.search_events(&session_id, "FTS5", 10)?;
+        let matches = reopened.search_events(&session_id, "FTS5", 10, None)?;
         assert_eq!(matches.len(), 1);
         assert!(matches[0].content.contains("WAL"));
 
@@ -254,7 +265,7 @@ mod tests {
         assert_eq!(events_b.len(), 10);
 
         let hits = inst_b
-            .search_events(session_a.clone(), "wal_marker", 20)
+            .search_events(session_a.clone(), "wal_marker", 20, None)
             .await?;
         assert_eq!(hits.len(), 10);
 
@@ -372,6 +383,7 @@ mod tests {
                 session_id.clone(),
                 "kat0-nex0::session/load (fts5)* \"unclosed",
                 5,
+                None,
             )
             .await?;
         assert_eq!(hits.len(), 1);
@@ -542,6 +554,99 @@ mod tests {
         assert_eq!(metrics[1].real_output_tokens, None);
         assert!(metrics[1].used_fallback);
         assert_eq!(metrics[1].compressor_backend, "llmlingua-reference");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fts5_v4_porter_unicode61_stopwords_technical_anchors_and_blob_isolation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let s1 = SessionId::new("sess-fts-v4-a")?;
+        let s2 = SessionId::new("sess-fts-v4-b")?;
+        let codex = RuntimeId::new("codex")?;
+        store.ensure_session(s1.clone(), None, 1000).await?;
+        store.ensure_session(s2.clone(), None, 1000).await?;
+
+        // Event 1: diacritics + Spanish + Rust error code E0382
+        let ev1 = store
+            .append_event(NewSessionEvent {
+                session_id: s1.clone(),
+                turn_id: TurnId::new("t1")?,
+                runtime_id: codex.clone(),
+                kind: EventKind::ToolResult,
+                criticality: Criticality::Critical,
+                content: "La compilación falló con error[E0382] en crates/acp/src/server.rs"
+                    .to_owned(),
+                created_at_ms: 1001,
+            })
+            .await?;
+
+        // Event 2: English stemming test ("compiling" vs "compiled")
+        let ev2 = store
+            .append_event(NewSessionEvent {
+                session_id: s1.clone(),
+                turn_id: TurnId::new("t2")?,
+                runtime_id: codex.clone(),
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Compressible,
+                content: "Successfully compiled the worker thread pool".to_owned(),
+                created_at_ms: 1002,
+            })
+            .await?;
+
+        // Event 3: Handoff event (must NEVER appear in search_events results)
+        let _ev3 = store
+            .append_event(NewSessionEvent {
+                session_id: s1.clone(),
+                turn_id: TurnId::new("t3")?,
+                runtime_id: codex.clone(),
+                kind: EventKind::Handoff,
+                criticality: Criticality::Critical,
+                content: "Internal handoff mentioning E0382 compilacion".to_owned(),
+                created_at_ms: 1003,
+            })
+            .await?;
+
+        // Event 4: payload_ref isolation test
+        let blob = PayloadBlob::from_bytes(b"secret-safe-log".to_vec(), 1004);
+        let blob_hash = blob.blob_hash.clone();
+        store.put_payload_blob(blob).await?;
+        let _ev4 = store
+            .append_event(NewSessionEvent {
+                session_id: s1.clone(),
+                turn_id: TurnId::new("t4")?,
+                runtime_id: codex,
+                kind: EventKind::ToolResult,
+                criticality: Criticality::Compressible,
+                content: format!("spilled log [payload_ref:{}]", blob_hash.as_str()),
+                created_at_ms: 1005,
+            })
+            .await?;
+
+        // Long conversational Spanish prompt with >12 filler words before the key code "E0382"
+        // and unaccented "compilacion" -> must match accented "compilación" + "E0382"!
+        let hits = store
+            .search_events(
+                s1.clone(),
+                "por favor puedes revisar este problema con la y de los datos sobre la compilacion del codigo E0382",
+                5,
+                Some(ev2.event_id),
+            )
+            .await?;
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].event_id, ev1.event_id);
+        assert!(hits.iter().all(|h| h.kind != EventKind::Handoff));
+
+        // English Porter stemming: "compiling" matches "compiled".
+        let stem_hits = store
+            .search_events(s1.clone(), "compiling", 5, None)
+            .await?;
+        assert_eq!(stem_hits.len(), 1);
+        assert_eq!(stem_hits[0].event_id, ev2.event_id);
+
+        // Session isolation for payload_ref blobs.
+        assert!(store.session_references_blob(s1, blob_hash.clone()).await?);
+        assert!(!store.session_references_blob(s2, blob_hash).await?);
         Ok(())
     }
 }

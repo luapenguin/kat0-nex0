@@ -27,6 +27,7 @@ mod chunker;
 mod llmlingua;
 #[cfg(feature = "llmlingua-reference")]
 mod reference;
+mod retrieval_bench;
 
 pub use benchmark::{
     ContextBenchmarkReport, StrategyBenchmarkResult, read_peak_rss_kb, run_context_benchmark,
@@ -38,6 +39,10 @@ pub use llmlingua::{
 };
 #[cfg(feature = "llmlingua-reference")]
 pub use reference::{ReferenceProcessCompressor, ReferenceProcessConfig};
+pub use retrieval_bench::{
+    EndToEndRetrievalStrategy, RetrievalBenchmarkReport, RetrievalCaseResult,
+    run_retrieval_benchmark,
+};
 
 /// Baseline no-op compressor that returns text unchanged.
 #[derive(Debug, Clone, Copy, Default)]
@@ -211,6 +216,18 @@ impl HandoffBuilder {
             .saturating_add(count_lines_tokens(&workspace_section));
         let remaining_budget = self.budget.max_tokens().saturating_sub(critical_tokens);
 
+        // Reserve an explicit retrieval quota (~20%, minimum 128 tokens capped at
+        // remaining_budget) whenever FTS5 hits or spilled payload references are present
+        // so compressible narrative never starves `<tool_output_refs>`.
+        let has_retrieval_items =
+            !input.retrieved_events.is_empty() || !input.tool_output_refs.is_empty();
+        let retrieval_reserve = if has_retrieval_items {
+            (remaining_budget / 5).max(128).min(remaining_budget)
+        } else {
+            0
+        };
+        let narrative_budget = remaining_budget.saturating_sub(retrieval_reserve);
+
         let mut used_fallback = false;
         let mut compression_ms = 0u64;
         let mut compression_saved_tokens = 0usize;
@@ -219,7 +236,7 @@ impl HandoffBuilder {
         } else {
             let narrative_raw = compressible_blocks.join("\n\n");
             let raw_narrative_tokens = count_tokens(&narrative_raw);
-            let sub_limit = remaining_budget.max(1);
+            let sub_limit = narrative_budget.max(1);
             let started = Instant::now();
             let candidate = match TokenBudget::new(sub_limit)
                 .and_then(|sub_budget| compressor.compress(&narrative_raw, sub_budget))
@@ -236,11 +253,13 @@ impl HandoffBuilder {
                 }
             };
             compression_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            fit_compressible_to_budget(&candidate, remaining_budget)
+            fit_compressible_to_budget(&candidate, narrative_budget)
         };
 
         let narrative_tokens = count_tokens(&narrative_final);
-        let refs_budget = remaining_budget.saturating_sub(narrative_tokens);
+        let refs_budget = remaining_budget
+            .saturating_sub(narrative_tokens)
+            .max(retrieval_reserve);
         let ref_lines = collect_tool_and_fts_refs(
             input.tool_output_refs,
             input.retrieved_events,
@@ -343,9 +362,9 @@ fn count_lines_tokens(lines: &[String]) -> usize {
 /// `budget_tokens`, preserving the most recent context and never affecting
 /// critical verbatim sections.
 fn fit_compressible_to_budget(text: &str, budget_tokens: usize) -> String {
+    const OMISSION_MARKER: &str = "[earlier narrative omitted due to token budget; recoverable via session_recall / resolve_payload_ref]";
     if budget_tokens == 0 {
-        return "[earlier narrative omitted due to token budget; recoverable via session store]"
-            .to_owned();
+        return OMISSION_MARKER.to_owned();
     }
     if count_tokens(text) <= budget_tokens {
         return text.to_owned();
@@ -354,7 +373,7 @@ fn fit_compressible_to_budget(text: &str, budget_tokens: usize) -> String {
     let blocks: Vec<&str> = text.split("\n\n").collect();
     let mut kept = Vec::new();
     let mut used = 0usize;
-    let marker = "[earlier narrative omitted due to token budget; recoverable via session store]";
+    let marker = OMISSION_MARKER;
     let marker_tokens = count_tokens(marker);
 
     for block in blocks.into_iter().rev() {
@@ -645,6 +664,64 @@ mod tests {
                 .contains("CRITICAL: never leak MCPHub credentials")
         );
         assert!(pkg.rendered.contains("earlier narrative omitted"));
+        assert!(pkg.rendered.contains("session_recall"));
+        Ok(())
+    }
+
+    #[test]
+    fn retrieval_quota_prevents_large_narrative_from_starving_fts_hits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let events = vec![
+            make_event(
+                1,
+                EventKind::AssistantMessage,
+                "Earlier critical error E0382 in crates/acp/src/server.rs",
+            )?,
+            make_event(2, EventKind::UserPrompt, "Fix the borrow error")?,
+            make_event(
+                3,
+                EventKind::AssistantMessage,
+                &"long narrative explanation about unrelated formatting details ".repeat(80),
+            )?,
+            make_event(
+                4,
+                EventKind::AssistantMessage,
+                &"additional verbose commentary about documentation layout ".repeat(80),
+            )?,
+        ];
+        let cp = Checkpoint {
+            session_id: SessionId::new("sess-1")?,
+            runtime_id: RuntimeId::new("antigravity")?,
+            last_confirmed_event_id: EventId(1),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let retrieved = vec![events[0].clone()];
+
+        // Budget is 400 tokens while delta narrative is >1000 tokens; without the 20%
+        // (min 128 tokens) retrieval reserve, narrative would starve `<tool_output_refs>`.
+        let builder = HandoffBuilder::new(TokenBudget::new(400)?, true);
+        let pkg = builder.build(
+            HandoffInput {
+                session_id: SessionId::new("sess-1")?,
+                target_runtime: RuntimeId::new("antigravity")?,
+                checkpoint: Some(&cp),
+                events: &events,
+                tasks: &[],
+                latest_workspace: None,
+                retrieved_events: &retrieved,
+                tool_output_refs: &[],
+                baseline_full_history_tokens: None,
+                spilled_payload_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
+            },
+            &NoopCompressor,
+        );
+
+        assert!(pkg.rendered.contains("<tool_output_refs"));
+        assert!(
+            pkg.rendered.contains("E0382 in crates/acp/src/server.rs"),
+            "FTS5 hit must not be starved by large narrative delta"
+        );
         Ok(())
     }
 }

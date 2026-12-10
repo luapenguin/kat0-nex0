@@ -14,7 +14,7 @@ use directories::BaseDirs;
 use kat0_nex0_acp::AcpServer;
 use kat0_nex0_context::{
     ContextBenchmarkReport, HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor,
-    count_tokens, run_context_benchmark,
+    RetrievalBenchmarkReport, count_tokens, run_context_benchmark, run_retrieval_benchmark,
 };
 use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
@@ -33,7 +33,7 @@ use kat0_nex0_runtimes::{
     AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, RuntimeProbeReport,
     probe_configured_runtimes,
 };
-use kat0_nex0_store::{AsyncSqliteStore, StoreHealth};
+use kat0_nex0_store::{AsyncSqliteStore, StoreHealth, with_in_memory_store};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -165,6 +165,12 @@ enum ContextAction {
         /// Number of timed iterations per strategy (1..=50).
         #[arg(long, default_value_t = 5)]
         iterations: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the reproducible Context Retrieval benchmark (Recall@5, Precision@5, MRR, and end-to-end fact coverage).
+    BenchRetrieval {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -561,6 +567,57 @@ fn format_context_benchmark(report: &ContextBenchmarkReport) -> String {
     out
 }
 
+fn format_retrieval_benchmark(report: &RetrievalBenchmarkReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "kat0-nex0 context bench-retrieval ({} scenarios, top-k={})\n",
+        report.scenario_count, report.top_k
+    ));
+    out.push_str(&format!(
+        "Aggregate IR metrics: Recall@{}={:.1}% | Precision@{}={:.1}% | MRR={:.3}\n",
+        report.top_k,
+        report.mean_recall_at_k * 100.0,
+        report.top_k,
+        report.mean_precision_at_k * 100.0,
+        report.mean_mrr,
+    ));
+    out.push_str(
+        "--------------------------------------------------------------------------------\n",
+    );
+    out.push_str("Per-scenario retrieval breakdown:\n");
+    for case in &report.cases {
+        out.push_str(&format!(
+            "- {} ({})\n  hits={}/{} (returned={}) | Recall@{}={:.1}% | Precision@{}={:.1}% | RR={:.3}\n  fact_coverage: without_retrieval={:.1}% -> with_retrieval={:.1}%\n",
+            case.case_id,
+            case.description,
+            case.hits_in_top_k,
+            case.relevant_count,
+            case.retrieved_count,
+            report.top_k,
+            case.recall_at_k * 100.0,
+            report.top_k,
+            case.precision_at_k * 100.0,
+            case.reciprocal_rank,
+            case.fact_coverage_without_retrieval_pct,
+            case.fact_coverage_with_retrieval_pct,
+        ));
+    }
+    out.push_str(
+        "--------------------------------------------------------------------------------\n",
+    );
+    out.push_str("End-to-end comparison (Context Optimization vs Context Retrieval):\n");
+    for strat in &report.end_to_end {
+        out.push_str(&format!(
+            "- {}\n  delivered_tokens={} (savings={:.1}%) | mean_fact_coverage={:.1}%\n",
+            strat.strategy_name,
+            strat.total_delivered_tokens,
+            strat.net_savings_pct,
+            strat.mean_fact_coverage_pct,
+        ));
+    }
+    out
+}
+
 fn truncate_utf8_preview(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
@@ -925,6 +982,25 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                         print!("{}", format_context_benchmark(&report));
                     }
                 }
+                ContextAction::BenchRetrieval { json } => {
+                    let report = tokio::task::spawn_blocking(|| {
+                        with_in_memory_store(run_retrieval_benchmark)
+                    })
+                    .await
+                    .map_err(|err| {
+                        CoreError::Storage(format!("retrieval benchmark worker failed: {err}"))
+                    })??;
+                    if json {
+                        let rendered = serde_json::to_string_pretty(&report).map_err(|err| {
+                            CoreError::Storage(format!(
+                                "failed to serialize retrieval benchmark: {err}"
+                            ))
+                        })?;
+                        println!("{rendered}");
+                    } else {
+                        print!("{}", format_retrieval_benchmark(&report));
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1251,6 +1327,43 @@ mod tests {
         assert!(table.contains("Baseline (no optimization)"));
         assert!(table.contains("Structural + Local LLMLingua-2"));
         assert!(table.contains("critical_preserved=100.0%"));
+        Ok(())
+    }
+
+    #[test]
+    fn retrieval_benchmark_measures_high_recall_mrr_and_end_to_end_coverage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let report = with_in_memory_store(run_retrieval_benchmark)?;
+        assert_eq!(report.top_k, 5);
+        assert_eq!(report.scenario_count, 4);
+        assert!(
+            report.mean_recall_at_k >= 0.90,
+            "expected mean Recall@5 >= 0.90, got {:.3}",
+            report.mean_recall_at_k
+        );
+        assert!(
+            report.mean_mrr >= 0.80,
+            "expected mean MRR >= 0.80, got {:.3}",
+            report.mean_mrr
+        );
+        assert_eq!(report.end_to_end.len(), 3);
+        let without_ret = &report.end_to_end[1];
+        let with_ret = &report.end_to_end[2];
+        assert!(
+            with_ret.mean_fact_coverage_pct > without_ret.mean_fact_coverage_pct,
+            "retrieval must strictly improve pre-checkpoint golden fact coverage ({:.1}% vs {:.1}%)",
+            with_ret.mean_fact_coverage_pct,
+            without_ret.mean_fact_coverage_pct
+        );
+        assert!(
+            with_ret.mean_fact_coverage_pct >= 90.0,
+            "expected >= 90% fact coverage with retrieval, got {:.1}%",
+            with_ret.mean_fact_coverage_pct
+        );
+        let rendered = format_retrieval_benchmark(&report);
+        assert!(rendered.contains("Recall@5="));
+        assert!(rendered.contains("MRR="));
+        assert!(rendered.contains("Optimized WITH retrieval"));
         Ok(())
     }
 

@@ -49,7 +49,13 @@ enum StoreCommand {
         session_id: SessionId,
         query: String,
         limit: usize,
+        max_event_id: Option<EventId>,
         reply: oneshot::Sender<Result<Vec<SessionEvent>, CoreError>>,
+    },
+    SessionReferencesBlob {
+        session_id: SessionId,
+        blob_hash: ContentHash,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
     },
     GetCheckpoint {
         session_id: SessionId,
@@ -296,18 +302,35 @@ impl AsyncSqliteStore {
         .await
     }
 
-    /// Searches session events using SQLite FTS5.
+    /// Searches session events using SQLite FTS5 (`porter unicode61`) with
+    /// high-signal query extraction and composite BM25 + recency + event-kind ranking.
     pub async fn search_events(
         &self,
         session_id: SessionId,
         query: impl Into<String>,
         limit: usize,
+        max_event_id: Option<EventId>,
     ) -> Result<Vec<SessionEvent>, CoreError> {
         let query = query.into();
         self.request(|reply| StoreCommand::SearchEvents {
             session_id,
             query,
             limit,
+            max_event_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Returns `true` when `session_id` has an event referencing `[payload_ref:<blob_hash>]`.
+    pub async fn session_references_blob(
+        &self,
+        session_id: SessionId,
+        blob_hash: ContentHash,
+    ) -> Result<bool, CoreError> {
+        self.request(|reply| StoreCommand::SessionReferencesBlob {
+            session_id,
+            blob_hash,
             reply,
         })
         .await
@@ -636,9 +659,17 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             session_id,
             query,
             limit,
+            max_event_id,
             reply,
         } => {
-            let _ = reply.send(store.search_events(&session_id, &query, limit));
+            let _ = reply.send(store.search_events(&session_id, &query, limit, max_event_id));
+        }
+        StoreCommand::SessionReferencesBlob {
+            session_id,
+            blob_hash,
+            reply,
+        } => {
+            let _ = reply.send(store.session_references_blob(&session_id, &blob_hash));
         }
         StoreCommand::GetCheckpoint {
             session_id,

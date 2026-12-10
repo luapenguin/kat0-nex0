@@ -58,11 +58,16 @@ pub trait SessionStore {
     ) -> Result<Vec<SessionEvent>, CoreError>;
 
     /// Searches events within `session_id` using full-text matching.
+    ///
+    /// When `max_event_id` is `Some(max_id)`, only events with `event_id <= max_id`
+    /// are considered (used to retrieve pre-checkpoint history without wasting top-K
+    /// slots on delta events already being replayed).
     fn search_events(
         &self,
         session_id: &SessionId,
         query: &str,
         limit: usize,
+        max_event_id: Option<EventId>,
     ) -> Result<Vec<SessionEvent>, CoreError>;
 
     /// Fetches the last confirmed checkpoint for `(session_id, runtime_id)`.
@@ -162,6 +167,16 @@ pub trait SessionStore {
 
     /// Retrieves a previously stored payload blob by its BLAKE3 hash.
     fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError>;
+
+    /// Returns `true` if any persisted event in `session_id` references `blob_hash`.
+    ///
+    /// Used to enforce strict per-session isolation when resolving `payload_ref:<hash>`
+    /// handles so one session cannot inspect spilled outputs from another session.
+    fn session_references_blob(
+        &self,
+        session_id: &SessionId,
+        blob_hash: &ContentHash,
+    ) -> Result<bool, CoreError>;
 
     /// Persists or updates a workspace-scoped MCP tool authorization grant.
     fn set_mcp_tool_grant(&self, grant: &McpToolGrant) -> Result<(), CoreError>;

@@ -6,7 +6,7 @@ use kat0_nex0_core::error::CoreError;
 use rusqlite::{Connection, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 3;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 4;
 
 pub(crate) const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -163,6 +163,27 @@ ALTER TABLE token_metrics ADD COLUMN peak_rss_kb INTEGER;
 ALTER TABLE token_metrics ADD COLUMN compressor_backend TEXT NOT NULL DEFAULT 'noop';
 "#;
 
+const MIGRATION_V4: &str = r#"
+DROP TRIGGER IF EXISTS trg_session_events_ai;
+DROP TABLE IF EXISTS session_events_fts;
+
+CREATE VIRTUAL TABLE session_events_fts USING fts5(
+    content,
+    session_id UNINDEXED,
+    event_id UNINDEXED,
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER trg_session_events_ai
+AFTER INSERT ON session_events BEGIN
+    INSERT INTO session_events_fts(content, session_id, event_id)
+    VALUES (new.content, new.session_id, new.event_id);
+END;
+
+INSERT INTO session_events_fts(content, session_id, event_id)
+SELECT content, session_id, event_id FROM session_events;
+"#;
+
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`].
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     conn.execute_batch(
@@ -195,6 +216,9 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     }
     if current_version < 3 {
         apply_step(conn, 3, MIGRATION_V3)?;
+    }
+    if current_version < 4 {
+        apply_step(conn, 4, MIGRATION_V4)?;
     }
 
     Ok(())
