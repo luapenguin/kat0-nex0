@@ -918,7 +918,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
 async fn session_load_restores_native_sessions_after_server_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
-    let db_path = dir.path().join("nex0.db");
+    let db_path = dir.path().join("kat0-nex0.db");
     let workspace_dir = TempDir::new()?;
     let cwd_str = workspace_dir.path().to_str().ok_or("utf8")?.to_owned();
 

@@ -25,13 +25,13 @@
    - `sudo` and personal credential paths (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `.env`, etc.) are denied by default.
    - Policy tables (`workspace_policies`, `mcp_tool_grants`) and the audit table (`permission_audit`) are stored separately from session event tables delivered to language models. Prompt injection cannot modify them.
    - Hot workspace revocation (`nex0/workspace/revoke`) immediately clears persisted trust and cancels active turns running in that workspace.
-   - On Unix, the local data directory (`~/.local/share/nex0/`) and SQLite database (`nex0.db`) are protected by restrictive owner-only permissions (`0700` and `0600`, respectively).
+   - On Unix, the local data directory (`~/.local/share/kat0-nex0/`) and SQLite database (`kat0-nex0.db`) are protected by restrictive owner-only permissions (`0700` and `0600`, respectively).
 5. **Local context optimization and verbatim protection:**
    - Prompt compression runs strictly locally (`context.compression.execution = "local"` is enforced); remote generative compression APIs are forbidden.
    - Critical directives, task state, Git diffs, fenced code blocks, compiler errors, and exact CLI commands are never subjected to lossy compression (`VerbatimShield` verifies 100% span restoration and falls back automatically to `uncompressed` on any mismatch or error).
    - Original append-only history is stored intact separately from compressed handoff views.
 6. **Boundary validation and zero-orphan subprocess isolation:**
-   - `~/.config/nex0/nex0.toml` is validated with `#[serde(deny_unknown_fields)]`, bounded `max_handoff_tokens` (`1..=128_000`), bounded payload quotas (`PayloadLimits`), and explicit permission profiles (`workspace-write` | `read-only`).
+   - `~/.config/kat0-nex0/kat0-nex0.toml` is validated with `#[serde(deny_unknown_fields)]`, bounded `max_handoff_tokens` (`1..=128_000`), bounded payload quotas (`PayloadLimits`), and explicit permission profiles (`workspace-write` | `read-only`).
    - Subprocesses are launched with `tokio::process::Command` (or `std::process::Command` in the optional `llmlingua-reference` feature) using separated arguments (no shell interpolation). On Unix, child runtimes run in isolated process groups (`process_group(0)`) and shut down cleanly via `rustix::process` (`SIGTERM` → grace period → `SIGKILL`) on `EOF` or termination, leaving zero orphan processes.
 
 ## Explicit limits

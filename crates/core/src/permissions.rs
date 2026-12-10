@@ -204,7 +204,7 @@ pub struct NativeSandboxPolicy {
 }
 
 impl NativeSandboxPolicy {
-    /// Builds a [`NativeSandboxPolicy`] from validated `nex0.toml` permission defaults.
+    /// Builds a [`NativeSandboxPolicy`] from validated `kat0-nex0.toml` permission defaults.
     #[must_use]
     pub fn from_config(config: &PermissionsConfig, workspace_trusted: bool) -> Self {
         Self {
@@ -326,7 +326,7 @@ pub struct WorkspacePolicyEvaluator {
 }
 
 impl WorkspacePolicyEvaluator {
-    /// Creates an evaluator backed by validated `nex0.toml` permission defaults.
+    /// Creates an evaluator backed by validated `kat0-nex0.toml` permission defaults.
     #[must_use]
     pub fn new(config: PermissionsConfig) -> Self {
         Self { config }
@@ -738,7 +738,7 @@ impl WorkspacePolicyEvaluator {
 
 /// Returns `true` when `raw` references well-known personal credential paths
 /// (`~/.ssh`, `~/.gnupg`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.kube`,
-/// `~/.netrc`, `/etc/shadow`, `~/.config/nex0`, etc.).
+/// `~/.netrc`, `/etc/shadow`, `~/.config/kat0-nex0`, etc.).
 #[must_use]
 pub fn targets_personal_credentials(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
@@ -765,10 +765,10 @@ pub fn targets_personal_credentials(raw: &str) -> bool {
         "~/.netrc",
         "/etc/shadow",
         "/etc/sudoers",
-        "/.config/nex0",
-        "~/.config/nex0",
-        "/.local/share/nex0",
-        "~/.local/share/nex0",
+        "/.config/kat0-nex0",
+        "~/.config/kat0-nex0",
+        "/.local/share/kat0-nex0",
+        "~/.local/share/kat0-nex0",
     ];
     PROTECTED_SEGMENTS.iter().any(|pat| lower.contains(pat))
 }
@@ -942,6 +942,8 @@ mod tests {
             "/home/user/.ssh/id_ed25519",
             "/home/user/.codex/config.toml",
             "/home/user/.gemini/config/mcp_config.json",
+            "/home/user/.config/kat0-nex0/kat0-nex0.toml",
+            "/home/user/.local/share/kat0-nex0/kat0-nex0.db",
         ] {
             let cred = eval.evaluate(
                 &root,

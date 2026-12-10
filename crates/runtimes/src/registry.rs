@@ -89,7 +89,7 @@ impl std::fmt::Debug for AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Builds an [`AgentRegistry`] from validated `nex0.toml` configuration.
+    /// Builds an [`AgentRegistry`] from validated `kat0-nex0.toml` configuration.
     pub fn from_config(
         config: &Nex0Config,
         tracer: WireTracer,

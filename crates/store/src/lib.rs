@@ -40,7 +40,7 @@ mod tests {
     fn wal_fts5_checkpoints_and_isolated_trust_survive_reopen()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
-        let db_path = dir.path().join("nex0").join("nex0.db");
+        let db_path = dir.path().join("kat0-nex0").join("kat0-nex0.db");
 
         let session_id = SessionId::new("shared-session-001")?;
         let codex = RuntimeId::new("codex")?;

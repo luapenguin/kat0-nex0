@@ -43,11 +43,11 @@ use tracing_subscriber::EnvFilter;
     about = "Session-centric multi-agent orchestrator for Zed and ACP clients"
 )]
 struct Cli {
-    /// Optional explicit path to nex0.toml (defaults to ~/.config/nex0/nex0.toml).
+    /// Optional explicit path to kat0-nex0.toml (defaults to ~/.config/kat0-nex0/kat0-nex0.toml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/nex0/nex0.db).
+    /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/kat0-nex0/kat0-nex0.db).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -126,7 +126,7 @@ enum McpAction {
 
 #[derive(Debug, Subcommand)]
 enum AgentsAction {
-    /// List configured runtimes from nex0.toml.
+    /// List configured runtimes from kat0-nex0.toml.
     List,
     /// Probe enabled runtimes in parallel for binary availability and versions.
     Discover,
@@ -207,11 +207,11 @@ fn resolve_paths(cli: &Cli) -> Result<AppPaths, CoreError> {
     let config_path = cli
         .config
         .clone()
-        .unwrap_or_else(|| base.config_dir().join("nex0").join("nex0.toml"));
+        .unwrap_or_else(|| base.config_dir().join("kat0-nex0").join("kat0-nex0.toml"));
     let db_path = cli
         .db
         .clone()
-        .unwrap_or_else(|| base.data_local_dir().join("nex0").join("nex0.db"));
+        .unwrap_or_else(|| base.data_local_dir().join("kat0-nex0").join("kat0-nex0.db"));
     Ok(AppPaths {
         config_path,
         db_path,
@@ -1251,6 +1251,21 @@ mod tests {
         assert!(table.contains("Baseline (no optimization)"));
         assert!(table.contains("Structural + Local LLMLingua-2"));
         assert!(table.contains("critical_preserved=100.0%"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_paths_defaults_to_kat0_nex0_config_and_db() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cli = Cli {
+            config: None,
+            db: None,
+            trace_wire: false,
+            command: Commands::Doctor,
+        };
+        let paths = resolve_paths(&cli)?;
+        assert!(paths.config_path.ends_with("kat0-nex0/kat0-nex0.toml"));
+        assert!(paths.db_path.ends_with("kat0-nex0/kat0-nex0.db"));
         Ok(())
     }
 }
