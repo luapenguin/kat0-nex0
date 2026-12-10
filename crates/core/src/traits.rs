@@ -24,6 +24,8 @@ pub struct NewSessionEvent {
     pub turn_id: crate::session::TurnId,
     /// Runtime that produced or observed the event.
     pub runtime_id: RuntimeId,
+    /// Effective model identifier active for this event, when known.
+    pub model_id: Option<String>,
     /// Structural event kind.
     pub kind: crate::session::EventKind,
     /// Protection level against lossy compression.

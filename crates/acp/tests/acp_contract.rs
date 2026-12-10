@@ -206,6 +206,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    confirmed_model_id: None,
                 });
             }
             if let Some(state) = forced_state {
@@ -214,6 +215,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     final_text: String::new(),
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    confirmed_model_id: None,
                 });
             }
             let text = custom_reply.unwrap_or_else(|| {
@@ -230,6 +232,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                 final_text: text,
                 real_input_tokens: Some(10),
                 real_output_tokens: Some(5),
+                confirmed_model_id: None,
             })
         })
     }
@@ -1598,6 +1601,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
                     final_text: text,
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    confirmed_model_id: None,
                 })
             })
         }
@@ -1869,6 +1873,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                         final_text: "cancelled-by-hot-revoke".to_owned(),
                         real_input_tokens: None,
                         real_output_tokens: None,
+                        confirmed_model_id: None,
                     });
                 }
 
@@ -2032,6 +2037,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                     final_text: summary,
                     real_input_tokens: None,
                     real_output_tokens: None,
+                    confirmed_model_id: None,
                 })
             })
         }
@@ -2830,6 +2836,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                     final_text: "Done checking.".to_owned(),
                     real_input_tokens: Some(25),
                     real_output_tokens: Some(8),
+                    confirmed_model_id: None,
                 })
             })
         }

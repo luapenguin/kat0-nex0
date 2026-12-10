@@ -424,6 +424,7 @@ mod tests {
                         final_text: "ok".to_owned(),
                         real_input_tokens: None,
                         real_output_tokens: None,
+                        confirmed_model_id: None,
                     })
                 })
             }

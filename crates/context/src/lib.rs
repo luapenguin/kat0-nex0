@@ -478,6 +478,7 @@ mod tests {
             session_id: SessionId::new("sess-1")?,
             turn_id: TurnId::new("turn-1")?,
             runtime_id: RuntimeId::new("codex")?,
+            model_id: None,
             kind,
             criticality: kind.default_criticality(),
             content_hash: ContentHash::from_bytes(content.as_bytes()),

@@ -303,6 +303,7 @@ fn make_event(
         session_id: session.clone(),
         turn_id: TurnId::new(format!("turn-{id}"))?,
         runtime_id: runtime.clone(),
+        model_id: None,
         kind,
         criticality: kind.default_criticality(),
         content_hash: ContentHash::from_bytes(content.as_bytes()),
