@@ -455,10 +455,11 @@ async fn format_session_show(
                 || "n/a".to_owned(),
                 |kb| format!("{:.1}MiB", kb as f64 / 1024.0),
             );
+            let target_label = format_runtime_model(&m.runtime_id, m.model_id.as_deref());
             out.push_str(&format!(
                 "  - {} @ {}: est_handoff={}->{} tok ({}->{} B), saved[cp={}, dedup={}, ref={}, mcp={}, comp={}], real_runtime=[in={}, out={}], backend={}, comp_ms={}, rss={}, fallback={}\n",
                 m.turn_id.as_str(),
-                m.runtime_id,
+                target_label,
                 m.estimated_original_tokens,
                 m.estimated_final_tokens,
                 m.estimated_original_bytes,
@@ -488,17 +489,28 @@ async fn format_session_show(
     for ev in events.into_iter().skip(skip) {
         let single_line = ev.content.replace(['\r', '\n'], " ");
         let preview = truncate_utf8_preview(&single_line, 120);
+        let origin_label = format_runtime_model(&ev.runtime_id, ev.model_id.as_deref());
         out.push_str(&format!(
             "  #{} [{}|{}] @ {}: {}\n",
             ev.event_id.0,
             ev.kind.as_str(),
             ev.criticality.as_str(),
-            ev.runtime_id,
+            origin_label,
             preview
         ));
     }
 
     Ok(out)
+}
+
+fn format_runtime_model(
+    runtime_id: &kat0_nex0_core::session::RuntimeId,
+    model_id: Option<&str>,
+) -> String {
+    match model_id.filter(|m| !m.trim().is_empty()) {
+        Some(model) => format!("{runtime_id}/{model}"),
+        None => runtime_id.as_str().to_owned(),
+    }
 }
 
 async fn format_workspace_audit(
@@ -1281,20 +1293,34 @@ mod tests {
     async fn format_session_show_renders_token_metrics_and_context_benchmark_table()
     -> Result<(), Box<dyn std::error::Error>> {
         use kat0_nex0_core::session::{
-            RuntimeId, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+            Criticality, EventKind, RuntimeId, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
         };
+        use kat0_nex0_core::traits::NewSessionEvent;
 
         let store = AsyncSqliteStore::open_in_memory().await?;
         let sid = SessionId::new("sess-metrics-cli")?;
         store
             .ensure_session(sid.clone(), None, 1_700_000_000_000)
             .await?;
+        let agy = RuntimeId::new("antigravity")?;
+        store
+            .append_event(NewSessionEvent {
+                session_id: sid.clone(),
+                turn_id: TurnId::new("turn-2")?,
+                runtime_id: agy.clone(),
+                model_id: Some("gemini-4-neon".to_owned()),
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Compressible,
+                content: "Answered by Gemini 4 Neon".to_owned(),
+                created_at_ms: 1_700_000_000_080,
+            })
+            .await?;
         store
             .record_token_metric(TokenMetricRecord {
                 metric_id: None,
                 session_id: sid.clone(),
-                runtime_id: RuntimeId::new("antigravity")?,
-                model_id: None,
+                runtime_id: agy,
+                model_id: Some("gemini-4-neon".to_owned()),
                 turn_id: TurnId::new("turn-2")?,
                 estimated_original_bytes: 2_000,
                 estimated_final_bytes: 900,
@@ -1320,6 +1346,8 @@ mod tests {
 
         let rendered = format_session_show(&store, &sid, 10).await?;
         assert!(rendered.contains("Token metrics (estimated handoff vs real runtime usage):"));
+        assert!(rendered.contains("turn-2 @ antigravity/gemini-4-neon:"));
+        assert!(rendered.contains("[assistant_message|compressible] @ antigravity/gemini-4-neon:"));
         assert!(rendered.contains("est_handoff=500->220 tok"));
         assert!(rendered.contains("real_runtime=[in=310, out=64]"));
         assert!(rendered.contains("backend=llmlingua-2-local"));
