@@ -1,4 +1,4 @@
-# ADR-0006: Esquema final de `nex0.toml` para MVP `v0.1.0`
+# ADR-0006: Esquema final de `kat0-nex0.toml` para MVP `v0.1.0`
 
 - **Estado:** Aceptada
 - **Fecha:** 2026-12-10
@@ -6,7 +6,7 @@
 
 ## Contexto
 
-Para cerrar el MVP `v0.1.0`, el archivo de configuración `~/.config/nex0/nex0.toml` debe consolidar un contrato estable, estricto y validado en los bordes (`#[serde(deny_unknown_fields)]`, `schema_version = 1`), calibrado con las mediciones reales de las Etapas 1 a 5:
+Para cerrar el MVP `v0.1.0`, el archivo de configuración `~/.config/kat0-nex0/kat0-nex0.toml` debe consolidar un contrato estable, estricto y validado en los bordes (`#[serde(deny_unknown_fields)]`, `schema_version = 1`), calibrado con las mediciones reales de las Etapas 1 a 5:
 
 - Presupuesto por defecto `context.max_handoff_tokens` calibrado con el benchmark de la Etapa 5 (`ADR-0005`).
 - Modo de compresión local por defecto (`backend = "local"`, `execution = "local"`, `fallback = "uncompressed"`, `preserve_critical_content = true`).
@@ -15,7 +15,7 @@ Para cerrar el MVP `v0.1.0`, el archivo de configuración `~/.config/nex0/nex0.t
 
 ## Decisión
 
-Se congela el esquema `schema_version = 1` de `nex0.toml` para `v0.1.0` con las siguientes invariantes obligatorias verificadas por `Nex0Config::validate()`:
+Se congela el esquema `schema_version = 1` de `kat0-nex0.toml` para `v0.1.0` con las siguientes invariantes obligatorias verificadas por `Nex0Config::validate()`:
 
 1. **Presupuesto de handoff calibrado:**
    - `context.max_handoff_tokens = 4000` por defecto (acotado al rango `1..=128_000`).
@@ -35,7 +35,7 @@ Se congela el esquema `schema_version = 1` de `nex0.toml` para `v0.1.0` con las 
 5. **Cuotas de payload acotadas (`[limits]`):**
    - `max_message_bytes = 1_048_576` (1 MiB), `max_tool_output_bytes = 524_288` (512 KiB, con volcado automático a `payload_blobs`), `max_trace_line_bytes = 4_096` (4 KiB redactados por `SecretRedactor`).
 
-## Ejemplo de referencia (`~/.config/nex0/nex0.toml`)
+## Ejemplo de referencia (`~/.config/kat0-nex0/kat0-nex0.toml`)
 
 ```toml
 schema_version = 1

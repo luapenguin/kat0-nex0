@@ -72,7 +72,7 @@ kat0-nex0 workspace audit --workspace /path/to/repo
 kat0-nex0 context bench --iterations 10
 ```
 
-Configuration is loaded from `~/.config/nex0/nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/nex0/nex0.db` with owner-only Unix permissions (`0700` / `0600`).
+Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/kat0-nex0/kat0-nex0.db` with owner-only Unix permissions (`0700` / `0600`).
 
 ## Verification
 

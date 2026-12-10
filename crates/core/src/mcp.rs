@@ -66,7 +66,7 @@ pub fn validate_local_http_url(raw: &str) -> Result<Url, CoreError> {
 /// Discovered metadata for a single tool exposed by a local MCP upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolDescriptor {
-    /// Configured logical server name in `nex0.toml` (e.g. `"rust-code"` or `"mcphub"`).
+    /// Configured logical server name in `kat0-nex0.toml` (e.g. `"rust-code"` or `"mcphub"`).
     pub server_name: String,
     /// Exposed tool name registered in `ToolRegistry` (unique across configured servers).
     pub name: String,

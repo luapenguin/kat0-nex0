@@ -43,7 +43,7 @@ pub struct RuntimeProbeReport {
     pub command: String,
     /// Configured startup arguments.
     pub args: Vec<String>,
-    /// Whether this runtime is enabled in `nex0.toml`.
+    /// Whether this runtime is enabled in `kat0-nex0.toml`.
     pub enabled: bool,
     /// Whether the binary executed `--version` cleanly within timeout.
     pub available: bool,

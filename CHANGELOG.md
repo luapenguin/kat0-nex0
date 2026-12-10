@@ -4,6 +4,9 @@ All notable changes to `kat0-nex0` are documented in this file, following [Keep 
 
 ## [Unreleased]
 
+### Changed
+- Updated default local configuration and SQLite database paths from `~/.config/nex0/nex0.toml` and `~/.local/share/nex0/nex0.db` to `~/.config/kat0-nex0/kat0-nex0.toml` and `~/.local/share/kat0-nex0/kat0-nex0.db` across the CLI, protected personal-credential path filters (`targets_personal_credentials`), tests, and documentation.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

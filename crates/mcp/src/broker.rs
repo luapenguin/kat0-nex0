@@ -67,7 +67,7 @@ pub enum McpDiscoveryMode {
 }
 
 impl McpDiscoveryMode {
-    /// Parses a `nex0.toml` `mcp.tool_discovery` string.
+    /// Parses a `kat0-nex0.toml` `mcp.tool_discovery` string.
     #[must_use]
     pub fn from_config_str(value: &str) -> Self {
         if value.eq_ignore_ascii_case("direct") {

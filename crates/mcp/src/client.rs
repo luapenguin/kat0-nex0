@@ -44,7 +44,7 @@ pub struct McpToolInvocationResult {
 /// Dependency-inversion boundary for local upstream MCP servers (loopback
 /// Streamable HTTP, local STDIO subprocesses, and deterministic test upstreams).
 pub trait McpUpstreamClient: Send + Sync {
-    /// Configured logical server name from `nex0.toml`.
+    /// Configured logical server name from `kat0-nex0.toml`.
     fn server_name(&self) -> &str;
 
     /// Discovers tools exposed by this local upstream server.

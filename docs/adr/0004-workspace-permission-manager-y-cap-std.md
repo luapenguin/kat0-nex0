@@ -12,7 +12,7 @@
 
 2. **Clasificador determinista e intersección de capas (`WorkspacePolicyEvaluator`):**
    - Implementado como dominio puro sin I/O en `kat0-nex0-core` (`crates/core/src/permissions.rs`).
-   - Clasifica deterministamente lectura/escritura en raíz, rutas externas, acceso a credenciales personales (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.gnupg`, `~/.kube`, `/etc/shadow`, `~/.config/nex0`), `sudo`/escalación de privilegios, `git` de solo lectura vs `commit`/`push`, comandos `build`/`test`/`lint`, comandos destructivos y herramientas MCP.
+   - Clasifica deterministamente lectura/escritura en raíz, rutas externas, acceso a credenciales personales (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.gnupg`, `~/.kube`, `/etc/shadow`, `~/.config/kat0-nex0`), `sudo`/escalación de privilegios, `git` de solo lectura vs `commit`/`push`, comandos `build`/`test`/`lint`, comandos destructivos y herramientas MCP.
    - Calcula siempre `kat0-nex0 ∩ runtime` mediante `PermissionDecision::intersect`: `sudo` y credenciales personales se deniegan incondicionalmente (`Deny`), y ninguna aprobación genérica puede debilitar una denegación ni omitir una aprobación no delegable del runtime.
 
 3. **Flujo de confianza inicial *lazy*, reutilización multiagente y revocación en caliente:**

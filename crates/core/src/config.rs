@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Strict, versioned configuration schema for `~/.config/nex0/nex0.toml`.
+//! Strict, versioned configuration schema for `~/.config/kat0-nex0/kat0-nex0.toml`.
 //!
 //! Every configuration struct uses `#[serde(deny_unknown_fields)]` to fail fast
 //! on typos or unexpected keys.
@@ -13,10 +13,10 @@ use crate::error::CoreError;
 use crate::mcp::validate_local_http_url;
 use crate::permissions::PermissionDecision;
 
-/// Supported `nex0.toml` schema version.
+/// Supported `kat0-nex0.toml` schema version.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
-/// Root configuration loaded from `~/.config/nex0/nex0.toml`.
+/// Root configuration loaded from `~/.config/kat0-nex0/kat0-nex0.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Nex0Config {
@@ -70,7 +70,7 @@ impl Default for Nex0Config {
 }
 
 impl Nex0Config {
-    /// Parses and validates a `nex0.toml` document.
+    /// Parses and validates a `kat0-nex0.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
         let cfg: Self =
             toml::from_str(input).map_err(|err| CoreError::InvalidConfig(err.to_string()))?;
@@ -343,7 +343,7 @@ impl McpAccessMode {
     }
 }
 
-/// Role of a configured local MCP server entry in `nex0.toml`.
+/// Role of a configured local MCP server entry in `kat0-nex0.toml`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpServerRole {

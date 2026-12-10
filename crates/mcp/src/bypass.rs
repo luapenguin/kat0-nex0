@@ -23,14 +23,14 @@ pub struct DuplicateMcpWarning {
     pub config_path: PathBuf,
     /// Configured entry name found in the external file.
     pub entry_name: String,
-    /// Matching server name from `nex0.toml` (or `"mcphub"` if detected heuristically).
+    /// Matching server name from `kat0-nex0.toml` (or `"mcphub"` if detected heuristically).
     pub managed_server: String,
     /// Concise remediation advice without mutating user files.
     pub detail: String,
 }
 
 /// Inspects standard user global config paths (read-only) for MCP entries that
-/// duplicate servers managed by `nex0.toml`.
+/// duplicate servers managed by `kat0-nex0.toml`.
 #[must_use]
 pub fn detect_duplicate_mcp_configs(
     managed_servers: &BTreeMap<String, McpServerConfig>,

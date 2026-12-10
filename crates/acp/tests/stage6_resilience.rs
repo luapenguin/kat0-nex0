@@ -233,7 +233,7 @@ done
 async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_brokers()
 -> Result<(), Box<dyn std::error::Error>> {
     let shared_dir = TempDir::new()?;
-    let db_path = shared_dir.path().join("nex0.db");
+    let db_path = shared_dir.path().join("kat0-nex0.db");
     let ws_a = TempDir::new()?;
     let ws_b = TempDir::new()?;
     let mock_mcp = write_mock_stdio_mcp_script(&shared_dir, "mock-mcp.sh", false)?;
