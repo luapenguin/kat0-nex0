@@ -32,8 +32,8 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle, PlanStep,
-    PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
+    BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle,
+    PlanStep, PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
     RuntimeCatalog, RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
     TurnEventSink, TurnOutcome,
 };
@@ -53,11 +53,34 @@ const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_ACP_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_ACP_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(1_800);
 
+#[derive(Debug, Clone)]
+struct AppliedAcpSessionConfig {
+    model_id: String,
+    reasoning_effort: Option<String>,
+    available_reasoning_values: Vec<String>,
+    reasoning_option_absent: bool,
+    verified_by_runtime: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct AcpConfigSnapshot {
+    has_config_options: bool,
+    model_config_id: Option<String>,
+    current_model: Option<String>,
+    reasoning_config_id: Option<String>,
+    current_reasoning: Option<String>,
+    reasoning_values: Vec<String>,
+    has_legacy_models: bool,
+}
+
 #[derive(Debug)]
 struct ActiveAcpState {
     client: ChildJsonRpcClient,
     capabilities: RuntimeCapabilities,
+    model_config_id: Option<String>,
     reasoning_config_id: Option<String>,
+    uses_legacy_set_model: bool,
+    applied_configs: HashMap<String, AppliedAcpSessionConfig>,
 }
 
 /// Generic ACP v1 client adapter (used for `agy acp --process-per-session`
@@ -132,7 +155,10 @@ impl AntigravityAcpAdapter {
         Ok(ActiveAcpState {
             client,
             capabilities,
+            model_config_id: None,
             reasoning_config_id: None,
+            uses_legacy_set_model: false,
+            applied_configs: HashMap::new(),
         })
     }
 
@@ -255,9 +281,15 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
                 .await?;
 
-            let (_, detected_reasoning_id) = parse_acp_session_models(&self.runtime_id, &raw);
-            if detected_reasoning_id.is_some() {
-                active.reasoning_config_id = detected_reasoning_id;
+            let snapshot = parse_acp_config_snapshot(&raw);
+            if snapshot.model_config_id.is_some() {
+                active.model_config_id = snapshot.model_config_id.clone();
+            }
+            if snapshot.reasoning_config_id.is_some() {
+                active.reasoning_config_id = snapshot.reasoning_config_id.clone();
+            }
+            if !snapshot.has_config_options && snapshot.has_legacy_models {
+                active.uses_legacy_set_model = true;
             }
 
             let session_id = serde_json::from_value::<NewSessionResponse>(raw.clone())
@@ -271,48 +303,56 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         })
                 })?;
 
-            if !model_id.is_empty() {
-                let set_model = json!({
-                    "sessionId": session_id,
-                    "configId": "model",
-                    "value": model_id,
-                });
-                let _ = active
-                    .client
-                    .send_request(
-                        "session/set_config_option",
-                        set_model,
-                        ACP_RPC_TIMEOUT,
-                        |_, _| {},
-                    )
-                    .await;
+            if let Some(initial_model) = snapshot.current_model {
+                active.applied_configs.insert(
+                    session_id.clone(),
+                    AppliedAcpSessionConfig {
+                        model_id: initial_model,
+                        reasoning_effort: snapshot.current_reasoning,
+                        available_reasoning_values: snapshot.reasoning_values,
+                        reasoning_option_absent: snapshot.has_config_options
+                            && snapshot.reasoning_config_id.is_none(),
+                        verified_by_runtime: true,
+                    },
+                );
             }
 
-            if let Some(effort) = reasoning_effort {
-                let config_id = active
-                    .reasoning_config_id
-                    .as_deref()
-                    .unwrap_or("thought_level");
-                let set_effort = json!({
-                    "sessionId": session_id,
-                    "configId": config_id,
-                    "value": effort,
-                });
-                let _ = active
-                    .client
-                    .send_request(
-                        "session/set_config_option",
-                        set_effort,
-                        ACP_RPC_TIMEOUT,
-                        |_, _| {},
-                    )
-                    .await;
+            if !model_id.is_empty() || reasoning_effort.is_some() {
+                apply_acp_session_config(
+                    active,
+                    &session_id,
+                    &model_id,
+                    reasoning_effort.as_deref(),
+                )
+                .await?;
             }
 
             Ok(NativeSessionHandle {
                 runtime_id: self.runtime_id.clone(),
                 native_session_id: session_id,
             })
+        })
+    }
+
+    fn configure_session(
+        &self,
+        native_session: &NativeSessionHandle,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+        let native_session_id = native_session.native_session_id.clone();
+        let model_id = model_id.to_owned();
+        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        Box::pin(async move {
+            let mut guard = self.state.lock().await;
+            let active = self.ensure_state(&mut guard).await?;
+            apply_acp_session_config(
+                active,
+                &native_session_id,
+                &model_id,
+                reasoning_effort.as_deref(),
+            )
+            .await
         })
     }
 
@@ -324,6 +364,23 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
+
+            // Defensively ensure the native ACP session has the requested model and
+            // compatible reasoning level applied before delivering `session/prompt`.
+            let confirmed_config = if !input.model_id.is_empty() || input.reasoning_effort.is_some()
+            {
+                Some(
+                    apply_acp_session_config(
+                        active,
+                        &input.native_session.native_session_id,
+                        &input.model_id,
+                        input.reasoning_effort.as_deref(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
 
             let effective_prompt = input.effective_prompt();
             let mut blocks = Vec::with_capacity(input.images.len() + 1);
@@ -405,12 +462,22 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 },
             };
 
+            let confirmed_model_id = confirmed_config
+                .map(|cfg| cfg.model_id)
+                .or_else(|| {
+                    active
+                        .applied_configs
+                        .get(&input.native_session.native_session_id)
+                        .map(|cfg| cfg.model_id.clone())
+                })
+                .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id));
+
             Ok(TurnOutcome {
                 state,
                 final_text: accumulated,
                 real_input_tokens: None,
                 real_output_tokens: None,
-                confirmed_model_id: None,
+                confirmed_model_id,
             })
         })
     }
@@ -514,6 +581,294 @@ fn parse_init_capabilities(raw: &Value) -> RuntimeCapabilities {
         reasoning_options: false,
         mcp_injection: mcp_http,
     }
+}
+
+fn is_method_not_found_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Runtime(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("-32601") || lower.contains("method not found")
+        }
+        _ => false,
+    }
+}
+
+/// Applies `model_id` first and then a compatible `reasoning_effort` to an open
+/// ACP native session, verifying the runtime's response instead of ignoring errors.
+///
+/// Empirically verified against `agy acp 1.5.27`:
+/// - `session/set_config_option` (`configId: "model"`) echoes updated `configOptions`
+///   including model-specific `thought_level.options` (for example `gemini-4-neon`
+///   supports `xhigh`, while `gemini-4-carbon` and `claude-opus-5-5` cap at `high`).
+/// - Unknown models fail explicitly with JSON-RPC `-32602`.
+/// - Servers that do not advertise `configOptions` for model selection (or return
+///   `-32601`) fall back explicitly to `session/set_model`.
+async fn apply_acp_session_config(
+    active: &mut ActiveAcpState,
+    native_session_id: &str,
+    requested_model_id: &str,
+    requested_reasoning: Option<&str>,
+) -> Result<ConfirmedSessionConfig, CoreError> {
+    let existing = active.applied_configs.get(native_session_id).cloned();
+
+    // Fast path: requested model and reasoning are already active on this native session.
+    if let Some(ref applied) = existing {
+        let model_matches = requested_model_id.is_empty() || applied.model_id == requested_model_id;
+        let reasoning_matches = match requested_reasoning {
+            None => true,
+            Some(_) if applied.reasoning_option_absent => true,
+            Some(req) if applied.reasoning_effort.as_deref() == Some(req) => true,
+            Some(req)
+                if !applied.available_reasoning_values.is_empty()
+                    && !applied.available_reasoning_values.iter().any(|v| v == req) =>
+            {
+                // Requested reasoning is unsupported by the currently active model;
+                // runtime-clamped reasoning is already active.
+                true
+            }
+            Some(_) => false,
+        };
+        if model_matches && reasoning_matches {
+            return Ok(ConfirmedSessionConfig {
+                model_id: applied.model_id.clone(),
+                reasoning_effort: applied.reasoning_effort.clone(),
+                verified_by_runtime: applied.verified_by_runtime,
+            });
+        }
+    }
+
+    let mut effective_model = existing
+        .as_ref()
+        .map(|a| a.model_id.clone())
+        .unwrap_or_default();
+    let mut effective_reasoning = existing.as_ref().and_then(|a| a.reasoning_effort.clone());
+    let mut available_reasoning = existing
+        .as_ref()
+        .map(|a| a.available_reasoning_values.clone())
+        .unwrap_or_default();
+    let mut reasoning_option_absent = existing.as_ref().is_some_and(|a| a.reasoning_option_absent);
+    let mut verified_by_runtime = existing.as_ref().is_some_and(|a| a.verified_by_runtime);
+
+    // 1. Apply model change FIRST so the runtime updates model-specific thought_level options.
+    let need_model_switch = !requested_model_id.is_empty() && effective_model != requested_model_id;
+    if need_model_switch {
+        let model_resp = if active.uses_legacy_set_model {
+            active
+                .client
+                .send_request(
+                    "session/set_model",
+                    json!({
+                        "sessionId": native_session_id,
+                        "modelId": requested_model_id,
+                    }),
+                    ACP_RPC_TIMEOUT,
+                    |_, _| {},
+                )
+                .await
+                .map_err(classify_acp_session_error)?
+        } else {
+            let model_cfg_id = active.model_config_id.as_deref().unwrap_or("model");
+            let set_model = json!({
+                "sessionId": native_session_id,
+                "configId": model_cfg_id,
+                "value": requested_model_id,
+            });
+            match active
+                .client
+                .send_request(
+                    "session/set_config_option",
+                    set_model,
+                    ACP_RPC_TIMEOUT,
+                    |_, _| {},
+                )
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) if is_method_not_found_error(&err) => {
+                    let fallback_resp = active
+                        .client
+                        .send_request(
+                            "session/set_model",
+                            json!({
+                                "sessionId": native_session_id,
+                                "modelId": requested_model_id,
+                            }),
+                            ACP_RPC_TIMEOUT,
+                            |_, _| {},
+                        )
+                        .await
+                        .map_err(classify_acp_session_error)?;
+                    active.uses_legacy_set_model = true;
+                    fallback_resp
+                }
+                Err(err) => return Err(classify_acp_session_error(err)),
+            }
+        };
+
+        let snap = parse_acp_config_snapshot(&model_resp);
+        if snap.model_config_id.is_some() {
+            active.model_config_id = snap.model_config_id.clone();
+        }
+        if snap.reasoning_config_id.is_some() {
+            active.reasoning_config_id = snap.reasoning_config_id.clone();
+        }
+
+        if let Some(actual_model) = snap.current_model {
+            if actual_model != requested_model_id {
+                return Err(CoreError::Runtime(format!(
+                    "ACP runtime did not confirm model switch to '{requested_model_id}'; active model remains '{actual_model}'"
+                )));
+            }
+            effective_model = actual_model;
+            verified_by_runtime = true;
+        } else {
+            effective_model = requested_model_id.to_owned();
+            verified_by_runtime = false;
+        }
+
+        if snap.has_config_options {
+            effective_reasoning = snap.current_reasoning;
+            available_reasoning = snap.reasoning_values;
+            reasoning_option_absent = snap.reasoning_config_id.is_none();
+        }
+    } else if effective_model.is_empty() && !requested_model_id.is_empty() {
+        effective_model = requested_model_id.to_owned();
+    }
+
+    // 2. Apply reasoning effort SECOND, respecting dynamic per-model option clamping.
+    if let Some(req_effort) = requested_reasoning {
+        if reasoning_option_absent {
+            tracing::info!(
+                "ACP model '{}' exposes no reasoning/thought_level option; omitting '{}'",
+                effective_model,
+                req_effort
+            );
+            effective_reasoning = None;
+        } else if !available_reasoning.is_empty()
+            && !available_reasoning.iter().any(|v| v == req_effort)
+        {
+            tracing::info!(
+                "ACP model '{}' does not support reasoning '{}'; keeping runtime value {:?}",
+                effective_model,
+                req_effort,
+                effective_reasoning
+            );
+        } else if effective_reasoning.as_deref() != Some(req_effort) {
+            let reasoning_cfg_id = active
+                .reasoning_config_id
+                .as_deref()
+                .unwrap_or("thought_level");
+            let set_effort = json!({
+                "sessionId": native_session_id,
+                "configId": reasoning_cfg_id,
+                "value": req_effort,
+            });
+            let effort_resp = active
+                .client
+                .send_request(
+                    "session/set_config_option",
+                    set_effort,
+                    ACP_RPC_TIMEOUT,
+                    |_, _| {},
+                )
+                .await
+                .map_err(classify_acp_session_error)?;
+
+            let snap = parse_acp_config_snapshot(&effort_resp);
+            if let Some(actual_model) = snap.current_model
+                && !effective_model.is_empty()
+                && actual_model != effective_model
+            {
+                return Err(CoreError::Runtime(format!(
+                    "ACP runtime changed active model unexpectedly to '{actual_model}' while applying reasoning '{req_effort}'"
+                )));
+            }
+            if snap.has_config_options {
+                if let Some(actual_reasoning) = snap.current_reasoning {
+                    effective_reasoning = Some(actual_reasoning);
+                } else {
+                    effective_reasoning = Some(req_effort.to_owned());
+                }
+                if !snap.reasoning_values.is_empty() {
+                    available_reasoning = snap.reasoning_values;
+                }
+                reasoning_option_absent = snap.reasoning_config_id.is_none();
+            } else {
+                effective_reasoning = Some(req_effort.to_owned());
+            }
+        }
+    }
+
+    active.applied_configs.insert(
+        native_session_id.to_owned(),
+        AppliedAcpSessionConfig {
+            model_id: effective_model.clone(),
+            reasoning_effort: effective_reasoning.clone(),
+            available_reasoning_values: available_reasoning,
+            reasoning_option_absent,
+            verified_by_runtime,
+        },
+    );
+
+    Ok(ConfirmedSessionConfig {
+        model_id: effective_model,
+        reasoning_effort: effective_reasoning,
+        verified_by_runtime,
+    })
+}
+
+fn parse_acp_config_snapshot(raw: &Value) -> AcpConfigSnapshot {
+    let mut snapshot = AcpConfigSnapshot {
+        has_legacy_models: raw
+            .get("models")
+            .and_then(|m| m.get("availableModels"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
+        ..AcpConfigSnapshot::default()
+    };
+
+    let options: Vec<SessionConfigOption> = raw
+        .get("configOptions")
+        .and_then(|v| serde_json::from_value::<Vec<SessionConfigOption>>(v.clone()).ok())
+        .or_else(|| {
+            serde_json::from_value::<NewSessionResponse>(raw.clone())
+                .ok()
+                .and_then(|parsed| parsed.config_options)
+        })
+        .unwrap_or_default();
+
+    if !options.is_empty() {
+        snapshot.has_config_options = true;
+    }
+
+    for opt in &options {
+        if is_model_option(opt) {
+            snapshot.model_config_id = Some(opt.id.0.to_string());
+            if let SessionConfigKind::Select(select) = &opt.kind {
+                snapshot.current_model = Some(select.current_value.0.to_string());
+            }
+        } else if is_reasoning_option(opt) {
+            snapshot.reasoning_config_id = Some(opt.id.0.to_string());
+            let mut extracted = Vec::new();
+            extract_reasoning_from_config_option(
+                opt,
+                &mut extracted,
+                &mut snapshot.current_reasoning,
+            );
+            snapshot.reasoning_values = extracted.into_iter().map(|r| r.id).collect();
+        }
+    }
+
+    if snapshot.current_model.is_none()
+        && let Some(cur) = raw
+            .get("models")
+            .and_then(|m| m.get("currentModelId"))
+            .and_then(Value::as_str)
+    {
+        snapshot.current_model = Some(cur.to_owned());
+    }
+
+    snapshot
 }
 
 fn parse_acp_session_models(
