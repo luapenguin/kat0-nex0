@@ -854,9 +854,20 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
     assert!(codex_return_handoff.contains("<nex0_handoff mode=\"incremental\">"));
     assert!(codex_return_handoff.contains("Directive BETA: sanitize FTS5"));
     assert!(codex_return_handoff.contains("AGY[gemini-3-pro|none]"));
+    let user_directives_section = codex_return_handoff
+        .split("</user_directives>")
+        .next()
+        .unwrap_or("");
     assert!(
-        !codex_return_handoff.contains("Directive ALPHA"),
-        "confirmed Codex turn 1 must not be re-sent in incremental handoff: {codex_return_handoff}"
+        !user_directives_section.contains("Directive ALPHA"),
+        "confirmed Codex turn 1 must not be re-sent in incremental delta: {codex_return_handoff}"
+    );
+    // Turn 3 shares the keyword "Directive" with Turn 1 (pre-checkpoint), so FTS5 historical
+    // recall must surface it inside <tool_output_refs> as an [fts_hit #1 ...].
+    assert!(
+        codex_return_handoff
+            .contains("[fts_hit #1 user_prompt @ codex] Directive ALPHA: keep WAL mode"),
+        "expected FTS5 historical recall for pre-checkpoint event #1: {codex_return_handoff}"
     );
     assert_eq!(codex_return_handoff.matches("<nex0_handoff").count(), 1);
 
@@ -2711,6 +2722,280 @@ async fn prompt_with_images_forwards_to_codex_and_antigravity_without_bloating_h
     for ev in &events {
         assert!(!ev.content.contains(sample_b64));
     }
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nex0_core::runtime::{
+        PlanStep, PlanStepPriority, ToolCallEventKind, ToolCallEventStatus,
+    };
+    use kat0_nex0_core::session::{Criticality, TaskStatus};
+
+    struct RichStreamingAdapter {
+        runtime_id: RuntimeId,
+    }
+
+    impl RuntimeAdapter for RichStreamingAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("rich-1.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: self.runtime_id.clone(),
+                    binary_version: "rich-1.0".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        reasoning_options: false,
+                        mcp_injection: false,
+                    },
+                    models: vec![ModelDescriptor {
+                        runtime_id: self.runtime_id.clone(),
+                        provider: "OpenAI".to_owned(),
+                        model_id: "gpt-5.3-codex".to_owned(),
+                        display_name: "GPT-5.3 Codex".to_owned(),
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                    }],
+                    discovered_at_ms: 1_700_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: self.runtime_id.clone(),
+                    native_session_id: "native-rich-1".to_owned(),
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            _input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            Box::pin(async move {
+                sink(TurnEvent::ThoughtDelta(
+                    "Checking leak TOP_SECRET_KEY_999 before editing".to_owned(),
+                ));
+                sink(TurnEvent::PlanUpdated(vec![
+                    PlanStep {
+                        content: "Fix FTS5 retrieval".to_owned(),
+                        priority: PlanStepPriority::High,
+                        status: TaskStatus::Completed,
+                    },
+                    PlanStep {
+                        content: "Verify Zed streaming".to_owned(),
+                        priority: PlanStepPriority::Medium,
+                        status: TaskStatus::InProgress,
+                    },
+                ]));
+                sink(TurnEvent::ToolCallStarted {
+                    call_id: "tc-1".to_owned(),
+                    title: "Execute: cargo test".to_owned(),
+                    kind: ToolCallEventKind::Execute,
+                    status: ToolCallEventStatus::InProgress,
+                });
+                sink(TurnEvent::ToolCallUpdated {
+                    call_id: "tc-1".to_owned(),
+                    title: None,
+                    kind: None,
+                    status: Some(ToolCallEventStatus::Failed),
+                    output: Some("error[E0382] with TOP_SECRET_KEY_999".to_owned()),
+                });
+                sink(TurnEvent::TextDelta("Done checking.".to_owned()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: "Done checking.".to_owned(),
+                    real_input_tokens: Some(25),
+                    real_output_tokens: Some(8),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let codex = Arc::new(RichStreamingAdapter {
+        runtime_id: RuntimeId::new("codex")?,
+    });
+    let agy = Arc::new(MockRuntimeAdapter::new(
+        "antigravity",
+        "Google",
+        "gemini-3-pro",
+        "Gemini 3 Pro",
+        vec![],
+        "AGY",
+    )?);
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            codex as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+        ],
+        300,
+        Some(store.clone()),
+    );
+    let mut redactor = SecretRedactor::new();
+    redactor.register("TOP_SECRET_KEY_999".into());
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(
+        Nex0Config::default(),
+        store.clone(),
+        registry,
+        redactor,
+        tracer,
+    );
+
+    let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
+    let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_io(BufReader::new(srv_from_client), srv_to_client)
+            .await
+    });
+
+    let ws = TempDir::new()?;
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": ws.path().to_str().ok_or("utf8")?, "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let sid_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let sid = SessionId::new(&sid_str)?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Run checks"}]
+            }
+        }),
+    )
+    .await?;
+    let (p1, updates) = read_until_response_id(&mut client_reader, 2).await?;
+    assert_eq!(p1["result"]["stopReason"], "end_turn");
+
+    // Verify all 5 ACP SessionUpdate kinds were forwarded to Zed and secrets were redacted.
+    let update_kinds: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["params"]["update"]["sessionUpdate"].as_str())
+        .collect();
+    assert!(update_kinds.contains(&"agent_thought_chunk"));
+    assert!(update_kinds.contains(&"plan"));
+    assert!(update_kinds.contains(&"tool_call"));
+    assert!(update_kinds.contains(&"tool_call_update"));
+    assert!(update_kinds.contains(&"agent_message_chunk"));
+    let all_updates_str = serde_json::to_string(&updates)?;
+    assert!(!all_updates_str.contains("TOP_SECRET_KEY_999"));
+    assert!(all_updates_str.contains("[REDACTED]"));
+
+    // Verify task_state was populated automatically from PlanUpdated.
+    let tasks = store.list_tasks(sid.clone()).await?;
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].task_id, "plan-1");
+    assert_eq!(tasks[0].status, TaskStatus::Completed);
+    assert_eq!(tasks[1].task_id, "plan-2");
+    assert_eq!(tasks[1].status, TaskStatus::InProgress);
+
+    // Verify failed tool summary was persisted as a Critical EventKind::ToolResult.
+    let events = store.list_events_after(sid, None).await?;
+    let tool_summary = events
+        .iter()
+        .find(|e| e.kind == EventKind::ToolResult)
+        .ok_or("expected persisted ToolResult summary")?;
+    assert_eq!(tool_summary.criticality, Criticality::Critical);
+    assert!(
+        tool_summary
+            .content
+            .contains("[failed] Execute: cargo test")
+    );
+    assert!(!tool_summary.content.contains("TOP_SECRET_KEY_999"));
+
+    // Switch to Antigravity and verify <task_state> and failed tool summary enter the handoff.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid_str,
+                "configId": "model",
+                "value": "antigravity:gemini-3-pro"
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 3).await?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Continue from plan"}]
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 4).await?;
+
+    let agy_handoff = agy.recorded()[0]
+        .handoff_context
+        .clone()
+        .ok_or("missing handoff to antigravity")?;
+    assert!(agy_handoff.contains("<task_state protected=\"verbatim\">"));
+    assert!(agy_handoff.contains("Verify Zed streaming"));
+    assert!(agy_handoff.contains("[failed] Execute: cargo test"));
 
     drop(client_to_srv);
     server_task.await??;

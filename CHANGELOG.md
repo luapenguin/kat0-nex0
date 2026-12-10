@@ -5,8 +5,15 @@ All notable changes to `kat0-nex0` are documented in this file, following [Keep 
 ## [Unreleased]
 
 ### Added
+- Phase 1 session stability & Zed UX improvements:
+  - Rich ACP streaming visibility in Zed: extended `TurnEvent` in `kat0-nex0-core` with `ThoughtDelta`, `ToolCallStarted`, `ToolCallUpdated`, and `PlanUpdated` (removing the unused `Status` variant), parsed reasoning/tool/plan notifications in `CodexAppServerAdapter` and `AntigravityAcpAdapter` (`kat0-nex0-runtimes`), and forwarded secret-redacted `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` updates to Zed in `kat0-nex0-acp`.
+  - Activity-aware turn timeouts and hung-child recycling: added configurable `orchestrator.turn_idle_timeout_secs` (default `120s`) and `orchestrator.turn_max_timeout_secs` (default `1800s`) in `Nex0Config`, implemented `TurnTimeouts` in `ChildJsonRpcClient` resetting the idle deadline on every inbound runtime frame/callback while enforcing the hard ceiling, and recycled timed-out child processes cleanly in both Codex and ACP adapters.
+  - Automatic `task_state` and structured turn tool-summary persistence: `kat0-nex0-acp` now persists agent `PlanUpdated` entries (and blocked unfinished turn goals) into SQLite `task_state` and appends a concise secret-redacted `EventKind::ToolResult` summary (`Criticality::Critical` when any tool fails) for downstream handoffs.
 - Generated a GitHub Actions workflow with `kat0-pipeline export-ci` to run the verification pipeline on Linux and upload its reports.
 - ACP multimodal image prompt support: advertised `agentCapabilities.promptCapabilities.image = true` in `kat0-nex0-acp`, added validated `PromptImage` contracts (raster MIME allowlist `image/png`, `image/jpeg`, `image/webp`, `image/gif`, base64 validation, `MAX_PROMPT_IMAGES = 8`) in `kat0-nex0-core`, forwarded inline image blocks to both `codex app-server` (`ImageUserInput` `data:` URLs) and `agy acp` (ACP `ContentBlock::Image`), spilled image payloads to `payload_blobs` with compact `payload_ref` summaries so raw base64 never bloats `session_events` or cross-runtime handoffs, and raised default `limits.max_message_bytes` to 16 MiB (`16_777_216`).
+
+### Fixed
+- Fixed pre-checkpoint FTS5 historical context retrieval in `kat0-nex0-acp`: `build_handoff_if_needed` now searches confirmed pre-checkpoint events (`event_id <= min_confirmed`, excluding `Handoff` and `PermissionDecision`) so `[fts_hit #...]` results actually enter incremental handoffs, verified with a contract regression test.
 
 ### Changed
 - Changed the project license from Apache-2.0 to GNU Affero General Public License version 3 only (`AGPL-3.0-only`).

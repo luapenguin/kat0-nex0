@@ -1381,6 +1381,224 @@ done
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_resets_on_activity_and_recycles_hung_child_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter, TurnEvent};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let spawns_log = dir.path().join("spawns.log");
+        let agy_script = dir.path().join("mock-agy-idle.sh");
+        // Emits rich updates every 100ms (total 400ms > 250ms idle timeout) for "active",
+        // hangs silently for "hang", and responds immediately for "after-recycle".
+        let body = format!(
+            r#"#!/bin/sh
+echo "spawned $$" >> "{0}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-idle-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'"hang"'*)
+          sleep 5
+          ;;
+        *'"active"'*)
+          sleep 0.1
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"thinking..."}}}}}}}}\n'
+          sleep 0.1
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read lib.rs","kind":"read","status":"in_progress"}}}}}}\n'
+          sleep 0.1
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}}}}\n'
+          sleep 0.1
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"plan","entries":[{{"content":"Step A","priority":"high","status":"completed"}}]}} }}}}\n'
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"active-ok"}}}}}}}}\n'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-idle-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"recycled-ok"}}}}}}}}\n'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+            spawns_log.display()
+        );
+        std::fs::write(&agy_script, body)?;
+        std::fs::set_permissions(&agy_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: agy_script.to_string_lossy().into_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        )
+        .with_turn_timeouts(crate::jsonrpc::TurnTimeouts::new(
+            Duration::from_millis(250),
+            Duration::from_secs(3),
+        ));
+
+        let sess = agy
+            .start_session(
+                &SessionId::new("s-idle")?,
+                &cwd,
+                "gemini-3-pro",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+
+        // Turn 1: 400ms total with 100ms updates > 250ms idle timeout -> MUST succeed!
+        let seen = Arc::new(StdMutex::new(Vec::<TurnEvent>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let out1 = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-idle")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t1")?,
+                    native_session: sess.clone(),
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "active".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(move |ev| {
+                    if let Ok(mut g) = seen_clone.lock() {
+                        g.push(ev);
+                    }
+                }),
+            )
+            .await?;
+        assert_eq!(out1.state, TurnState::Completed);
+        assert_eq!(out1.final_text, "active-ok");
+        {
+            let recorded = seen.lock().map(|g| g.clone()).unwrap_or_default();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|e| matches!(e, TurnEvent::ThoughtDelta(_)))
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|e| matches!(e, TurnEvent::ToolCallStarted { .. }))
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|e| matches!(e, TurnEvent::ToolCallUpdated { .. }))
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|e| matches!(e, TurnEvent::PlanUpdated(_)))
+            );
+        }
+
+        // Turn 2: silent hang -> MUST hit idle timeout quickly and recycle the hung child.
+        let err = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-idle")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t2")?,
+                    native_session: sess,
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "hang".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await;
+        let err_msg = match err {
+            Err(e) => e.to_string(),
+            Ok(_) => return Err("expected idle timeout error on hung turn".into()),
+        };
+        assert!(
+            err_msg.contains("idle timeout"),
+            "unexpected error: {err_msg}"
+        );
+
+        // Turn 3: subsequent start_session + run_turn spawns a fresh child and succeeds cleanly.
+        let sess2 = agy
+            .start_session(
+                &SessionId::new("s-idle")?,
+                &cwd,
+                "gemini-3-pro",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let out3 = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-idle")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t3")?,
+                    native_session: sess2,
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "after-recycle".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out3.state, TurnState::Completed);
+        assert_eq!(out3.final_text, "recycled-ok");
+        agy.shutdown().await?;
+
+        let spawn_count = std::fs::read_to_string(&spawns_log)?.lines().count();
+        assert_eq!(
+            spawn_count, 2,
+            "expected hung child to be recycled into a fresh second process"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires real local codex/agy binaries and active user authentication"]
     async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {

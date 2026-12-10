@@ -14,7 +14,7 @@ use crate::mcp::McpServerInjection;
 use crate::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
 };
-use crate::session::{RuntimeId, SessionId, TurnId, TurnState};
+use crate::session::{RuntimeId, SessionId, TaskStatus, TurnId, TurnState};
 
 /// Boxed `Send` future alias keeping [`RuntimeAdapter`] dyn-compatible without
 /// requiring `async-trait` or Tokio inside `kat0-nex0-core`.
@@ -385,13 +385,101 @@ impl PromptInput {
     }
 }
 
+/// Transport-neutral tool category emitted during an active turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallEventKind {
+    /// Reading files or data.
+    Read,
+    /// Modifying files or content.
+    Edit,
+    /// Removing files or data.
+    Delete,
+    /// Moving or renaming files.
+    Move,
+    /// Searching code or symbols.
+    Search,
+    /// Executing commands or code.
+    Execute,
+    /// Internal reasoning or planning tool.
+    Think,
+    /// Fetching external resources.
+    Fetch,
+    /// Generic or unrecognized tool category.
+    #[default]
+    Other,
+}
+
+/// Transport-neutral execution lifecycle state for an in-turn tool call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallEventStatus {
+    /// Tool call queued or awaiting approval.
+    #[default]
+    Pending,
+    /// Tool call currently executing.
+    InProgress,
+    /// Tool call finished successfully.
+    Completed,
+    /// Tool call failed with an error.
+    Failed,
+}
+
+/// Relative priority for a structured agent plan entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlanStepPriority {
+    /// Critical to the current goal.
+    High,
+    /// Standard priority.
+    #[default]
+    Medium,
+    /// Lower priority or optional follow-up.
+    Low,
+}
+
+/// Single structured step in an agent execution plan, mapped cleanly to both
+/// ACP `SessionUpdate::Plan` and SQLite `task_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    /// Human-readable description of the step.
+    pub content: String,
+    /// Relative priority level.
+    pub priority: PlanStepPriority,
+    /// Current lifecycle state (`Pending`, `InProgress`, `Completed`, `Blocked`).
+    pub status: TaskStatus,
+}
+
 /// Incremental observable update emitted while a turn is executing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEvent {
     /// Assistant message chunk to forward via ACP `session/update`.
     TextDelta(String),
-    /// Informational progress or status note.
-    Status(String),
+    /// Internal reasoning chunk to forward as ACP `agent_thought_chunk`.
+    ThoughtDelta(String),
+    /// New tool call initiated by the runtime (`tool_call`).
+    ToolCallStarted {
+        /// Stable identifier correlating subsequent updates to this call.
+        call_id: String,
+        /// Human-readable description of what the tool is doing.
+        title: String,
+        /// Tool category hint for editor UI presentation.
+        kind: ToolCallEventKind,
+        /// Initial execution status.
+        status: ToolCallEventStatus,
+    },
+    /// Progress or completion update for an existing tool call (`tool_call_update`).
+    ToolCallUpdated {
+        /// Identifier of the tool call being updated.
+        call_id: String,
+        /// Optional updated human-readable title.
+        title: Option<String>,
+        /// Optional updated tool category.
+        kind: Option<ToolCallEventKind>,
+        /// Optional updated execution status.
+        status: Option<ToolCallEventStatus>,
+        /// Optional concise textual output or error summary.
+        output: Option<String>,
+    },
+    /// Full replacement of the agent's current execution plan (`plan`).
+    PlanUpdated(Vec<PlanStep>),
 }
 
 /// Final observable result of a runtime turn.
