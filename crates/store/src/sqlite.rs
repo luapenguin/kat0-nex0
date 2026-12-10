@@ -237,13 +237,16 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> Result<SessionEvent, CoreError> {
     let created_at_ms: i64 = row
         .get(8)
         .map_err(|err| CoreError::Storage(err.to_string()))?;
+    let model_id: Option<String> = row
+        .get(9)
+        .map_err(|err| CoreError::Storage(err.to_string()))?;
 
     Ok(SessionEvent {
         event_id: EventId(event_id),
         session_id: SessionId::new(session_id)?,
         turn_id: TurnId::new(turn_id)?,
         runtime_id: RuntimeId::new(runtime_id)?,
-        model_id: None,
+        model_id,
         kind: EventKind::parse(&kind)?,
         criticality: Criticality::parse(&criticality)?,
         content_hash: ContentHash::from_hex(content_hash)?,
@@ -300,12 +303,13 @@ impl SessionStore for SqliteStore {
         let content_hash = ContentHash::from_bytes(event.content.as_bytes());
         conn.execute(
             "INSERT INTO session_events
-                (session_id, turn_id, runtime_id, kind, criticality, content_hash, content, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 event.session_id.as_str(),
                 event.turn_id.as_str(),
                 event.runtime_id.as_str(),
+                event.model_id.as_deref(),
                 event.kind.as_str(),
                 event.criticality.as_str(),
                 content_hash.as_str(),
@@ -345,7 +349,7 @@ impl SessionStore for SqliteStore {
         let mut stmt = conn
             .prepare(
                 "SELECT event_id, session_id, turn_id, runtime_id, kind, criticality,
-                        content_hash, content, created_at_ms
+                        content_hash, content, created_at_ms, model_id
                  FROM session_events
                  WHERE session_id = ?1 AND event_id > ?2
                  ORDER BY event_id ASC",
@@ -1263,10 +1267,10 @@ impl SessionStore for SqliteStore {
                 mcp_progressive_saved_tokens, compression_saved_tokens,
                 real_input_tokens, real_output_tokens,
                 compression_ms, peak_rss_kb, used_fallback,
-                compressor_backend, recorded_at_ms
+                compressor_backend, recorded_at_ms, model_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
              )",
             params![
                 metric.session_id.as_str(),
@@ -1307,6 +1311,7 @@ impl SessionStore for SqliteStore {
                 i64::from(u8::from(metric.used_fallback)),
                 &metric.compressor_backend,
                 metric.recorded_at_ms,
+                metric.model_id.as_deref(),
             ],
         )
         .map_err(|err| CoreError::Storage(format!("failed to record token_metric: {err}")))?;
@@ -1328,7 +1333,7 @@ impl SessionStore for SqliteStore {
                         mcp_progressive_saved_tokens, compression_saved_tokens,
                         real_input_tokens, real_output_tokens,
                         compression_ms, peak_rss_kb, used_fallback,
-                        compressor_backend, recorded_at_ms
+                        compressor_backend, recorded_at_ms, model_id
                  FROM token_metrics
                  WHERE session_id = ?1
                  ORDER BY metric_id ASC",
@@ -1378,12 +1383,13 @@ fn parse_token_metric_row(
     let used_fallback_raw: i64 = row.get(17).map_err(|e| CoreError::Storage(e.to_string()))?;
     let compressor_backend: String = row.get(18).map_err(|e| CoreError::Storage(e.to_string()))?;
     let recorded_at_ms: i64 = row.get(19).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let model_id: Option<String> = row.get(20).map_err(|e| CoreError::Storage(e.to_string()))?;
 
     Ok(TokenMetricRecord {
         metric_id: Some(metric_id),
         session_id: session_id.clone(),
         runtime_id: RuntimeId::new(runtime_id)?,
-        model_id: None,
+        model_id,
         turn_id: TurnId::new(turn_id)?,
         estimated_original_bytes: get_usize(3, "estimated_original_bytes")?,
         estimated_final_bytes: get_usize(4, "estimated_final_bytes")?,
@@ -1437,7 +1443,7 @@ fn collect_fts5_candidates(
 ) -> Result<(), CoreError> {
     let sql = if max_id_bound.is_some() {
         "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
-                e.criticality, e.content_hash, e.content, e.created_at_ms,
+                e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
                 bm25(session_events_fts) AS bm25_score
          FROM session_events_fts f
          INNER JOIN session_events e ON e.event_id = f.event_id
@@ -1449,7 +1455,7 @@ fn collect_fts5_candidates(
          LIMIT ?4"
     } else {
         "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
-                e.criticality, e.content_hash, e.content, e.created_at_ms,
+                e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
                 bm25(session_events_fts) AS bm25_score
          FROM session_events_fts f
          INNER JOIN session_events e ON e.event_id = f.event_id
@@ -1481,7 +1487,7 @@ fn collect_fts5_candidates(
     {
         let ev = map_event_row(row)?;
         let raw_bm25: f64 = row
-            .get(9)
+            .get(10)
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         // SQLite FTS5 bm25() returns negative scores where more negative = stronger relevance.
         let bm25_relevance = (-raw_bm25).max(0.0);

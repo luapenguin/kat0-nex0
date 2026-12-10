@@ -659,4 +659,100 @@ mod tests {
         assert!(!store.session_references_blob(s2, blob_hash).await?);
         Ok(())
     }
+
+    #[test]
+    fn migrates_v1_to_v5_and_roundtrips_model_id_across_events_fts5_and_metrics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::session::ContentHash;
+
+        let dir = TempDir::new()?;
+        let db_path = dir.path().join("legacy-v1-to-v5.db");
+
+        // Seed a legacy v1 DB with an event that has no model_id column.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(MIGRATION_V1)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![1_i64, 100_i64],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, ?2, ?3)",
+                params!["sess-v5", "/workspace/v5", 1000_i64],
+            )?;
+            let legacy_hash = ContentHash::from_bytes(b"legacy v1 event");
+            conn.execute(
+                "INSERT INTO session_events
+                    (session_id, turn_id, runtime_id, kind, criticality, content_hash, content, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "sess-v5",
+                    "t-legacy",
+                    "codex",
+                    "user_prompt",
+                    "critical",
+                    legacy_hash.as_str(),
+                    "legacy v1 event",
+                    1001_i64,
+                ],
+            )?;
+        }
+
+        let upgraded = SqliteStore::open(&db_path)?;
+        let health = upgraded.health_check()?;
+        assert_eq!(health.schema_version, 5);
+        assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
+
+        let sid = SessionId::new("sess-v5")?;
+        let agy = RuntimeId::new("antigravity")?;
+
+        // Append a new v5 event with an explicit model_id.
+        let ev_new = upgraded.append_event(&NewSessionEvent {
+            session_id: sid.clone(),
+            turn_id: TurnId::new("t-2")?,
+            runtime_id: agy.clone(),
+            model_id: Some("gemini-4-neon".to_owned()),
+            kind: EventKind::AssistantMessage,
+            criticality: Criticality::Compressible,
+            content: "Diagnóstico con modelo gemini-4-neon sobre E0599".to_owned(),
+            created_at_ms: 1002,
+        })?;
+        assert_eq!(ev_new.model_id.as_deref(), Some("gemini-4-neon"));
+
+        // Verify legacy event reads back with `model_id = None` and new event with `Some(...)`.
+        let all_events = upgraded.list_events_after(&sid, None)?;
+        assert_eq!(all_events.len(), 2);
+        assert_eq!(all_events[0].model_id, None);
+        assert_eq!(all_events[1].model_id.as_deref(), Some("gemini-4-neon"));
+
+        // Verify FTS5 search preserves `model_id` too.
+        let hits = upgraded.search_events(&sid, "diagnostico E0599", 5, None)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].model_id.as_deref(), Some("gemini-4-neon"));
+
+        // Verify `token_metrics.model_id` roundtrips cleanly.
+        upgraded.record_token_metric(&TokenMetricRecord {
+            metric_id: None,
+            session_id: sid.clone(),
+            runtime_id: agy,
+            model_id: Some("claude-opus-5-5".to_owned()),
+            turn_id: TurnId::new("t-2")?,
+            estimated_original_bytes: 100,
+            estimated_final_bytes: 50,
+            estimated_original_tokens: 25,
+            estimated_final_tokens: 12,
+            savings: TokenSavingsBreakdown::default(),
+            real_input_tokens: Some(40),
+            real_output_tokens: Some(15),
+            compression_ms: 1,
+            peak_rss_kb: None,
+            used_fallback: false,
+            compressor_backend: "noop".to_owned(),
+            recorded_at_ms: 1003,
+        })?;
+        let metrics = upgraded.list_token_metrics(&sid)?;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].model_id.as_deref(), Some("claude-opus-5-5"));
+        Ok(())
+    }
 }
