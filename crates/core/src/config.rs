@@ -338,6 +338,10 @@ pub struct SessionConfig {
     /// Enable conservative checkpoint tracking.
     #[serde(default = "default_true")]
     pub checkpoint: bool,
+    /// Emit a concise, runtime-confirmed active model banner in ACP clients
+    /// when starting or switching `(runtime_id, model_id)`.
+    #[serde(default = "default_true")]
+    pub announce_active_model: bool,
 }
 
 impl Default for SessionConfig {
@@ -347,6 +351,7 @@ impl Default for SessionConfig {
             persist_history: true,
             context_handoff: true,
             checkpoint: true,
+            announce_active_model: true,
         }
     }
 }
@@ -1293,6 +1298,34 @@ schema_version = 1
 transport = "stdio"
 "#;
         assert!(Nex0Config::from_toml_str(bad_stdio).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_announce_active_model_defaults_true_and_rejects_unknown_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let default_cfg = Nex0Config::default();
+        assert!(default_cfg.session.announce_active_model);
+
+        let disabled = Nex0Config::from_toml_str(
+            r#"
+schema_version = 1
+
+[session]
+announce_active_model = false
+"#,
+        )?;
+        assert!(!disabled.session.announce_active_model);
+
+        let unknown = Nex0Config::from_toml_str(
+            r#"
+schema_version = 1
+
+[session]
+announce_unknown_flag = true
+"#,
+        );
+        assert!(unknown.is_err());
         Ok(())
     }
 }

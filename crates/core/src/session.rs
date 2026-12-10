@@ -279,6 +279,9 @@ pub struct SessionEvent {
     pub turn_id: TurnId,
     /// Runtime that emitted or received this event.
     pub runtime_id: RuntimeId,
+    /// Effective model identifier active for this event, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Structural event kind.
     pub kind: EventKind,
     /// Protection level against lossy compression.
@@ -543,6 +546,9 @@ pub struct TokenMetricRecord {
     pub session_id: SessionId,
     /// Runtime that executed the turn.
     pub runtime_id: RuntimeId,
+    /// Effective model identifier confirmed for the turn, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Turn identifier.
     pub turn_id: TurnId,
     /// Estimated raw handoff bytes before optimization.
@@ -659,5 +665,32 @@ mod tests {
             compression_saved_tokens: 100,
         };
         assert_eq!(capped.total_attributed_saved_tokens(), 500);
+    }
+
+    #[test]
+    fn session_event_and_token_metric_model_id_is_serde_backward_compatible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ev = SessionEvent {
+            event_id: EventId(7),
+            session_id: SessionId::new("sess-m1")?,
+            turn_id: TurnId::new("turn-1")?,
+            runtime_id: RuntimeId::new("antigravity")?,
+            model_id: Some("gemini-4-neon".to_owned()),
+            kind: EventKind::AssistantMessage,
+            criticality: Criticality::Compressible,
+            content_hash: ContentHash::from_bytes(b"hello"),
+            content: "hello".to_owned(),
+            created_at_ms: 1_750_000_000_000,
+        };
+        let encoded = serde_json::to_string(&ev)?;
+        assert!(encoded.contains("\"model_id\":\"gemini-4-neon\""));
+        let decoded: SessionEvent = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, ev);
+
+        // Legacy JSON without `model_id` must deserialize cleanly to `None`.
+        let legacy_json = encoded.replace(",\"model_id\":\"gemini-4-neon\"", "");
+        let legacy: SessionEvent = serde_json::from_str(&legacy_json)?;
+        assert_eq!(legacy.model_id, None);
+        Ok(())
     }
 }

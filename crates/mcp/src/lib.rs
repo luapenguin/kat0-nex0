@@ -741,6 +741,7 @@ done
                 session_id: sid_a.clone(),
                 turn_id: turn.clone(),
                 runtime_id: rt.clone(),
+                model_id: None,
                 kind: EventKind::AssistantMessage,
                 criticality: Criticality::Critical,
                 content: format!(
@@ -756,6 +757,7 @@ done
                 session_id: sid_b.clone(),
                 turn_id: turn.clone(),
                 runtime_id: rt,
+                model_id: None,
                 kind: EventKind::AssistantMessage,
                 criticality: Criticality::Critical,
                 content: format!(

@@ -363,6 +363,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     final_text: accumulated,
                     real_input_tokens: real_in,
                     real_output_tokens: real_out,
+                    confirmed_model_id: None,
                 });
             }
 
@@ -426,6 +427,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 final_text: accumulated,
                 real_input_tokens: real_in,
                 real_output_tokens: real_out,
+                confirmed_model_id: None,
             })
         })
     }

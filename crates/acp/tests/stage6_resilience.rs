@@ -142,6 +142,7 @@ impl RuntimeAdapter for ResilienceMockAdapter {
                 final_text: reply,
                 real_input_tokens: Some(42),
                 real_output_tokens: Some(12),
+                confirmed_model_id: None,
             })
         })
     }
@@ -697,6 +698,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
                     final_text: summary,
                     real_input_tokens: Some(15),
                     real_output_tokens: Some(5),
+                    confirmed_model_id: None,
                 })
             })
         }

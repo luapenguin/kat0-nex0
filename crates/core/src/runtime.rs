@@ -482,6 +482,22 @@ pub enum TurnEvent {
     PlanUpdated(Vec<PlanStep>),
 }
 
+/// Configuration state confirmed for a native runtime session after applying
+/// a model and/or reasoning update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedSessionConfig {
+    /// Effective model identifier active on the native runtime session.
+    pub model_id: String,
+    /// Effective reasoning effort active on the native runtime session, if any.
+    ///
+    /// Runtimes may clamp or clear reasoning effort when switching to a model
+    /// that supports a narrower set of levels (for example `xhigh` -> `high`).
+    pub reasoning_effort: Option<String>,
+    /// `true` when the runtime explicitly echoed/confirmed the applied model
+    /// (for example via ACP `session/set_config_option` `configOptions`).
+    pub verified_by_runtime: bool,
+}
+
 /// Final observable result of a runtime turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOutcome {
@@ -493,6 +509,8 @@ pub struct TurnOutcome {
     pub real_input_tokens: Option<u64>,
     /// Real output token count reported by the runtime (never estimated).
     pub real_output_tokens: Option<u64>,
+    /// Effective model identifier confirmed by the runtime for this turn, if known.
+    pub confirmed_model_id: Option<String>,
 }
 
 /// Dependency-inversion boundary implemented by every native runtime adapter
@@ -519,6 +537,30 @@ pub trait RuntimeAdapter: Send + Sync {
         mcp_servers: &[McpServerInjection],
         sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>>;
+
+    /// Synchronizes the selected `model_id` and `reasoning_effort` onto an
+    /// already open native runtime session before executing subsequent turns.
+    ///
+    /// Runtimes that apply model selection per-turn (such as `codex app-server`)
+    /// may confirm without an extra RPC round-trip, whereas stateful ACP
+    /// runtimes (`agy acp`, `opencode acp`) push the update immediately via
+    /// `session/set_config_option` and verify confirmation.
+    fn configure_session(
+        &self,
+        _native_session: &NativeSessionHandle,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+        let model_id = model_id.to_owned();
+        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        Box::pin(async move {
+            Ok(ConfirmedSessionConfig {
+                model_id,
+                reasoning_effort,
+                verified_by_runtime: false,
+            })
+        })
+    }
 
     /// Executes a single turn, forwarding incremental chunks to `sink`.
     fn run_turn(
@@ -602,5 +644,17 @@ mod tests {
         assert!(PromptImage::new("   ", "image/png", None).is_err());
         assert!(PromptImage::new("not!valid*base64", "image/png", None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn confirmed_session_config_preserves_verification_and_clamped_reasoning() {
+        let cfg = ConfirmedSessionConfig {
+            model_id: "gemini-4-carbon".to_owned(),
+            reasoning_effort: Some("high".to_owned()),
+            verified_by_runtime: true,
+        };
+        assert_eq!(cfg.model_id, "gemini-4-carbon");
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
+        assert!(cfg.verified_by_runtime);
     }
 }
