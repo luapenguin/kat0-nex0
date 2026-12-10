@@ -213,6 +213,118 @@ pub trait RuntimeHostMediator: Send + Sync {
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>>;
 }
 
+/// Maximum number of image blocks accepted in a single ACP `session/prompt` turn.
+pub const MAX_PROMPT_IMAGES: usize = 8;
+
+/// Validated inline base64 image block attached to a user turn.
+///
+/// Enforces a strict raster MIME allowlist (`image/png`, `image/jpeg`,
+/// `image/jpg`, `image/webp`, `image/gif`) and validates base64 characters so
+/// arbitrary MIME types (such as `image/svg+xml` or `text/html`) and header
+/// injection payloads are rejected at the ACP boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    data: String,
+    mime_type: String,
+    uri: Option<String>,
+}
+
+impl PromptImage {
+    /// Constructs and validates an inline base64 image payload.
+    pub fn new(
+        raw_data: impl AsRef<str>,
+        raw_mime_type: impl AsRef<str>,
+        uri: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let mime_type = raw_mime_type.as_ref().trim().to_ascii_lowercase();
+        let allowed = matches!(
+            mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+        );
+        if !allowed {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "PromptImage.mime_type",
+                reason: "unsupported image MIME type (allowed: image/png, image/jpeg, image/webp, image/gif)",
+            });
+        }
+
+        let cleaned: String = raw_data
+            .as_ref()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "PromptImage.data",
+                reason: "image base64 data must not be empty",
+            });
+        }
+        if !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "PromptImage.data",
+                reason: "image payload contains invalid base64 characters",
+            });
+        }
+
+        Ok(Self {
+            data: cleaned,
+            mime_type,
+            uri,
+        })
+    }
+
+    /// Returns the normalized base64 payload.
+    #[must_use]
+    pub fn data(&self) -> &str {
+        &self.data
+    }
+
+    /// Returns the validated lowercase MIME type (for example `"image/png"`).
+    #[must_use]
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    /// Returns the optional source URI associated with this image block.
+    #[must_use]
+    pub fn uri(&self) -> Option<&str> {
+        self.uri.as_deref()
+    }
+
+    /// Returns the encoded base64 length in bytes.
+    #[must_use]
+    pub fn base64_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns the approximate decoded image size in bytes.
+    #[must_use]
+    pub fn approx_decoded_bytes(&self) -> usize {
+        let padding = self.data.bytes().rev().take_while(|&b| b == b'=').count();
+        (self.data.len().saturating_mul(3) / 4).saturating_sub(padding)
+    }
+
+    /// Formats this image as an RFC 2397 `data:` URL for runtimes such as Codex
+    /// App Server (`ImageUserInput { type: "image", url: "data:..." }`).
+    #[must_use]
+    pub fn to_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.data)
+    }
+}
+
+impl std::fmt::Debug for PromptImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptImage")
+            .field("mime_type", &self.mime_type)
+            .field("base64_len", &self.data.len())
+            .field("has_uri", &self.uri.is_some())
+            .finish()
+    }
+}
+
 /// Request payload passed to [`RuntimeAdapter::run_turn`].
 #[derive(Clone)]
 pub struct PromptInput {
@@ -233,6 +345,8 @@ pub struct PromptInput {
     pub handoff_context: Option<String>,
     /// User prompt text to send to the runtime.
     pub prompt: String,
+    /// Validated inline image attachments included in the user prompt.
+    pub images: Vec<PromptImage>,
     /// Optional bidirectional host mediator handling runtime approval, `fs/*`,
     /// and `terminal/*` callbacks.
     pub host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
@@ -248,6 +362,7 @@ impl std::fmt::Debug for PromptInput {
             .field("model_id", &self.model_id)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("has_handoff", &self.handoff_context.is_some())
+            .field("image_count", &self.images.len())
             .field("has_host_mediator", &self.host_mediator.is_some())
             .finish()
     }
@@ -382,6 +497,22 @@ mod tests {
         assert!(!record.is_fresh("1.5.27", 70_000));
         assert!(!record.is_fresh("1.5.28", 11_000));
         assert!(!record.is_fresh("1.5.27", 9_999));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_image_validates_mime_allowlist_and_base64() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let img = PromptImage::new("iVBORw0KGgo=\n", "IMAGE/PNG", None)?;
+        assert_eq!(img.mime_type(), "image/png");
+        assert_eq!(img.data(), "iVBORw0KGgo=");
+        assert_eq!(img.to_data_url(), "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(img.approx_decoded_bytes(), 8);
+        assert!(!format!("{img:?}").contains("iVBORw0KGgo="));
+
+        assert!(PromptImage::new("PHN2Zz4=", "image/svg+xml", None).is_err());
+        assert!(PromptImage::new("   ", "image/png", None).is_err());
+        assert!(PromptImage::new("not!valid*base64", "image/png", None).is_err());
         Ok(())
     }
 }

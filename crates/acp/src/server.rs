@@ -13,8 +13,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
     Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId as AcpSessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionResponse, StopReason, TextContent,
+    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
+    StopReason, TextContent,
 };
 use kat0_nex0_context::{
     HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
@@ -25,7 +26,8 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
-    NativeSessionHandle, PromptInput, RuntimeHostMediator, TurnEvent, TurnEventSink,
+    MAX_PROMPT_IMAGES, NativeSessionHandle, PromptImage, PromptInput, RuntimeHostMediator,
+    TurnEvent, TurnEventSink,
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
@@ -351,7 +353,9 @@ impl AcpServer {
     }
 
     fn handle_initialize(&self) -> Result<Value, JsonRpcError> {
-        let caps = AgentCapabilities::new().load_session(true);
+        let caps = AgentCapabilities::new()
+            .load_session(true)
+            .prompt_capabilities(PromptCapabilities::new().image(true));
         let resp = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
             .agent_capabilities(caps);
@@ -710,17 +714,20 @@ async fn execute_session_prompt(
     let session_id = SessionId::new(req.session_id.0.as_ref())
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let prompt_text = extract_prompt_text(&req.prompt);
-    if prompt_text.trim().is_empty() {
+    let (prompt_text, prompt_images) = extract_prompt_content(&req.prompt)?;
+    if prompt_text.trim().is_empty() && prompt_images.is_empty() {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
-            "prompt must contain at least one non-empty text block",
+            "prompt must contain at least one non-empty text or image block",
         ));
     }
+    let total_prompt_bytes = prompt_images.iter().fold(prompt_text.len(), |acc, img| {
+        acc.saturating_add(img.base64_len())
+    });
     state
         .config
         .limits
-        .check_message_bytes(prompt_text.len())
+        .check_message_bytes(total_prompt_bytes)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
     let (cwd, model, reasoning, existing_native) = {
@@ -763,6 +770,7 @@ async fn execute_session_prompt(
         reasoning,
         existing_native,
         prompt_text,
+        prompt_images,
     )
     .await;
 
@@ -789,6 +797,7 @@ async fn execute_reserved_prompt(
     reasoning: Option<String>,
     existing_native: Option<NativeSessionHandle>,
     prompt_text: String,
+    prompt_images: Vec<PromptImage>,
 ) -> Result<Value, JsonRpcError> {
     let Some(adapter) = state.registry.adapter(&model.runtime_id) else {
         return Err(JsonRpcError::new(
@@ -835,8 +844,32 @@ async fn execute_reserved_prompt(
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     }
 
-    // 3. Append the user's current prompt as a protected critical event.
+    // 3. Persist any attached images in payload_blobs and append the user's current
+    // prompt (with compact image references, never raw base64) as a protected event.
+    let mut image_refs = Vec::with_capacity(prompt_images.len());
+    for img in &prompt_images {
+        let blob = PayloadBlob::from_bytes(img.data().as_bytes().to_vec(), now_epoch_ms());
+        let hash = blob.blob_hash.clone();
+        state
+            .store
+            .put_payload_blob(blob)
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        image_refs.push(format!(
+            "[image: {}, ~{} bytes, payload_ref:{}]",
+            img.mime_type(),
+            img.approx_decoded_bytes(),
+            hash.as_str()
+        ));
+    }
     let redacted_prompt = state.redactor.read().await.redact(&prompt_text);
+    let stored_prompt_content = if image_refs.is_empty() {
+        redacted_prompt
+    } else if redacted_prompt.trim().is_empty() {
+        image_refs.join("\n")
+    } else {
+        format!("{redacted_prompt}\n{}", image_refs.join("\n"))
+    };
     let user_prompt_event = state
         .store
         .append_event(NewSessionEvent {
@@ -845,7 +878,7 @@ async fn execute_reserved_prompt(
             runtime_id: model.runtime_id.clone(),
             kind: EventKind::UserPrompt,
             criticality: Criticality::Critical,
-            content: redacted_prompt,
+            content: stored_prompt_content,
             created_at_ms: now_epoch_ms(),
         })
         .await
@@ -905,6 +938,7 @@ async fn execute_reserved_prompt(
         reasoning_effort: reasoning.clone(),
         handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
         prompt: prompt_text.clone(),
+        images: prompt_images.clone(),
         host_mediator: host_mediator.clone(),
     };
 
@@ -991,6 +1025,7 @@ async fn execute_reserved_prompt(
                 reasoning_effort: reasoning,
                 handoff_context: retry_handoff_context,
                 prompt: prompt_text,
+                images: prompt_images,
                 host_mediator,
             };
 
@@ -1450,14 +1485,29 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
-    let mut parts = Vec::new();
+fn extract_prompt_content(
+    blocks: &[ContentBlock],
+) -> Result<(String, Vec<PromptImage>), JsonRpcError> {
+    let mut text_parts = Vec::new();
+    let mut images = Vec::new();
     for block in blocks {
-        if let ContentBlock::Text(text) = block {
-            parts.push(text.text.as_str());
+        match block {
+            ContentBlock::Text(text) => text_parts.push(text.text.as_str()),
+            ContentBlock::Image(image) => {
+                if images.len() >= MAX_PROMPT_IMAGES {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!("prompt exceeds maximum of {MAX_PROMPT_IMAGES} image blocks"),
+                    ));
+                }
+                let validated = PromptImage::new(&image.data, &image.mime_type, image.uri.clone())
+                    .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                images.push(validated);
+            }
+            _ => {}
         }
     }
-    parts.join("\n")
+    Ok((text_parts.join("\n"), images))
 }
 
 fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError> {

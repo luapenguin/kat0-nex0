@@ -16,12 +16,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities,
-    HttpHeader, Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
-    McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionNotification, SessionUpdate, StopReason, TextContent,
-    ToolKind,
+    HttpHeader, ImageContent, Implementation, InitializeRequest, InitializeResponse, McpServer,
+    McpServerHttp, McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    StopReason, TextContent, ToolKind,
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
@@ -310,12 +310,20 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
 
-            let prompt_req = PromptRequest::new(
-                input.native_session.native_session_id.clone(),
-                vec![ContentBlock::Text(TextContent::new(
-                    input.effective_prompt(),
-                ))],
-            );
+            let effective_prompt = input.effective_prompt();
+            let mut blocks = Vec::with_capacity(input.images.len() + 1);
+            if !effective_prompt.is_empty() || input.images.is_empty() {
+                blocks.push(ContentBlock::Text(TextContent::new(effective_prompt)));
+            }
+            for img in &input.images {
+                let mut image_block = ImageContent::new(img.data(), img.mime_type());
+                if let Some(uri) = img.uri() {
+                    image_block = image_block.uri(uri.to_owned());
+                }
+                blocks.push(ContentBlock::Image(image_block));
+            }
+            let prompt_req =
+                PromptRequest::new(input.native_session.native_session_id.clone(), blocks);
             let params = serde_json::to_value(&prompt_req).map_err(|err| {
                 CoreError::Runtime(format!("failed to serialize ACP session/prompt: {err}"))
             })?;

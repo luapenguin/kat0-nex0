@@ -1029,7 +1029,7 @@ impl PayloadLimits {
 }
 
 const fn default_max_message_bytes() -> usize {
-    1_048_576
+    16_777_216
 }
 
 const fn default_max_tool_output_bytes() -> usize {
