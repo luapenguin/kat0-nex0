@@ -16,19 +16,24 @@ use agent_client_protocol::v1::schema::{
     NewSessionResponse, PromptRequest, PromptResponse, SessionId as AcpSessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionResponse, StopReason, TextContent,
 };
+use kat0_nex0_context::{HandoffBuilder, HandoffInput, NoopCompressor};
 use kat0_nex0_core::config::Nex0Config;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::runtime::{NativeSessionHandle, PromptInput, TurnEvent};
-use kat0_nex0_core::session::{Criticality, EventKind, RuntimeId, SessionId, TurnId, TurnState};
+use kat0_nex0_core::runtime::{NativeSessionHandle, PromptInput, TurnEvent, TurnEventSink};
+use kat0_nex0_core::session::{
+    Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
+    RuntimeId, SessionEvent, SessionId, TokenBudget, ToolOutputRef, TurnId, TurnState,
+    WorkspaceSnapshot,
+};
 use kat0_nex0_core::traits::NewSessionEvent;
 use kat0_nex0_runtimes::jsonrpc::{
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError,
     build_notification, build_response_err, build_response_ok, parse_frame, read_bounded_line,
     write_bounded_frame,
 };
-use kat0_nex0_runtimes::{AgentRegistry, UnifiedCatalog};
+use kat0_nex0_runtimes::{AgentRegistry, UnifiedCatalog, capture_workspace_snapshot};
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
@@ -51,6 +56,7 @@ struct LogicalSessionState {
     cwd: CanonicalWorkspaceRoot,
     selection: SessionSelection,
     native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
+    turn_in_progress: bool,
     active_turn: Option<ActiveTurn>,
 }
 
@@ -299,6 +305,7 @@ impl AcpServer {
                     cwd,
                     selection,
                     native_sessions: HashMap::new(),
+                    turn_in_progress: false,
                     active_turn: None,
                 },
             );
@@ -366,6 +373,13 @@ impl AcpServer {
             }
         }
 
+        let persisted_runtime_sessions = self
+            .state
+            .store
+            .list_runtime_sessions(session_id.clone())
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
         let catalog = self.ensure_catalog().await;
         let config_options = {
             let mut sessions = self.state.sessions.lock().await;
@@ -378,9 +392,18 @@ impl AcpServer {
                         &self.state.config.orchestrator.default_agent,
                     ),
                     native_sessions: HashMap::new(),
+                    turn_in_progress: false,
                     active_turn: None,
                 });
             entry.cwd = cwd;
+            for (handle, status) in persisted_runtime_sessions {
+                if status == "active" {
+                    entry
+                        .native_sessions
+                        .entry(handle.runtime_id.clone())
+                        .or_insert(handle);
+                }
+            }
             build_config_options(&catalog, &entry.selection)
         };
 
@@ -428,7 +451,7 @@ impl AcpServer {
                     format!("unknown sessionId '{session_id}'"),
                 ));
             };
-            if session.active_turn.is_some() {
+            if session.turn_in_progress || session.active_turn.is_some() {
                 return Err(JsonRpcError::new(
                     ERR_INVALID_PARAMS,
                     "cannot switch model or runtime while a turn is active; cancel first",
@@ -522,14 +545,14 @@ async fn execute_session_prompt(
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
     let (cwd, model, reasoning, existing_native) = {
-        let sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get(&session_id) else {
+        let mut sessions = state.sessions.lock().await;
+        let Some(session) = sessions.get_mut(&session_id) else {
             return Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 format!("unknown sessionId '{session_id}'"),
             ));
         };
-        if session.active_turn.is_some() {
+        if session.turn_in_progress || session.active_turn.is_some() {
             return Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
                 "a turn is already running for this session",
@@ -541,6 +564,7 @@ async fn execute_session_prompt(
                 "no available runtime models discovered for this session",
             ));
         };
+        session.turn_in_progress = true;
         let existing = session.native_sessions.get(&model.runtime_id).cloned();
         (
             session.cwd.clone(),
@@ -550,6 +574,41 @@ async fn execute_session_prompt(
         )
     };
 
+    let result = execute_reserved_prompt(
+        state,
+        out_tx,
+        session_id.clone(),
+        cwd,
+        model,
+        reasoning,
+        existing_native,
+        prompt_text,
+    )
+    .await;
+
+    // Always release the per-session turn lock on every exit path.
+    {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(&session_id) {
+            session.turn_in_progress = false;
+            session.active_turn = None;
+        }
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_reserved_prompt(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: SessionId,
+    cwd: CanonicalWorkspaceRoot,
+    model: kat0_nex0_core::runtime::ModelDescriptor,
+    reasoning: Option<String>,
+    existing_native: Option<NativeSessionHandle>,
+    prompt_text: String,
+) -> Result<Value, JsonRpcError> {
     let Some(adapter) = state.registry.adapter(&model.runtime_id) else {
         return Err(JsonRpcError::new(
             ERR_INTERNAL,
@@ -561,8 +620,43 @@ async fn execute_session_prompt(
     let turn_id = TurnId::new(format!("turn-{turn_seq}"))
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
+    // 1. Capture workspace drift snapshot at turn boundary and record WorkspaceDiff on change.
+    let active_workspace =
+        capture_and_record_workspace_drift(state, &session_id, &turn_id, &model.runtime_id, &cwd)
+            .await?;
+
+    // 2. Build incremental handoff from confirmed checkpoint BEFORE appending current prompt.
+    let handoff_pkg = build_handoff_if_needed(
+        state,
+        &session_id,
+        &model.runtime_id,
+        &prompt_text,
+        active_workspace.as_ref(),
+        false,
+        None,
+    )
+    .await?;
+
+    if let Some(pkg) = &handoff_pkg {
+        let redacted_handoff = state.redactor.redact(&pkg.rendered);
+        state
+            .store
+            .append_event(NewSessionEvent {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                runtime_id: model.runtime_id.clone(),
+                kind: EventKind::Handoff,
+                criticality: Criticality::Critical,
+                content: redacted_handoff,
+                created_at_ms: now_epoch_ms(),
+            })
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    }
+
+    // 3. Append the user's current prompt as a protected critical event.
     let redacted_prompt = state.redactor.redact(&prompt_text);
-    state
+    let user_prompt_event = state
         .store
         .append_event(NewSessionEvent {
             session_id: session_id.clone(),
@@ -576,47 +670,223 @@ async fn execute_session_prompt(
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
-    let native_session = match existing_native {
+    // 4. Obtain or start the native runtime session.
+    let mut native_session = match existing_native {
         Some(handle) => handle,
         None => {
-            let started = adapter
-                .start_session(&session_id, &cwd, &model.model_id, reasoning.as_deref())
-                .await
-                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            start_and_register_native_session(
+                state,
+                adapter.as_ref(),
+                &session_id,
+                &cwd,
+                &model.model_id,
+                reasoning.as_deref(),
+            )
+            .await?
+        }
+    };
+
+    set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+
+    let input = PromptInput {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        native_session: native_session.clone(),
+        model_id: model.model_id.clone(),
+        reasoning_effort: reasoning.clone(),
+        handoff_context: handoff_pkg.map(|pkg| pkg.rendered),
+        prompt: prompt_text.clone(),
+    };
+
+    // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
+    let outcome = match adapter
+        .run_turn(input, make_turn_sink(out_tx, &session_id, &state.redactor))
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(CoreError::NativeSessionLost(reason)) => {
+            tracing::warn!(
+                "native session '{}' lost for runtime '{}': {}; reconstructing conservatively",
+                native_session.native_session_id,
+                model.runtime_id,
+                state.redactor.redact(&reason)
+            );
             state
                 .store
                 .upsert_runtime_session(
                     session_id.clone(),
-                    started.clone(),
-                    "active",
+                    native_session.clone(),
+                    "lost",
                     now_epoch_ms(),
                 )
                 .await
                 .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-            let mut sessions = state.sessions.lock().await;
-            if let Some(session) = sessions.get_mut(&session_id) {
-                session
-                    .native_sessions
-                    .insert(model.runtime_id.clone(), started.clone());
+
+            native_session = start_and_register_native_session(
+                state,
+                adapter.as_ref(),
+                &session_id,
+                &cwd,
+                &model.model_id,
+                reasoning.as_deref(),
+            )
+            .await?;
+            set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
+
+            let reconstructed = build_handoff_if_needed(
+                state,
+                &session_id,
+                &model.runtime_id,
+                &prompt_text,
+                active_workspace.as_ref(),
+                true,
+                Some(user_prompt_event.event_id),
+            )
+            .await?;
+
+            if let Some(pkg) = &reconstructed {
+                let redacted_handoff = state.redactor.redact(&pkg.rendered);
+                state
+                    .store
+                    .append_event(NewSessionEvent {
+                        session_id: session_id.clone(),
+                        turn_id: turn_id.clone(),
+                        runtime_id: model.runtime_id.clone(),
+                        kind: EventKind::Handoff,
+                        criticality: Criticality::Critical,
+                        content: redacted_handoff,
+                        created_at_ms: now_epoch_ms(),
+                    })
+                    .await
+                    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
             }
-            started
+
+            let retry_input = PromptInput {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                native_session,
+                model_id: model.model_id.clone(),
+                reasoning_effort: reasoning,
+                handoff_context: reconstructed.map(|pkg| pkg.rendered),
+                prompt: prompt_text,
+            };
+
+            adapter
+                .run_turn(
+                    retry_input,
+                    make_turn_sink(out_tx, &session_id, &state.redactor),
+                )
+                .await
+                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
         }
+        Err(err) => return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string())),
     };
 
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&session_id) {
-            session.active_turn = Some(ActiveTurn {
+    // 6. Persist redacted reply (spilling oversized outputs to payload_blobs).
+    let mut last_event_id = user_prompt_event.event_id;
+    if !outcome.final_text.is_empty() {
+        let redacted_reply = state.redactor.redact(&outcome.final_text);
+        let stored_content = maybe_spill_large_output(
+            &state.store,
+            redacted_reply,
+            state.config.limits.max_tool_output_bytes,
+        )
+        .await?;
+        let assistant_event = state
+            .store
+            .append_event(NewSessionEvent {
+                session_id: session_id.clone(),
+                turn_id,
                 runtime_id: model.runtime_id.clone(),
-                native_session: native_session.clone(),
-            });
-        }
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Compressible,
+                content: stored_content,
+                created_at_ms: now_epoch_ms(),
+            })
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        last_event_id = assistant_event.event_id;
     }
 
+    // 7. Conservative checkpoint advancement: ONLY confirmed Completed turns advance checkpoints.
+    if state.config.session.checkpoint && outcome.state.may_advance_checkpoint() {
+        state
+            .store
+            .set_checkpoint(Checkpoint {
+                session_id,
+                runtime_id: model.runtime_id,
+                last_confirmed_event_id: last_event_id,
+                updated_at_ms: now_epoch_ms(),
+            })
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    }
+
+    let stop_reason = match outcome.state {
+        TurnState::Completed => StopReason::EndTurn,
+        TurnState::Cancelled => StopReason::Cancelled,
+        TurnState::Failed | TurnState::Uncertain | TurnState::Running => StopReason::Refusal,
+    };
+
+    serde_json::to_value(PromptResponse::new(stop_reason))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+}
+
+async fn start_and_register_native_session(
+    state: &Arc<ServerState>,
+    adapter: &dyn kat0_nex0_core::runtime::RuntimeAdapter,
+    session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+    model_id: &str,
+    reasoning: Option<&str>,
+) -> Result<NativeSessionHandle, JsonRpcError> {
+    let started = adapter
+        .start_session(session_id, cwd, model_id, reasoning)
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    state
+        .store
+        .upsert_runtime_session(
+            session_id.clone(),
+            started.clone(),
+            "active",
+            now_epoch_ms(),
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(session_id) {
+        session
+            .native_sessions
+            .insert(started.runtime_id.clone(), started.clone());
+    }
+    Ok(started)
+}
+
+async fn set_active_turn(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    runtime_id: &RuntimeId,
+    native_session: &NativeSessionHandle,
+) {
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(session_id) {
+        session.active_turn = Some(ActiveTurn {
+            runtime_id: runtime_id.clone(),
+            native_session: native_session.clone(),
+        });
+    }
+}
+
+fn make_turn_sink(
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    redactor: &SecretRedactor,
+) -> TurnEventSink {
     let chunk_tx = out_tx.clone();
     let acp_session_id = AcpSessionId::new(session_id.as_str());
-    let chunk_redactor = state.redactor.clone();
-    let sink = Box::new(move |event: TurnEvent| {
+    let chunk_redactor = redactor.clone();
+    Box::new(move |event: TurnEvent| {
         if let TurnEvent::TextDelta(text) = event {
             let safe_text = chunk_redactor.redact(&text);
             let notif = SessionNotification::new(
@@ -629,53 +899,214 @@ async fn execute_session_prompt(
                 let _ = chunk_tx.try_send(build_notification("session/update", notif_val));
             }
         }
-    });
+    })
+}
 
-    let input = PromptInput {
-        session_id: session_id.clone(),
-        turn_id: turn_id.clone(),
-        native_session,
-        model_id: model.model_id.clone(),
-        reasoning_effort: reasoning,
-        prompt: prompt_text,
+async fn capture_and_record_workspace_drift(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    runtime_id: &RuntimeId,
+    cwd: &CanonicalWorkspaceRoot,
+) -> Result<Option<WorkspaceSnapshot>, JsonRpcError> {
+    let latest_snap =
+        capture_workspace_snapshot(session_id.clone(), turn_id.clone(), cwd, now_epoch_ms()).await;
+    let prev_snap = state
+        .store
+        .latest_workspace_snapshot(session_id.clone())
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    let drifted = prev_snap
+        .as_ref()
+        .is_some_and(|prev| prev.content_hash != latest_snap.content_hash);
+
+    let effective_snap = if prev_snap.is_none() || drifted {
+        state
+            .store
+            .record_workspace_snapshot(latest_snap)
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+    } else {
+        latest_snap
     };
 
-    let turn_res = adapter.run_turn(input, sink).await;
-
-    // Always clear active turn slot before returning.
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&session_id) {
-            session.active_turn = None;
-        }
-    }
-
-    let outcome = turn_res.map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-
-    if !outcome.final_text.is_empty() {
-        let redacted_reply = state.redactor.redact(&outcome.final_text);
-        let _ = state
+    if drifted {
+        let diff_summary = state.redactor.redact(&effective_snap.render_summary());
+        state
             .store
             .append_event(NewSessionEvent {
-                session_id,
-                turn_id,
-                runtime_id: model.runtime_id,
-                kind: EventKind::AssistantMessage,
-                criticality: Criticality::Compressible,
-                content: redacted_reply,
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                runtime_id: runtime_id.clone(),
+                kind: EventKind::WorkspaceDiff,
+                criticality: Criticality::Critical,
+                content: diff_summary,
                 created_at_ms: now_epoch_ms(),
             })
-            .await;
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     }
 
-    let stop_reason = match outcome.state {
-        TurnState::Completed => StopReason::EndTurn,
-        TurnState::Cancelled => StopReason::Cancelled,
-        TurnState::Failed | TurnState::Uncertain | TurnState::Running => StopReason::Refusal,
+    let has_git_info = effective_snap.git_head.is_some()
+        || !effective_snap.git_status_summary.trim().is_empty()
+        || !effective_snap.diff_stat.trim().is_empty();
+    Ok(has_git_info.then_some(effective_snap))
+}
+
+async fn build_handoff_if_needed(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    runtime_id: &RuntimeId,
+    prompt_text: &str,
+    active_workspace: Option<&WorkspaceSnapshot>,
+    force_reconstruct: bool,
+    exclude_event_id: Option<EventId>,
+) -> Result<Option<HandoffPackage>, JsonRpcError> {
+    if !state.config.session.context_handoff && !force_reconstruct {
+        return Ok(None);
+    }
+
+    let checkpoint = if force_reconstruct {
+        None
+    } else {
+        state
+            .store
+            .get_checkpoint(session_id.clone(), runtime_id.clone())
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
     };
 
-    serde_json::to_value(PromptResponse::new(stop_reason))
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+    let mut delta_events = state
+        .store
+        .list_events_after(
+            session_id.clone(),
+            checkpoint.as_ref().map(|c| c.last_confirmed_event_id),
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    if let Some(excluded) = exclude_event_id {
+        delta_events.retain(|ev| ev.event_id != excluded);
+    }
+
+    let has_meaningful_delta = delta_events
+        .iter()
+        .any(|ev| !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision));
+    if !has_meaningful_delta {
+        return Ok(None);
+    }
+
+    let tasks = state
+        .store
+        .list_tasks(session_id.clone())
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    let retrieved_events = if state.config.context.retrieval.enabled {
+        let min_confirmed = checkpoint
+            .as_ref()
+            .map(|c| c.last_confirmed_event_id.0)
+            .unwrap_or(0);
+        state
+            .store
+            .search_events(session_id.clone(), prompt_text.to_owned(), 5)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ev| ev.event_id.0 > min_confirmed && Some(ev.event_id) != exclude_event_id)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    let tool_output_refs = collect_payload_refs_from_events(&state.store, &delta_events).await;
+    let delta_has_workspace_diff = delta_events
+        .iter()
+        .any(|ev| ev.kind == EventKind::WorkspaceDiff);
+
+    let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let builder = HandoffBuilder::new(budget, state.config.context.deduplicate);
+    let pkg = builder.build(
+        HandoffInput {
+            session_id: session_id.clone(),
+            target_runtime: runtime_id.clone(),
+            checkpoint: checkpoint.as_ref(),
+            events: &delta_events,
+            tasks: &tasks,
+            latest_workspace: if delta_has_workspace_diff {
+                None
+            } else {
+                active_workspace
+            },
+            retrieved_events: &retrieved_events,
+            tool_output_refs: &tool_output_refs,
+        },
+        &NoopCompressor,
+    );
+
+    Ok(Some(pkg))
+}
+
+async fn maybe_spill_large_output(
+    store: &AsyncSqliteStore,
+    redacted_text: String,
+    max_bytes: usize,
+) -> Result<String, JsonRpcError> {
+    if redacted_text.len() <= max_bytes {
+        return Ok(redacted_text);
+    }
+    let blob = PayloadBlob::from_bytes(redacted_text.as_bytes().to_vec(), now_epoch_ms());
+    let hash = blob.blob_hash.clone();
+    store
+        .put_payload_blob(blob)
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let preview_cap = max_bytes.min(256);
+    let preview = truncate_utf8(&redacted_text, preview_cap);
+    Ok(format!("{preview}...\n[payload_ref:{}]", hash.as_str()))
+}
+
+async fn collect_payload_refs_from_events(
+    store: &AsyncSqliteStore,
+    events: &[SessionEvent],
+) -> Vec<ToolOutputRef> {
+    const PREFIX: &str = "[payload_ref:";
+    let mut refs = Vec::new();
+    for event in events {
+        let mut rest = event.content.as_str();
+        while let Some(pos) = rest.find(PREFIX) {
+            let after = &rest[pos + PREFIX.len()..];
+            let Some(end) = after.find(']') else {
+                break;
+            };
+            let hex = &after[..end];
+            if let Ok(hash) = ContentHash::from_hex(hex.to_owned())
+                && let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
+            {
+                let preview = String::from_utf8_lossy(&blob.content_bytes);
+                refs.push(ToolOutputRef {
+                    blob_hash: hash,
+                    byte_len: blob.content_bytes.len(),
+                    preview: truncate_utf8(&preview, 120).to_owned(),
+                });
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    refs
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
 }
 
 fn extract_prompt_text(blocks: &[ContentBlock]) -> String {

@@ -328,6 +328,170 @@ impl TokenBudget {
     }
 }
 
+/// Lifecycle status of a tracked task inside a logical session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Not started yet.
+    Pending,
+    /// Actively being worked on.
+    InProgress,
+    /// Finished and verified.
+    Completed,
+    /// Waiting on a dependency or user input.
+    Blocked,
+}
+
+impl TaskStatus {
+    /// Stable database and handoff string tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// Parses a stored task status tag.
+    pub fn parse(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "in_progress" => Ok(Self::InProgress),
+            "completed" => Ok(Self::Completed),
+            "blocked" => Ok(Self::Blocked),
+            _ => Err(CoreError::InvalidIdentifier {
+                kind: "TaskStatus",
+                reason: "unknown task status",
+            }),
+        }
+    }
+}
+
+/// Structured task tracked across agent switches in `task_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskItem {
+    /// Unique task identifier within the logical session.
+    pub task_id: String,
+    /// Owning logical session identifier.
+    pub session_id: SessionId,
+    /// Human-readable task summary (always protected from lossy compression).
+    pub title: String,
+    /// Current task lifecycle state.
+    pub status: TaskStatus,
+    /// Last update timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Lightweight workspace drift snapshot captured at turn boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    /// Monotonic snapshot row ID assigned by SQLite (`None` before persistence).
+    pub snapshot_id: Option<u64>,
+    /// Logical session identifier.
+    pub session_id: SessionId,
+    /// Turn boundary at which this snapshot was captured.
+    pub turn_id: TurnId,
+    /// Short Git `HEAD` commit hash, when inside a Git repository.
+    pub git_head: Option<String>,
+    /// Output of `git status --porcelain=v1` (or non-git indicator).
+    pub git_status_summary: String,
+    /// Output of `git diff --stat`.
+    pub diff_stat: String,
+    /// Deterministic BLAKE3 digest over `(git_head, git_status_summary, diff_stat)`.
+    pub content_hash: ContentHash,
+    /// Capture timestamp in Unix epoch milliseconds.
+    pub recorded_at_ms: i64,
+}
+
+impl WorkspaceSnapshot {
+    /// Constructs a [`WorkspaceSnapshot`] and computes its deterministic drift hash.
+    #[must_use]
+    pub fn new(
+        session_id: SessionId,
+        turn_id: TurnId,
+        git_head: Option<String>,
+        git_status_summary: String,
+        diff_stat: String,
+        recorded_at_ms: i64,
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(git_head.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(git_status_summary.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(diff_stat.as_bytes());
+        let content_hash = ContentHash(hasher.finalize().to_hex().to_string());
+
+        Self {
+            snapshot_id: None,
+            session_id,
+            turn_id,
+            git_head,
+            git_status_summary,
+            diff_stat,
+            content_hash,
+            recorded_at_ms,
+        }
+    }
+
+    /// Formats a concise human- and model-readable summary for `<workspace_diff>`.
+    #[must_use]
+    pub fn render_summary(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(head) = &self.git_head {
+            lines.push(format!("HEAD: {head}"));
+        } else {
+            lines.push("HEAD: (none)".to_owned());
+        }
+        if !self.git_status_summary.trim().is_empty() {
+            lines.push(format!("status:\n{}", self.git_status_summary.trim_end()));
+        } else {
+            lines.push("status: clean".to_owned());
+        }
+        if !self.diff_stat.trim().is_empty() {
+            lines.push(format!("diff_stat:\n{}", self.diff_stat.trim_end()));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Large spilled payload stored separately in `payload_blobs` and referenced by hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadBlob {
+    /// BLAKE3 digest of `content_bytes`.
+    pub blob_hash: ContentHash,
+    /// Raw UTF-8 or binary payload bytes (already secret-redacted).
+    pub content_bytes: Vec<u8>,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
+impl PayloadBlob {
+    /// Creates a [`PayloadBlob`] computing its deterministic BLAKE3 hash.
+    #[must_use]
+    pub fn from_bytes(content_bytes: Vec<u8>, created_at_ms: i64) -> Self {
+        let blob_hash = ContentHash::from_bytes(&content_bytes);
+        Self {
+            blob_hash,
+            content_bytes,
+            created_at_ms,
+        }
+    }
+}
+
+/// Reference to a spilled large output stored in `payload_blobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputRef {
+    /// BLAKE3 digest key inside `payload_blobs`.
+    pub blob_hash: ContentHash,
+    /// Original byte size of the spilled output.
+    pub byte_len: usize,
+    /// Short redacted preview excerpt.
+    pub preview: String,
+}
+
 /// A rendered handoff package prepared for a target runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffPackage {
@@ -347,6 +511,8 @@ pub struct HandoffPackage {
     pub deduplicated_events: usize,
     /// Whether the compressor failed and safe uncompressed fallback was used.
     pub used_fallback: bool,
+    /// `true` when rebuilt conservatively without relying on a prior checkpoint.
+    pub reconstructed: bool,
 }
 
 #[cfg(test)]

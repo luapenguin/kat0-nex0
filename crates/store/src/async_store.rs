@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
-use kat0_nex0_core::session::{Checkpoint, EventId, RuntimeId, SessionEvent, SessionId};
+use kat0_nex0_core::session::{
+    Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
+    WorkspaceSnapshot,
+};
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use tokio::sync::{mpsc, oneshot};
 
@@ -91,6 +94,42 @@ enum StoreCommand {
         session_id: SessionId,
         runtime_id: RuntimeId,
         reply: oneshot::Sender<Result<Option<NativeSessionHandle>, CoreError>>,
+    },
+    ListRuntimeSessions {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<(NativeSessionHandle, String)>, CoreError>>,
+    },
+    ListCheckpoints {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<Checkpoint>, CoreError>>,
+    },
+    GetSessionWorkspace {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Option<CanonicalWorkspaceRoot>, CoreError>>,
+    },
+    UpsertTask {
+        task: TaskItem,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListTasks {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<TaskItem>, CoreError>>,
+    },
+    RecordWorkspaceSnapshot {
+        snapshot: WorkspaceSnapshot,
+        reply: oneshot::Sender<Result<WorkspaceSnapshot, CoreError>>,
+    },
+    LatestWorkspaceSnapshot {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Option<WorkspaceSnapshot>, CoreError>>,
+    },
+    PutPayloadBlob {
+        blob: PayloadBlob,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    GetPayloadBlob {
+        blob_hash: ContentHash,
+        reply: oneshot::Sender<Result<Option<PayloadBlob>, CoreError>>,
     },
 }
 
@@ -345,6 +384,78 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Lists all native runtime session mappings and their statuses for `session_id`.
+    pub async fn list_runtime_sessions(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError> {
+        self.request(|reply| StoreCommand::ListRuntimeSessions { session_id, reply })
+            .await
+    }
+
+    /// Lists all confirmed checkpoints for `session_id`.
+    pub async fn list_checkpoints(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<Checkpoint>, CoreError> {
+        self.request(|reply| StoreCommand::ListCheckpoints { session_id, reply })
+            .await
+    }
+
+    /// Fetches the canonical workspace root associated with `session_id`, if any.
+    pub async fn get_session_workspace(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<CanonicalWorkspaceRoot>, CoreError> {
+        self.request(|reply| StoreCommand::GetSessionWorkspace { session_id, reply })
+            .await
+    }
+
+    /// Persists or updates a structured task item in `task_state`.
+    pub async fn upsert_task(&self, task: TaskItem) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::UpsertTask { task, reply })
+            .await
+    }
+
+    /// Lists all structured tasks for `session_id`.
+    pub async fn list_tasks(&self, session_id: SessionId) -> Result<Vec<TaskItem>, CoreError> {
+        self.request(|reply| StoreCommand::ListTasks { session_id, reply })
+            .await
+    }
+
+    /// Appends a workspace drift snapshot to `workspace_snapshots`.
+    pub async fn record_workspace_snapshot(
+        &self,
+        snapshot: WorkspaceSnapshot,
+    ) -> Result<WorkspaceSnapshot, CoreError> {
+        self.request(|reply| StoreCommand::RecordWorkspaceSnapshot { snapshot, reply })
+            .await
+    }
+
+    /// Fetches the most recent workspace drift snapshot for `session_id`.
+    pub async fn latest_workspace_snapshot(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<WorkspaceSnapshot>, CoreError> {
+        self.request(|reply| StoreCommand::LatestWorkspaceSnapshot { session_id, reply })
+            .await
+    }
+
+    /// Stores a large redacted payload blob indexed by BLAKE3 hash.
+    pub async fn put_payload_blob(&self, blob: PayloadBlob) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::PutPayloadBlob { blob, reply })
+            .await
+    }
+
+    /// Fetches a stored payload blob by its BLAKE3 hash.
+    pub async fn get_payload_blob(
+        &self,
+        blob_hash: ContentHash,
+    ) -> Result<Option<PayloadBlob>, CoreError> {
+        self.request(|reply| StoreCommand::GetPayloadBlob { blob_hash, reply })
+            .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -445,6 +556,33 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             reply,
         } => {
             let _ = reply.send(store.get_runtime_session(&session_id, &runtime_id));
+        }
+        StoreCommand::ListRuntimeSessions { session_id, reply } => {
+            let _ = reply.send(store.list_runtime_sessions(&session_id));
+        }
+        StoreCommand::ListCheckpoints { session_id, reply } => {
+            let _ = reply.send(store.list_checkpoints(&session_id));
+        }
+        StoreCommand::GetSessionWorkspace { session_id, reply } => {
+            let _ = reply.send(store.get_session_workspace(&session_id));
+        }
+        StoreCommand::UpsertTask { task, reply } => {
+            let _ = reply.send(store.upsert_task(&task));
+        }
+        StoreCommand::ListTasks { session_id, reply } => {
+            let _ = reply.send(store.list_tasks(&session_id));
+        }
+        StoreCommand::RecordWorkspaceSnapshot { snapshot, reply } => {
+            let _ = reply.send(store.record_workspace_snapshot(&snapshot));
+        }
+        StoreCommand::LatestWorkspaceSnapshot { session_id, reply } => {
+            let _ = reply.send(store.latest_workspace_snapshot(&session_id));
+        }
+        StoreCommand::PutPayloadBlob { blob, reply } => {
+            let _ = reply.send(store.put_payload_blob(&blob));
+        }
+        StoreCommand::GetPayloadBlob { blob_hash, reply } => {
+            let _ = reply.send(store.get_payload_blob(&blob_hash));
         }
     }
 }

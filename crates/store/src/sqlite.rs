@@ -10,8 +10,8 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
-    Checkpoint, ContentHash, Criticality, EventId, EventKind, RuntimeId, SessionEvent, SessionId,
-    TurnId,
+    Checkpoint, ContentHash, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionEvent,
+    SessionId, TaskItem, TaskStatus, TurnId, WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -365,6 +365,9 @@ impl SessionStore for SqliteStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SessionEvent>, CoreError> {
+        let Some(sanitized) = sanitize_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
         let conn = self.lock_conn()?;
         let limit_i64 = i64::try_from(limit)
             .map_err(|_| CoreError::Storage("search limit overflow".to_owned()))?;
@@ -382,7 +385,7 @@ impl SessionStore for SqliteStore {
             .map_err(|err| CoreError::Storage(err.to_string()))?;
 
         let mut rows = stmt
-            .query(params![session_id.as_str(), query, limit_i64])
+            .query(params![session_id.as_str(), sanitized, limit_i64])
             .map_err(|err| CoreError::Storage(format!("fts5 query failed: {err}")))?;
 
         let mut out = Vec::new();
@@ -672,5 +675,296 @@ impl SessionStore for SqliteStore {
             runtime_id: runtime_id.clone(),
             native_session_id,
         }))
+    }
+
+    fn list_runtime_sessions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT runtime_id, native_session_id, status
+                 FROM runtime_sessions
+                 WHERE session_id = ?1
+                 ORDER BY runtime_id ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query(params![session_id.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+        {
+            let rt: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let native_session_id: String =
+                row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let status: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+            out.push((
+                NativeSessionHandle {
+                    runtime_id: RuntimeId::new(rt)?,
+                    native_session_id,
+                },
+                status,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn list_checkpoints(&self, session_id: &SessionId) -> Result<Vec<Checkpoint>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT runtime_id, last_confirmed_event_id, updated_at_ms
+                 FROM checkpoints
+                 WHERE session_id = ?1
+                 ORDER BY runtime_id ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query(params![session_id.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+        {
+            let rt: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let raw_id: i64 = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let updated_at_ms: i64 = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let id = u64::try_from(raw_id)
+                .map_err(|_| CoreError::Storage("negative checkpoint event_id".to_owned()))?;
+            out.push(Checkpoint {
+                session_id: session_id.clone(),
+                runtime_id: RuntimeId::new(rt)?,
+                last_confirmed_event_id: EventId(id),
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn get_session_workspace(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<CanonicalWorkspaceRoot>, CoreError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT workspace_root FROM sessions WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        match raw.flatten() {
+            None => Ok(None),
+            Some(path) => CanonicalWorkspaceRoot::new(path).map(Some),
+        }
+    }
+
+    fn upsert_task(&self, task: &TaskItem) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO task_state (task_id, session_id, title, status, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, task_id) DO UPDATE SET
+                 title = excluded.title,
+                 status = excluded.status,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                &task.task_id,
+                task.session_id.as_str(),
+                &task.title,
+                task.status.as_str(),
+                task.updated_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to upsert task_state: {err}")))?;
+        Ok(())
+    }
+
+    fn list_tasks(&self, session_id: &SessionId) -> Result<Vec<TaskItem>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, title, status, updated_at_ms
+                 FROM task_state
+                 WHERE session_id = ?1
+                 ORDER BY updated_at_ms ASC, task_id ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query(params![session_id.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+        {
+            let task_id: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let title: String = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let status_raw: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let updated_at_ms: i64 = row.get(3).map_err(|e| CoreError::Storage(e.to_string()))?;
+            out.push(TaskItem {
+                task_id,
+                session_id: session_id.clone(),
+                title,
+                status: TaskStatus::parse(&status_raw)?,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn record_workspace_snapshot(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+    ) -> Result<WorkspaceSnapshot, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO workspace_snapshots
+                (session_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                snapshot.session_id.as_str(),
+                snapshot.turn_id.as_str(),
+                snapshot.git_head.as_deref(),
+                &snapshot.git_status_summary,
+                &snapshot.diff_stat,
+                snapshot.content_hash.as_str(),
+                snapshot.recorded_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to record workspace_snapshot: {err}")))?;
+
+        let raw_id = conn.last_insert_rowid();
+        let snapshot_id = u64::try_from(raw_id)
+            .map_err(|_| CoreError::Storage("negative snapshot_id".to_owned()))?;
+        let mut saved = snapshot.clone();
+        saved.snapshot_id = Some(snapshot_id);
+        Ok(saved)
+    }
+
+    fn latest_workspace_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<WorkspaceSnapshot>, CoreError> {
+        let conn = self.lock_conn()?;
+        type SnapRow = (i64, String, Option<String>, String, String, String, i64);
+        let row: Option<SnapRow> = conn
+            .query_row(
+                "SELECT snapshot_id, turn_id, git_head, git_status_summary, diff_stat, content_hash, recorded_at_ms
+                 FROM workspace_snapshots
+                 WHERE session_id = ?1
+                 ORDER BY snapshot_id DESC
+                 LIMIT 1",
+                params![session_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        match row {
+            None => Ok(None),
+            Some((
+                raw_id,
+                turn_id,
+                git_head,
+                git_status_summary,
+                diff_stat,
+                hash,
+                recorded_at_ms,
+            )) => {
+                let snapshot_id = u64::try_from(raw_id)
+                    .map_err(|_| CoreError::Storage("negative snapshot_id".to_owned()))?;
+                Ok(Some(WorkspaceSnapshot {
+                    snapshot_id: Some(snapshot_id),
+                    session_id: session_id.clone(),
+                    turn_id: TurnId::new(turn_id)?,
+                    git_head,
+                    git_status_summary,
+                    diff_stat,
+                    content_hash: ContentHash::from_hex(hash)?,
+                    recorded_at_ms,
+                }))
+            }
+        }
+    }
+
+    fn put_payload_blob(&self, blob: &PayloadBlob) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let byte_len = i64::try_from(blob.content_bytes.len())
+            .map_err(|_| CoreError::Storage("payload blob length overflow".to_owned()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO payload_blobs (blob_hash, content_bytes, byte_len, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                blob.blob_hash.as_str(),
+                &blob.content_bytes,
+                byte_len,
+                blob.created_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to store payload_blob: {err}")))?;
+        Ok(())
+    }
+
+    fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT content_bytes, created_at_ms
+                 FROM payload_blobs
+                 WHERE blob_hash = ?1",
+                params![blob_hash.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        Ok(row.map(|(content_bytes, created_at_ms)| PayloadBlob {
+            blob_hash: blob_hash.clone(),
+            content_bytes,
+            created_at_ms,
+        }))
+    }
+}
+
+/// Sanitizes arbitrary user/prompt text into a safe SQLite FTS5 `OR`-joined
+/// quoted-token query, preventing FTS5 syntax errors on operators like `-`,
+/// `:`, `*`, `(`, or `"`.
+fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for token in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if token.len() < 2 {
+            continue;
+        }
+        let escaped = token.replace('"', "\"\"");
+        terms.push(format!("\"{escaped}\""));
+        if terms.len() >= 12 {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
     }
 }

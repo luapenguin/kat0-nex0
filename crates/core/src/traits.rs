@@ -7,7 +7,10 @@ use secrecy::SecretString;
 use crate::error::CoreError;
 use crate::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
 use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
-use crate::session::{Checkpoint, EventId, RuntimeId, SessionEvent, SessionId, TokenBudget};
+use crate::session::{
+    Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
+    TokenBudget, WorkspaceSnapshot,
+};
 
 /// Input payload used to append a new event into a logical session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +120,45 @@ pub trait SessionStore {
         session_id: &SessionId,
         runtime_id: &RuntimeId,
     ) -> Result<Option<NativeSessionHandle>, CoreError>;
+
+    /// Lists all native runtime session mappings and their status for `session_id`.
+    fn list_runtime_sessions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError>;
+
+    /// Lists all confirmed checkpoints for `session_id`.
+    fn list_checkpoints(&self, session_id: &SessionId) -> Result<Vec<Checkpoint>, CoreError>;
+
+    /// Returns the canonical workspace root associated with `session_id`, if any.
+    fn get_session_workspace(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<CanonicalWorkspaceRoot>, CoreError>;
+
+    /// Inserts or updates a structured task item in `task_state`.
+    fn upsert_task(&self, task: &TaskItem) -> Result<(), CoreError>;
+
+    /// Lists all structured tasks for `session_id`.
+    fn list_tasks(&self, session_id: &SessionId) -> Result<Vec<TaskItem>, CoreError>;
+
+    /// Appends a workspace drift snapshot into `workspace_snapshots`.
+    fn record_workspace_snapshot(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+    ) -> Result<WorkspaceSnapshot, CoreError>;
+
+    /// Fetches the most recent workspace snapshot for `session_id`, if any.
+    fn latest_workspace_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<WorkspaceSnapshot>, CoreError>;
+
+    /// Stores a large redacted payload blob indexed by its BLAKE3 hash.
+    fn put_payload_blob(&self, blob: &PayloadBlob) -> Result<(), CoreError>;
+
+    /// Retrieves a previously stored payload blob by its BLAKE3 hash.
+    fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

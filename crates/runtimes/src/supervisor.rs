@@ -3,6 +3,7 @@
 //! Unix process-group supervisor with graceful `SIGTERM -> grace -> SIGKILL`
 //! shutdown and bounded stdout/stderr capture without `unsafe`.
 
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -61,12 +62,29 @@ impl ManagedProcess {
         stdout: Stdio,
         stderr: Stdio,
     ) -> Result<Self, std::io::Error> {
+        Self::spawn_in_dir(program, args, None, stdin, stdout, stderr)
+    }
+
+    /// Spawns `program` with separated `args` and optional working directory
+    /// inside its own Unix process group.
+    pub(crate) fn spawn_in_dir(
+        program: &str,
+        args: &[String],
+        current_dir: Option<&Path>,
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Result<Self, std::io::Error> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
             .kill_on_drop(true);
+
+        if let Some(dir) = current_dir {
+            cmd.current_dir(dir);
+        }
 
         #[cfg(unix)]
         {

@@ -164,8 +164,28 @@ pub struct PromptInput {
     pub model_id: String,
     /// Optional reasoning effort identifier selected for this turn.
     pub reasoning_effort: Option<String>,
+    /// Optional internal handoff envelope prepended only on the wire to the target
+    /// runtime (never echoed as a user prompt in Zed or recorded as `UserPrompt`).
+    pub handoff_context: Option<String>,
     /// User prompt text to send to the runtime.
     pub prompt: String,
+}
+
+impl PromptInput {
+    /// Renders the effective wire prompt delivered to the external runtime,
+    /// isolating any internal handoff envelope from the current user turn.
+    #[must_use]
+    pub fn effective_prompt(&self) -> String {
+        match &self.handoff_context {
+            Some(handoff) if !handoff.trim().is_empty() => {
+                format!(
+                    "{handoff}\n\n<current_user_turn>\n{}\n</current_user_turn>",
+                    self.prompt
+                )
+            }
+            _ => self.prompt.clone(),
+        }
+    }
 }
 
 /// Incremental observable update emitted while a turn is executing.

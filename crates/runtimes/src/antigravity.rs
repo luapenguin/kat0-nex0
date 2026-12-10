@@ -280,7 +280,9 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
 
             let prompt_req = PromptRequest::new(
                 input.native_session.native_session_id.clone(),
-                vec![ContentBlock::Text(TextContent::new(input.prompt))],
+                vec![ContentBlock::Text(TextContent::new(
+                    input.effective_prompt(),
+                ))],
             );
             let params = serde_json::to_value(&prompt_req).map_err(|err| {
                 CoreError::Runtime(format!("failed to serialize ACP session/prompt: {err}"))
@@ -299,7 +301,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         }
                     },
                 )
-                .await?;
+                .await
+                .map_err(classify_acp_session_error)?;
 
             let state = match serde_json::from_value::<PromptResponse>(raw_resp.clone()) {
                 Ok(parsed) => map_stop_reason(parsed.stop_reason),
@@ -610,6 +613,20 @@ fn map_stop_reason(reason: StopReason) -> TurnState {
         StopReason::Refusal => TurnState::Failed,
         _ => TurnState::Uncertain,
     }
+}
+
+fn classify_acp_session_error(err: CoreError) -> CoreError {
+    if let CoreError::Runtime(ref msg) = err {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("session not found")
+            || lower.contains("unknown session")
+            || lower.contains("invalid session")
+            || lower.contains("expired")
+        {
+            return CoreError::NativeSessionLost(msg.clone());
+        }
+    }
+    err
 }
 
 fn now_epoch_ms() -> i64 {
