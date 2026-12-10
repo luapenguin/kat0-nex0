@@ -1471,6 +1471,7 @@ dependencies = [
  "kat0-nex0-runtimes",
  "kat0-nex0-store",
  "secrecy",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -1504,6 +1505,10 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "kat0-nex0-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "tiktoken-rs",
 ]
 

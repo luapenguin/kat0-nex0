@@ -8,10 +8,19 @@ license.workspace = true
 
 [dependencies]
 kat0-nex0-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tiktoken-rs.workspace = true
+
+[features]
+# Enables the optional local auxiliary-process LLMLingua-2 reference backend
+# (requires an explicit local executable; never calls remote generative APIs).
+llmlingua-reference = []
 
 [dev-dependencies]
 insta.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

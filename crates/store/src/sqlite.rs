@@ -15,7 +15,8 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionEvent,
-    SessionId, TaskItem, TaskStatus, TurnId, WorkspaceSnapshot,
+    SessionId, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+    WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1183,6 +1184,172 @@ impl SessionStore for SqliteStore {
         }
         Ok(out)
     }
+
+    fn record_token_metric(&self, metric: &TokenMetricRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let to_i64 = |val: usize, label: &str| -> Result<i64, CoreError> {
+            i64::try_from(val).map_err(|_| CoreError::Storage(format!("{label} overflow")))
+        };
+        let to_opt_i64 = |val: Option<u64>, label: &str| -> Result<Option<i64>, CoreError> {
+            val.map(|v| {
+                i64::try_from(v).map_err(|_| CoreError::Storage(format!("{label} overflow")))
+            })
+            .transpose()
+        };
+        let compression_ms = i64::try_from(metric.compression_ms)
+            .map_err(|_| CoreError::Storage("compression_ms overflow".to_owned()))?;
+
+        conn.execute(
+            "INSERT INTO token_metrics (
+                session_id, runtime_id, turn_id,
+                estimated_original_bytes, estimated_final_bytes,
+                estimated_original_tokens, estimated_final_tokens,
+                baseline_full_history_tokens, checkpoint_saved_tokens,
+                dedup_saved_tokens, fts5_and_ref_saved_tokens,
+                mcp_progressive_saved_tokens, compression_saved_tokens,
+                real_input_tokens, real_output_tokens,
+                compression_ms, peak_rss_kb, used_fallback,
+                compressor_backend, recorded_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+             )",
+            params![
+                metric.session_id.as_str(),
+                metric.runtime_id.as_str(),
+                metric.turn_id.as_str(),
+                to_i64(metric.estimated_original_bytes, "estimated_original_bytes")?,
+                to_i64(metric.estimated_final_bytes, "estimated_final_bytes")?,
+                to_i64(
+                    metric.estimated_original_tokens,
+                    "estimated_original_tokens"
+                )?,
+                to_i64(metric.estimated_final_tokens, "estimated_final_tokens")?,
+                to_i64(
+                    metric.savings.baseline_full_history_tokens,
+                    "baseline_full_history_tokens"
+                )?,
+                to_i64(
+                    metric.savings.checkpoint_saved_tokens,
+                    "checkpoint_saved_tokens"
+                )?,
+                to_i64(metric.savings.dedup_saved_tokens, "dedup_saved_tokens")?,
+                to_i64(
+                    metric.savings.fts5_and_ref_saved_tokens,
+                    "fts5_and_ref_saved_tokens"
+                )?,
+                to_i64(
+                    metric.savings.mcp_progressive_saved_tokens,
+                    "mcp_progressive_saved_tokens"
+                )?,
+                to_i64(
+                    metric.savings.compression_saved_tokens,
+                    "compression_saved_tokens"
+                )?,
+                to_opt_i64(metric.real_input_tokens, "real_input_tokens")?,
+                to_opt_i64(metric.real_output_tokens, "real_output_tokens")?,
+                compression_ms,
+                to_opt_i64(metric.peak_rss_kb, "peak_rss_kb")?,
+                i64::from(u8::from(metric.used_fallback)),
+                &metric.compressor_backend,
+                metric.recorded_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to record token_metric: {err}")))?;
+        Ok(())
+    }
+
+    fn list_token_metrics(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<TokenMetricRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT metric_id, runtime_id, turn_id,
+                        estimated_original_bytes, estimated_final_bytes,
+                        estimated_original_tokens, estimated_final_tokens,
+                        baseline_full_history_tokens, checkpoint_saved_tokens,
+                        dedup_saved_tokens, fts5_and_ref_saved_tokens,
+                        mcp_progressive_saved_tokens, compression_saved_tokens,
+                        real_input_tokens, real_output_tokens,
+                        compression_ms, peak_rss_kb, used_fallback,
+                        compressor_backend, recorded_at_ms
+                 FROM token_metrics
+                 WHERE session_id = ?1
+                 ORDER BY metric_id ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut rows = stmt
+            .query(params![session_id.as_str()])
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+        {
+            out.push(parse_token_metric_row(session_id, row)?);
+        }
+        Ok(out)
+    }
+}
+
+fn parse_token_metric_row(
+    session_id: &SessionId,
+    row: &rusqlite::Row<'_>,
+) -> Result<TokenMetricRecord, CoreError> {
+    let get_usize = |idx: usize, label: &str| -> Result<usize, CoreError> {
+        let raw: i64 = row
+            .get(idx)
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        usize::try_from(raw).map_err(|_| CoreError::Storage(format!("negative {label}")))
+    };
+    let get_opt_u64 = |idx: usize, label: &str| -> Result<Option<u64>, CoreError> {
+        let raw: Option<i64> = row
+            .get(idx)
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        raw.map(|v| u64::try_from(v).map_err(|_| CoreError::Storage(format!("negative {label}"))))
+            .transpose()
+    };
+
+    let raw_metric_id: i64 = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let metric_id = u64::try_from(raw_metric_id)
+        .map_err(|_| CoreError::Storage("negative metric_id".to_owned()))?;
+    let runtime_id: String = row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let turn_id: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let raw_compression_ms: i64 = row.get(15).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let compression_ms = u64::try_from(raw_compression_ms)
+        .map_err(|_| CoreError::Storage("negative compression_ms".to_owned()))?;
+    let used_fallback_raw: i64 = row.get(17).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let compressor_backend: String = row.get(18).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let recorded_at_ms: i64 = row.get(19).map_err(|e| CoreError::Storage(e.to_string()))?;
+
+    Ok(TokenMetricRecord {
+        metric_id: Some(metric_id),
+        session_id: session_id.clone(),
+        runtime_id: RuntimeId::new(runtime_id)?,
+        turn_id: TurnId::new(turn_id)?,
+        estimated_original_bytes: get_usize(3, "estimated_original_bytes")?,
+        estimated_final_bytes: get_usize(4, "estimated_final_bytes")?,
+        estimated_original_tokens: get_usize(5, "estimated_original_tokens")?,
+        estimated_final_tokens: get_usize(6, "estimated_final_tokens")?,
+        savings: TokenSavingsBreakdown {
+            baseline_full_history_tokens: get_usize(7, "baseline_full_history_tokens")?,
+            checkpoint_saved_tokens: get_usize(8, "checkpoint_saved_tokens")?,
+            dedup_saved_tokens: get_usize(9, "dedup_saved_tokens")?,
+            fts5_and_ref_saved_tokens: get_usize(10, "fts5_and_ref_saved_tokens")?,
+            mcp_progressive_saved_tokens: get_usize(11, "mcp_progressive_saved_tokens")?,
+            compression_saved_tokens: get_usize(12, "compression_saved_tokens")?,
+        },
+        real_input_tokens: get_opt_u64(13, "real_input_tokens")?,
+        real_output_tokens: get_opt_u64(14, "real_output_tokens")?,
+        compression_ms,
+        peak_rss_kb: get_opt_u64(16, "peak_rss_kb")?,
+        used_fallback: used_fallback_raw != 0,
+        compressor_backend,
+        recorded_at_ms,
+    })
 }
 
 fn parse_audit_row(row: &rusqlite::Row<'_>) -> Result<PermissionAuditRecord, CoreError> {

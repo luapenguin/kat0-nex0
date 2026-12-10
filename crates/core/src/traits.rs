@@ -12,7 +12,7 @@ use crate::permissions::{
 use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{
     Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
-    TokenBudget, WorkspaceSnapshot,
+    TokenBudget, TokenMetricRecord, WorkspaceSnapshot,
 };
 
 /// Input payload used to append a new event into a logical session.
@@ -203,6 +203,15 @@ pub trait SessionStore {
         workspace_root: Option<&CanonicalWorkspaceRoot>,
         limit: usize,
     ) -> Result<Vec<PermissionAuditRecord>, CoreError>;
+
+    /// Persists a disaggregated token telemetry record into `token_metrics`.
+    fn record_token_metric(&self, metric: &TokenMetricRecord) -> Result<(), CoreError>;
+
+    /// Lists recorded token metrics for `session_id` in chronological order.
+    fn list_token_metrics(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<TokenMetricRecord>, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

@@ -19,6 +19,7 @@ kat0-nex0-core.workspace = true
 kat0-nex0-mcp.workspace = true
 kat0-nex0-runtimes.workspace = true
 kat0-nex0-store.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

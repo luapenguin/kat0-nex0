@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reproducible Context Optimization benchmark suite (Stage 5 Go/No-Go #5).
+//!
+//! Compares three strategies on a representative multilingual corpus (Spanish,
+//! English, Rust code blocks, unified Git diffs, compiler errors, repeated
+//! narrative, spilled large logs, and progressive MCP tool schemas):
+//! 1. **Baseline (no optimization):** naive full-history replay + full MCP schemas + inline logs.
+//! 2. **Structural optimization:** checkpoints + `blake3` dedup + FTS5/`payload_ref` + progressive MCP.
+//! 3. **Structural + Local LLMLingua-2:** adds 512-token chunked token-classification compression.
+//!
+//! Verifies 100% verbatim preservation of critical directives, code, diffs,
+//! compiler errors, and exact CLI commands, and reports net token savings,
+//! disaggregated non-double-counted savings, p95 latency, and host peak RSS.
+
+use std::time::Instant;
+
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::session::{
+    Checkpoint, ContentHash, EventId, EventKind, RuntimeId, SessionEvent, SessionId, TaskItem,
+    TaskStatus, TokenBudget, TokenSavingsBreakdown, ToolOutputRef, TurnId, WorkspaceSnapshot,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::llmlingua::Llmlingua2Compressor;
+use crate::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
+
+/// Aggregate benchmark result for one optimization strategy across the corpus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyBenchmarkResult {
+    /// Human-readable strategy name.
+    pub strategy_name: String,
+    /// Total baseline tokens across all benchmark cases (naive replay).
+    pub baseline_tokens: usize,
+    /// Total final delivered tokens across all benchmark cases.
+    pub final_tokens: usize,
+    /// Net token reduction percentage relative to naive baseline (`0.0..=100.0`).
+    pub net_savings_pct: f64,
+    /// Disaggregated, non-double-counted savings breakdown across the corpus.
+    pub savings: TokenSavingsBreakdown,
+    /// 95th-percentile latency in milliseconds per handoff across iterations.
+    pub p95_latency_ms: f64,
+    /// Mean latency in milliseconds per handoff across iterations.
+    pub avg_latency_ms: f64,
+    /// Observed process peak resident memory (RSS) in KiB, when available.
+    pub peak_rss_kb: Option<u64>,
+    /// Percentage of critical invariants preserved verbatim (`100.0` required).
+    pub critical_preservation_pct: f64,
+    /// Number of compression fallbacks triggered during the benchmark.
+    pub fallback_count: usize,
+}
+
+/// Complete reproducible benchmark report comparing all three Stage 5 strategies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextBenchmarkReport {
+    /// Number of corpus scenarios evaluated per iteration.
+    pub corpus_cases: usize,
+    /// Number of timed iterations executed per strategy.
+    pub iterations: usize,
+    /// Ordered strategy comparison results (Baseline, Structural, Local LLMLingua-2).
+    pub strategies: Vec<StrategyBenchmarkResult>,
+}
+
+struct CorpusScenario {
+    session_id: SessionId,
+    target_runtime: RuntimeId,
+    checkpoint: Option<Checkpoint>,
+    events: Vec<SessionEvent>,
+    tasks: Vec<TaskItem>,
+    workspace: Option<WorkspaceSnapshot>,
+    retrieved: Vec<SessionEvent>,
+    tool_refs: Vec<ToolOutputRef>,
+    spilled_payload_saved_tokens: usize,
+    mcp_progressive_saved_tokens: usize,
+    full_mcp_schema_tokens: usize,
+    critical_assertions: Vec<&'static str>,
+}
+
+/// Reads the current process peak resident set size (`VmHWM`) in KiB on Linux
+/// without `unsafe` code; returns `None` on unsupported platforms.
+#[must_use]
+pub fn read_peak_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let first = rest.split_whitespace().next()?;
+                return first.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Runs the reproducible multilingual Context Optimization benchmark across
+/// `iterations` passes (clamped to `1..=50`).
+pub fn run_context_benchmark(iterations: usize) -> Result<ContextBenchmarkReport, CoreError> {
+    let iters = iterations.clamp(1, 50);
+    let scenarios = build_corpus()?;
+    let budget = TokenBudget::new(4_000)?;
+
+    // 1. Baseline (naive full history + inline spilled logs + full MCP tool schemas).
+    let baseline = evaluate_baseline(&scenarios, iters);
+
+    // 2. Structural optimization (checkpoints + blake3 dedup + FTS5/payload_ref + progressive MCP).
+    let structural = evaluate_builder(
+        "Structural (checkpoints + blake3 + FTS5/refs + progressive MCP)",
+        &scenarios,
+        iters,
+        budget,
+        &NoopCompressor,
+    );
+
+    // 3. Structural + local LLMLingua-2 512-token classification pipeline.
+    let llmlingua = Llmlingua2Compressor::local_default();
+    let combined = evaluate_builder(
+        "Structural + Local LLMLingua-2 (512-token pipeline)",
+        &scenarios,
+        iters,
+        budget,
+        &llmlingua,
+    );
+
+    Ok(ContextBenchmarkReport {
+        corpus_cases: scenarios.len(),
+        iterations: iters,
+        strategies: vec![baseline, structural, combined],
+    })
+}
+
+fn evaluate_baseline(scenarios: &[CorpusScenario], iterations: usize) -> StrategyBenchmarkResult {
+    let mut latencies_ms = Vec::with_capacity(scenarios.len() * iterations);
+    let mut total_baseline_tokens = 0usize;
+    let mut checks_total = 0usize;
+    let mut checks_passed = 0usize;
+
+    for iter in 0..iterations {
+        for sc in scenarios {
+            let start = Instant::now();
+            let mut raw = String::new();
+            for ev in &sc.events {
+                raw.push_str(&ev.content);
+                raw.push('\n');
+            }
+            let raw_tokens = count_tokens(&raw)
+                .saturating_add(sc.spilled_payload_saved_tokens)
+                .saturating_add(sc.full_mcp_schema_tokens);
+            latencies_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+
+            if iter == 0 {
+                total_baseline_tokens = total_baseline_tokens.saturating_add(raw_tokens);
+                for needle in &sc.critical_assertions {
+                    checks_total = checks_total.saturating_add(1);
+                    if raw.contains(needle) {
+                        checks_passed = checks_passed.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let (avg_ms, p95_ms) = summarize_latencies(&mut latencies_ms);
+    StrategyBenchmarkResult {
+        strategy_name: "Baseline (no optimization)".to_owned(),
+        baseline_tokens: total_baseline_tokens,
+        final_tokens: total_baseline_tokens,
+        net_savings_pct: 0.0,
+        savings: TokenSavingsBreakdown {
+            baseline_full_history_tokens: total_baseline_tokens,
+            ..TokenSavingsBreakdown::default()
+        },
+        p95_latency_ms: p95_ms,
+        avg_latency_ms: avg_ms,
+        peak_rss_kb: read_peak_rss_kb(),
+        critical_preservation_pct: ratio_pct(checks_passed, checks_total),
+        fallback_count: 0,
+    }
+}
+
+fn evaluate_builder(
+    name: &str,
+    scenarios: &[CorpusScenario],
+    iterations: usize,
+    budget: TokenBudget,
+    compressor: &dyn kat0_nex0_core::traits::PromptCompressor,
+) -> StrategyBenchmarkResult {
+    let builder = HandoffBuilder::new(budget, true);
+    let mut latencies_ms = Vec::with_capacity(scenarios.len() * iterations);
+    let mut total_baseline = 0usize;
+    let mut total_final = 0usize;
+    let mut agg_savings = TokenSavingsBreakdown::default();
+    let mut checks_total = 0usize;
+    let mut checks_passed = 0usize;
+    let mut fallback_count = 0usize;
+
+    for iter in 0..iterations {
+        for sc in scenarios {
+            let start = Instant::now();
+            let pkg = builder.build(
+                HandoffInput {
+                    session_id: sc.session_id.clone(),
+                    target_runtime: sc.target_runtime.clone(),
+                    checkpoint: sc.checkpoint.as_ref(),
+                    events: &sc.events,
+                    tasks: &sc.tasks,
+                    latest_workspace: sc.workspace.as_ref(),
+                    retrieved_events: &sc.retrieved,
+                    tool_output_refs: &sc.tool_refs,
+                    baseline_full_history_tokens: None,
+                    spilled_payload_saved_tokens: sc.spilled_payload_saved_tokens,
+                    mcp_progressive_saved_tokens: sc.mcp_progressive_saved_tokens,
+                },
+                compressor,
+            );
+            latencies_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+
+            if iter == 0 {
+                total_baseline =
+                    total_baseline.saturating_add(pkg.savings.baseline_full_history_tokens);
+                total_final = total_final.saturating_add(pkg.estimated_final_tokens);
+                agg_savings.baseline_full_history_tokens = agg_savings
+                    .baseline_full_history_tokens
+                    .saturating_add(pkg.savings.baseline_full_history_tokens);
+                agg_savings.checkpoint_saved_tokens = agg_savings
+                    .checkpoint_saved_tokens
+                    .saturating_add(pkg.savings.checkpoint_saved_tokens);
+                agg_savings.dedup_saved_tokens = agg_savings
+                    .dedup_saved_tokens
+                    .saturating_add(pkg.savings.dedup_saved_tokens);
+                agg_savings.fts5_and_ref_saved_tokens = agg_savings
+                    .fts5_and_ref_saved_tokens
+                    .saturating_add(pkg.savings.fts5_and_ref_saved_tokens);
+                agg_savings.mcp_progressive_saved_tokens = agg_savings
+                    .mcp_progressive_saved_tokens
+                    .saturating_add(pkg.savings.mcp_progressive_saved_tokens);
+                agg_savings.compression_saved_tokens = agg_savings
+                    .compression_saved_tokens
+                    .saturating_add(pkg.savings.compression_saved_tokens);
+                if pkg.used_fallback {
+                    fallback_count = fallback_count.saturating_add(1);
+                }
+
+                for needle in &sc.critical_assertions {
+                    checks_total = checks_total.saturating_add(1);
+                    if pkg.rendered.contains(needle) {
+                        checks_passed = checks_passed.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let (avg_ms, p95_ms) = summarize_latencies(&mut latencies_ms);
+    let saved = total_baseline.saturating_sub(total_final);
+    StrategyBenchmarkResult {
+        strategy_name: name.to_owned(),
+        baseline_tokens: total_baseline,
+        final_tokens: total_final,
+        net_savings_pct: ratio_pct(saved, total_baseline),
+        savings: agg_savings,
+        p95_latency_ms: p95_ms,
+        avg_latency_ms: avg_ms,
+        peak_rss_kb: read_peak_rss_kb(),
+        critical_preservation_pct: ratio_pct(checks_passed, checks_total),
+        fallback_count,
+    }
+}
+
+fn summarize_latencies(samples: &mut [f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    let sum: f64 = samples.iter().sum();
+    let avg = sum / (samples.len() as f64);
+    let p95_idx = ((samples.len() as f64) * 0.95).ceil() as usize;
+    let idx = p95_idx.saturating_sub(1).min(samples.len() - 1);
+    (avg, samples[idx])
+}
+
+fn ratio_pct(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        100.0
+    } else {
+        (numerator as f64) * 100.0 / (denominator as f64)
+    }
+}
+
+fn make_event(
+    id: u64,
+    session: &SessionId,
+    runtime: &RuntimeId,
+    kind: EventKind,
+    content: &str,
+) -> Result<SessionEvent, CoreError> {
+    Ok(SessionEvent {
+        event_id: EventId(id),
+        session_id: session.clone(),
+        turn_id: TurnId::new(format!("turn-{id}"))?,
+        runtime_id: runtime.clone(),
+        kind,
+        criticality: kind.default_criticality(),
+        content_hash: ContentHash::from_bytes(content.as_bytes()),
+        content: content.to_owned(),
+        created_at_ms: 1_700_000_000_000 + i64::try_from(id).unwrap_or(0),
+    })
+}
+
+fn build_corpus() -> Result<Vec<CorpusScenario>, CoreError> {
+    let codex = RuntimeId::new("codex")?;
+    let agy = RuntimeId::new("antigravity")?;
+
+    // Scenario 1: Spanish engineering session + Rust code + compiler error + checkpoint delta.
+    let s1 = SessionId::new("bench-es-rust")?;
+    let repeated_es = "Básicamente en esta iteración realmente estuvimos revisando todos los detalles generales de la arquitectura del motor de sesiones y además verificamos los logs de compilación para confirmar que la estructura del workspace sigue siendo limpia y modular en todos los crates.";
+    let s1_events = vec![
+        make_event(
+            1,
+            &s1,
+            &codex,
+            EventKind::UserPrompt,
+            "Inicializa el proyecto en Rust Edition 2024 con SQLite WAL y FTS5.",
+        )?,
+        make_event(
+            2,
+            &s1,
+            &codex,
+            EventKind::AssistantMessage,
+            &format!("{repeated_es} {repeated_es} {repeated_es}"),
+        )?,
+        make_event(
+            3,
+            &s1,
+            &codex,
+            EventKind::UserPrompt,
+            "REGLA CRÍTICA: nunca usar unsafe ni unwrap() en producción y preservar #![forbid(unsafe_code)].",
+        )?,
+        make_event(
+            4,
+            &s1,
+            &codex,
+            EventKind::AssistantMessage,
+            &format!(
+                "{repeated_es}\n```rust\npub fn check_budget(max: usize) -> Result<usize, &'static str> {{\n    if max == 0 {{ Err(\"zero\") }} else {{ Ok(max) }}\n}}\n```\nerror[E0382]: borrow of moved value: `session_id`\nEjecuta `cargo test --workspace --offline` antes de cerrar."
+            ),
+        )?,
+        make_event(5, &s1, &codex, EventKind::AssistantMessage, repeated_es)?,
+        make_event(6, &s1, &codex, EventKind::AssistantMessage, repeated_es)?,
+    ];
+    let sc1 = CorpusScenario {
+        session_id: s1.clone(),
+        target_runtime: agy.clone(),
+        checkpoint: Some(Checkpoint {
+            session_id: s1.clone(),
+            runtime_id: agy.clone(),
+            last_confirmed_event_id: EventId(2),
+            updated_at_ms: 1_700_000_000_100,
+        }),
+        events: s1_events,
+        tasks: vec![TaskItem {
+            task_id: "t-es-1".to_owned(),
+            session_id: s1.clone(),
+            title: "Corregir error[E0382] sin introducir unsafe".to_owned(),
+            status: TaskStatus::InProgress,
+            updated_at_ms: 1_700_000_000_200,
+        }],
+        workspace: Some(WorkspaceSnapshot::new(
+            s1,
+            TurnId::new("turn-6")?,
+            Some("a1b2c3d".to_owned()),
+            " M crates/context/src/llmlingua.rs".to_owned(),
+            " 1 file changed, 42 insertions(+)".to_owned(),
+            1_700_000_000_300,
+        )),
+        retrieved: Vec::new(),
+        tool_refs: Vec::new(),
+        spilled_payload_saved_tokens: 0,
+        mcp_progressive_saved_tokens: 420,
+        full_mcp_schema_tokens: 420,
+        critical_assertions: vec![
+            "REGLA CRÍTICA: nunca usar unsafe ni unwrap() en producción",
+            "pub fn check_budget(max: usize)",
+            "error[E0382]: borrow of moved value: `session_id`",
+            "`cargo test --workspace --offline`",
+        ],
+    };
+
+    // Scenario 2: English refactoring + unified Git diff + blake3 duplicate + conservative reconstruction.
+    let s2 = SessionId::new("bench-en-diff")?;
+    let verbose_en = "Actually in this step we basically went through the entire handler flow and generally verified that all of the incoming notifications are properly routed and also that the session state stays very consistent across every single runtime switch without introducing unnecessary allocations.";
+    let s2_events = vec![
+        make_event(
+            1,
+            &s2,
+            &agy,
+            EventKind::UserPrompt,
+            "CRITICAL: enforce effective permission intersection (kat0-nex0 ∩ runtime ∩ OS ∩ MCP).",
+        )?,
+        make_event(
+            2,
+            &s2,
+            &agy,
+            EventKind::WorkspaceDiff,
+            "diff --git a/crates/acp/src/permissions.rs b/crates/acp/src/permissions.rs\n--- a/crates/acp/src/permissions.rs\n+++ b/crates/acp/src/permissions.rs\n@@ -12,4 +12,5 @@\n+    let effective = policy.intersect(runtime_cap);",
+        )?,
+        make_event(3, &s2, &agy, EventKind::AssistantMessage, verbose_en)?,
+        make_event(4, &s2, &agy, EventKind::AssistantMessage, verbose_en)?,
+        make_event(
+            5,
+            &s2,
+            &agy,
+            EventKind::AssistantMessage,
+            &format!(
+                "{verbose_en} Furthermore please note that we must never weaken PermissionDecision::Deny when validating `CanonicalWorkspaceRoot`."
+            ),
+        )?,
+    ];
+    let sc2 = CorpusScenario {
+        session_id: s2.clone(),
+        target_runtime: codex.clone(),
+        checkpoint: None,
+        events: s2_events,
+        tasks: vec![TaskItem {
+            task_id: "t-en-1".to_owned(),
+            session_id: s2,
+            title: "Verify cap-std confinement against symlink escapes".to_owned(),
+            status: TaskStatus::Pending,
+            updated_at_ms: 1_700_000_000_400,
+        }],
+        workspace: None,
+        retrieved: Vec::new(),
+        tool_refs: Vec::new(),
+        spilled_payload_saved_tokens: 0,
+        mcp_progressive_saved_tokens: 380,
+        full_mcp_schema_tokens: 380,
+        critical_assertions: vec![
+            "CRITICAL: enforce effective permission intersection",
+            "diff --git a/crates/acp/src/permissions.rs b/crates/acp/src/permissions.rs",
+            "+    let effective = policy.intersect(runtime_cap);",
+            "never",
+            "`CanonicalWorkspaceRoot`",
+        ],
+    };
+
+    // Scenario 3: Bilingual long session + spilled build log (`payload_ref`) + FTS5 recall + progressive MCP.
+    let s3 = SessionId::new("bench-mixed-spilled")?;
+    let old_narrative = "Durante las fases anteriores estuvimos analizando múltiples alternativas para el diseño del broker local MCP y también comparamos los tiempos de arranque y la latencia de inicialización de los procesos hijos en Linux con el objetivo de asegurar un apagado limpio sin procesos huérfanos.";
+    let s3_events = vec![
+        make_event(
+            1,
+            &s3,
+            &codex,
+            EventKind::UserPrompt,
+            "Implementa broker MCP local opcional sin modificar ~/.codex/config.toml.",
+        )?,
+        make_event(
+            2,
+            &s3,
+            &codex,
+            EventKind::AssistantMessage,
+            &format!("{old_narrative} {old_narrative} {old_narrative} {old_narrative}"),
+        )?,
+        make_event(
+            3,
+            &s3,
+            &agy,
+            EventKind::AssistantMessage,
+            &format!("{old_narrative} {old_narrative}"),
+        )?,
+        make_event(
+            4,
+            &s3,
+            &agy,
+            EventKind::UserPrompt,
+            "Ejecuta kat0-pipeline check --strict-portable kat0-pipeline.toml y mantén CHANGELOG.md en inglés.",
+        )?,
+        make_event(
+            5,
+            &s3,
+            &agy,
+            EventKind::AssistantMessage,
+            &format!(
+                "{old_narrative} Finally, remember we must run `kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml` and never create `.github/workflows/`."
+            ),
+        )?,
+    ];
+    let retrieved_hit = make_event(
+        1,
+        &s3,
+        &codex,
+        EventKind::AssistantMessage,
+        "Earlier note: loopback broker binds 127.0.0.1:0 with per-session bearer token.",
+    )?;
+    let sc3 = CorpusScenario {
+        session_id: s3.clone(),
+        target_runtime: codex,
+        checkpoint: Some(Checkpoint {
+            session_id: s3,
+            runtime_id: RuntimeId::new("codex")?,
+            last_confirmed_event_id: EventId(3),
+            updated_at_ms: 1_700_000_000_500,
+        }),
+        events: s3_events,
+        tasks: Vec::new(),
+        workspace: None,
+        retrieved: vec![retrieved_hit],
+        tool_refs: vec![ToolOutputRef {
+            blob_hash: ContentHash::from_bytes(b"spilled-cargo-clippy-128kb-log"),
+            byte_len: 131_072,
+            preview: "cargo clippy --all-targets finished with 0 warnings (128 KiB spilled)"
+                .to_owned(),
+        }],
+        // Realistic ~1,600 tokens saved by spilling a 128 KiB build log into `payload_blobs`.
+        spilled_payload_saved_tokens: 1_600,
+        mcp_progressive_saved_tokens: 650,
+        full_mcp_schema_tokens: 650,
+        critical_assertions: vec![
+            "Ejecuta kat0-pipeline check --strict-portable kat0-pipeline.toml",
+            "`kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml`",
+            "never",
+            "`.github/workflows/`",
+        ],
+    };
+
+    Ok(vec![sc1, sc2, sc3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_achieves_net_savings_and_100_pct_critical_preservation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let report = run_context_benchmark(3)?;
+        assert_eq!(report.corpus_cases, 3);
+        assert_eq!(report.strategies.len(), 3);
+
+        let baseline = &report.strategies[0];
+        let structural = &report.strategies[1];
+        let llmlingua = &report.strategies[2];
+
+        assert_eq!(baseline.net_savings_pct, 0.0);
+        assert_eq!(baseline.critical_preservation_pct, 100.0);
+        assert_eq!(structural.critical_preservation_pct, 100.0);
+        assert_eq!(llmlingua.critical_preservation_pct, 100.0);
+        assert_eq!(llmlingua.fallback_count, 0);
+
+        // Structural optimization must beat baseline, and local LLMLingua-2 must
+        // further compress compressible narrative without losing critical tokens.
+        assert!(structural.final_tokens < baseline.final_tokens);
+        assert!(llmlingua.final_tokens < structural.final_tokens);
+        assert!(llmlingua.net_savings_pct > structural.net_savings_pct);
+        assert!(llmlingua.savings.compression_saved_tokens > 0);
+        assert!(
+            llmlingua.savings.total_attributed_saved_tokens()
+                <= llmlingua.savings.baseline_full_history_tokens
+        );
+        Ok(())
+    }
+}
