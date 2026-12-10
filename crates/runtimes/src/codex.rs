@@ -17,21 +17,25 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
-    RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator, TurnEvent, TurnEventSink,
-    TurnOutcome,
+    BoxFuture, ModelDescriptor, NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput,
+    ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
+    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::jsonrpc::{ChildJsonRpcClient, ChildStdinHandle, ERR_METHOD_NOT_FOUND, JsonRpcError};
+use crate::jsonrpc::{
+    ChildJsonRpcClient, ChildStdinHandle, ERR_METHOD_NOT_FOUND, JsonRpcError, TurnTimeouts,
+    is_runtime_timeout_error,
+};
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(15);
-const CODEX_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_CODEX_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_CODEX_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 /// Adapter for `codex app-server` implementing [`RuntimeAdapter`].
 #[derive(Debug)]
@@ -40,6 +44,7 @@ pub(crate) struct CodexAppServerAdapter {
     config: AgentConfig,
     limits: PayloadLimits,
     tracer: WireTracer,
+    turn_timeouts: TurnTimeouts,
     client: Arc<Mutex<Option<ChildJsonRpcClient>>>,
     injected_mcp_key: Arc<Mutex<Option<String>>>,
     cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
@@ -60,11 +65,22 @@ impl CodexAppServerAdapter {
             config,
             limits,
             tracer,
+            turn_timeouts: TurnTimeouts::new(
+                DEFAULT_CODEX_TURN_IDLE_TIMEOUT,
+                DEFAULT_CODEX_TURN_MAX_TIMEOUT,
+            ),
             client: Arc::new(Mutex::new(None)),
             injected_mcp_key: Arc::new(Mutex::new(None)),
             cancel_stdin: Arc::new(Mutex::new(None)),
             active_turn_id: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Overrides the per-turn activity-aware timeout budget.
+    #[must_use]
+    pub const fn with_turn_timeouts(mut self, timeouts: TurnTimeouts) -> Self {
+        self.turn_timeouts = timeouts;
+        self
     }
 
     async fn ensure_initialized<'a>(
@@ -273,11 +289,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let mut accumulated = String::new();
             let mut streamed_completion: Option<(TurnState, Option<u64>, Option<u64>)> = None;
 
-            let start_result = client
+            let start_result = match client
                 .send_request_with_handler(
                     "turn/start",
                     params,
-                    CODEX_RPC_TIMEOUT,
+                    TurnTimeouts::fixed(CODEX_RPC_TIMEOUT),
                     |method, notif| {
                         handle_codex_notification(
                             method,
@@ -305,7 +321,21 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     },
                 )
                 .await
-                .map_err(classify_codex_session_error)?;
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    if is_runtime_timeout_error(&err) {
+                        {
+                            let mut writer_slot = self.cancel_stdin.lock().await;
+                            *writer_slot = None;
+                        }
+                        if let Some(mut stale) = guard.take() {
+                            let _ = stale.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                        }
+                    }
+                    return Err(classify_codex_session_error(err));
+                }
+            };
 
             let turn_id = extract_string_field(&start_result, &["turnId", "id"]).or_else(|| {
                 start_result
@@ -339,9 +369,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let (state, real_in, real_out) = if let Some(done) = streamed_completion {
                 done
             } else {
-                client
+                let wait_res = client
                     .read_notifications_until_with_handler(
-                        CODEX_TURN_TIMEOUT,
+                        self.turn_timeouts,
                         |method, notif| {
                             let mut done = None;
                             handle_codex_notification(
@@ -364,7 +394,26 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                             )
                         },
                     )
-                    .await?
+                    .await;
+                match wait_res {
+                    Ok(done) => done,
+                    Err(err) => {
+                        {
+                            let mut active = self.active_turn_id.lock().await;
+                            *active = None;
+                        }
+                        if is_runtime_timeout_error(&err) {
+                            {
+                                let mut writer_slot = self.cancel_stdin.lock().await;
+                                *writer_slot = None;
+                            }
+                            if let Some(mut stale) = guard.take() {
+                                let _ = stale.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
             };
 
             {
@@ -433,6 +482,31 @@ fn handle_codex_notification(
                 sink(TurnEvent::TextDelta(delta));
             }
         }
+        "item/reasoning/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "reasoning/delta" => {
+            if let Some(delta) = extract_string_field(params, &["delta", "text", "summary"])
+                && !delta.is_empty()
+            {
+                sink(TurnEvent::ThoughtDelta(delta));
+            }
+        }
+        "item/started" => {
+            if let Some(ev) = parse_codex_tool_started(params) {
+                sink(ev);
+            }
+        }
+        "item/completed" => {
+            if let Some(ev) = parse_codex_tool_completed(params) {
+                sink(ev);
+            }
+        }
+        "turn/plan/updated" => {
+            if let Some(steps) = parse_codex_plan_steps(params) {
+                sink(TurnEvent::PlanUpdated(steps));
+            }
+        }
         "turn/completed" => {
             let status = extract_string_field(params, &["status"])
                 .or_else(|| {
@@ -458,6 +532,110 @@ fn handle_codex_notification(
         }
         _ => {}
     }
+}
+
+fn parse_codex_tool_started(params: &Value) -> Option<TurnEvent> {
+    let item = params.get("item").unwrap_or(params);
+    let item_type = extract_string_field(item, &["type"])?;
+    let (kind, title) = match item_type.as_str() {
+        "commandExecution" => {
+            let cmd = extract_string_field(item, &["command"]).unwrap_or_else(|| "command".into());
+            (ToolCallEventKind::Execute, format!("Execute: {cmd}"))
+        }
+        "fileChange" => {
+            let path = extract_string_field(item, &["path"])
+                .or_else(|| {
+                    item.get("changes")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| extract_string_field(c, &["path"]))
+                })
+                .unwrap_or_else(|| "files".into());
+            (ToolCallEventKind::Edit, format!("Edit: {path}"))
+        }
+        "mcpToolCall" => {
+            let tool =
+                extract_string_field(item, &["tool", "name"]).unwrap_or_else(|| "mcp_tool".into());
+            let server = extract_string_field(item, &["server"]);
+            let title = match server {
+                Some(srv) => format!("MCP {srv}/{tool}"),
+                None => format!("MCP {tool}"),
+            };
+            (ToolCallEventKind::Other, title)
+        }
+        "webSearch" => {
+            let query = extract_string_field(item, &["query"]).unwrap_or_else(|| "web".into());
+            (ToolCallEventKind::Fetch, format!("Search: {query}"))
+        }
+        _ => return None,
+    };
+    let call_id = extract_string_field(item, &["id", "callId"])
+        .unwrap_or_else(|| format!("codex-{item_type}"));
+    Some(TurnEvent::ToolCallStarted {
+        call_id,
+        title,
+        kind,
+        status: ToolCallEventStatus::InProgress,
+    })
+}
+
+fn parse_codex_tool_completed(params: &Value) -> Option<TurnEvent> {
+    let item = params.get("item").unwrap_or(params);
+    let item_type = extract_string_field(item, &["type"])?;
+    if !matches!(
+        item_type.as_str(),
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
+    ) {
+        return None;
+    }
+    let call_id = extract_string_field(item, &["id", "callId"])
+        .unwrap_or_else(|| format!("codex-{item_type}"));
+    let exit_failed = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    let status_failed = extract_string_field(item, &["status"]).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "failed" | "error" | "declined"
+        )
+    });
+    let status = if exit_failed || status_failed {
+        ToolCallEventStatus::Failed
+    } else {
+        ToolCallEventStatus::Completed
+    };
+    let output = extract_string_field(item, &["aggregatedOutput", "output", "error"]);
+    Some(TurnEvent::ToolCallUpdated {
+        call_id,
+        title: None,
+        kind: None,
+        status: Some(status),
+        output,
+    })
+}
+
+fn parse_codex_plan_steps(params: &Value) -> Option<Vec<PlanStep>> {
+    let entries = params.get("plan").and_then(Value::as_array)?;
+    let mut steps = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(content) = extract_string_field(entry, &["step", "content", "title"]) else {
+            continue;
+        };
+        let status_raw = extract_string_field(entry, &["status"]).unwrap_or_default();
+        let status = match status_raw.to_ascii_lowercase().as_str() {
+            "completed" | "done" => TaskStatus::Completed,
+            "in_progress" | "inprogress" => TaskStatus::InProgress,
+            "blocked" | "failed" => TaskStatus::Blocked,
+            _ => TaskStatus::Pending,
+        };
+        steps.push(PlanStep {
+            content,
+            priority: PlanStepPriority::Medium,
+            status,
+        });
+    }
+    Some(steps)
 }
 
 fn parse_codex_models(runtime_id: &RuntimeId, result: &Value) -> Vec<ModelDescriptor> {
@@ -880,5 +1058,77 @@ mod tests {
                 .iter()
                 .any(|a| a == "approval_policy=\"on-request\"")
         );
+    }
+
+    #[test]
+    fn codex_notification_parser_emits_thoughts_tools_and_plan() {
+        let mut accumulated = String::new();
+        let mut completion = None;
+        let mut events: Vec<TurnEvent> = Vec::new();
+        let mut sink = |ev: TurnEvent| events.push(ev);
+
+        handle_codex_notification(
+            "item/reasoning/delta",
+            &json!({ "delta": "Checking SQLite FTS5 filter..." }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+        handle_codex_notification(
+            "item/started",
+            &json!({ "item": { "id": "cmd-1", "type": "commandExecution", "command": "cargo test" } }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+        handle_codex_notification(
+            "item/completed",
+            &json!({ "item": { "id": "cmd-1", "type": "commandExecution", "exitCode": 101, "aggregatedOutput": "test failed" } }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+        handle_codex_notification(
+            "turn/plan/updated",
+            &json!({
+                "plan": [
+                    { "step": "Fix FTS5 filter", "status": "completed" },
+                    { "step": "Run pipeline", "status": "in_progress" }
+                ]
+            }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+
+        assert!(matches!(
+            events.first(),
+            Some(TurnEvent::ThoughtDelta(t)) if t.contains("FTS5")
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(TurnEvent::ToolCallStarted {
+                call_id,
+                kind: ToolCallEventKind::Execute,
+                status: ToolCallEventStatus::InProgress,
+                ..
+            }) if call_id == "cmd-1"
+        ));
+        assert!(matches!(
+            events.get(2),
+            Some(TurnEvent::ToolCallUpdated {
+                call_id,
+                status: Some(ToolCallEventStatus::Failed),
+                output: Some(out),
+                ..
+            }) if call_id == "cmd-1" && out == "test failed"
+        ));
+        assert!(matches!(
+            events.get(3),
+            Some(TurnEvent::PlanUpdated(steps))
+                if steps.len() == 2
+                    && steps[0].status == TaskStatus::Completed
+                    && steps[1].status == TaskStatus::InProgress
+        ));
     }
 }

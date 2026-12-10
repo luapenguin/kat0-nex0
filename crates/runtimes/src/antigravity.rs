@@ -18,10 +18,11 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities,
     HttpHeader, ImageContent, Implementation, InitializeRequest, InitializeResponse, McpServer,
     McpServerHttp, McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolKind,
+    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionNotification, SessionUpdate, StopReason, TextContent,
+    ToolCallContent, ToolCallStatus, ToolKind,
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
@@ -31,24 +32,26 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle, PromptInput,
-    ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
-    TurnEvent, TurnEventSink, TurnOutcome,
+    BoxFuture, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle, PlanStep,
+    PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
+    RuntimeCatalog, RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
+    TurnEventSink, TurnOutcome,
 };
-use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::jsonrpc::{
     ChildJsonRpcClient, ChildStdinHandle, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
-    JsonRpcError,
+    JsonRpcError, TurnTimeouts, is_runtime_timeout_error,
 };
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(20);
-const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_ACP_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_ACP_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 #[derive(Debug)]
 struct ActiveAcpState {
@@ -65,6 +68,7 @@ pub(crate) struct AntigravityAcpAdapter {
     config: AgentConfig,
     limits: PayloadLimits,
     tracer: WireTracer,
+    turn_timeouts: TurnTimeouts,
     state: Arc<Mutex<Option<ActiveAcpState>>>,
     cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
 }
@@ -83,9 +87,20 @@ impl AntigravityAcpAdapter {
             config,
             limits,
             tracer,
+            turn_timeouts: TurnTimeouts::new(
+                DEFAULT_ACP_TURN_IDLE_TIMEOUT,
+                DEFAULT_ACP_TURN_MAX_TIMEOUT,
+            ),
             state: Arc::new(Mutex::new(None)),
             cancel_stdin: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Overrides the per-turn activity-aware timeout budget.
+    #[must_use]
+    pub const fn with_turn_timeouts(mut self, timeouts: TurnTimeouts) -> Self {
+        self.turn_timeouts = timeouts;
+        self
     }
 
     async fn spawn_and_initialize(&self) -> Result<ActiveAcpState, CoreError> {
@@ -337,12 +352,12 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             let next_term_seq = Arc::new(AtomicU64::new(1));
 
             let mut accumulated = String::new();
-            let raw_resp = active
+            let raw_resp_res = active
                 .client
                 .send_request_with_handler(
                     "session/prompt",
                     params,
-                    ACP_TURN_TIMEOUT,
+                    self.turn_timeouts,
                     |method, notif| {
                         if method == "session/update" {
                             handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
@@ -361,8 +376,24 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         )
                     },
                 )
-                .await
-                .map_err(classify_acp_session_error)?;
+                .await;
+
+            let raw_resp = match raw_resp_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if is_runtime_timeout_error(&err) {
+                        // Recycle hung child process cleanly so the next turn starts in sync.
+                        {
+                            let mut writer_slot = self.cancel_stdin.lock().await;
+                            *writer_slot = None;
+                        }
+                        if let Some(mut stale) = guard.take() {
+                            let _ = stale.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                        }
+                    }
+                    return Err(classify_acp_session_error(err));
+                }
+            };
 
             let state = match serde_json::from_value::<PromptResponse>(raw_resp.clone()) {
                 Ok(parsed) => map_stop_reason(parsed.stop_reason),
@@ -677,26 +708,146 @@ fn handle_acp_session_update(
     sink: &mut dyn FnMut(TurnEvent),
 ) {
     if let Ok(notif) = serde_json::from_value::<SessionNotification>(params.clone()) {
-        if let SessionUpdate::AgentMessageChunk(chunk) = notif.update
-            && let ContentBlock::Text(text) = chunk.content
-            && !text.text.is_empty()
-        {
-            accumulated.push_str(&text.text);
-            sink(TurnEvent::TextDelta(text.text));
+        match notif.update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let ContentBlock::Text(text) = chunk.content
+                    && !text.text.is_empty()
+                {
+                    accumulated.push_str(&text.text);
+                    sink(TurnEvent::TextDelta(text.text));
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let ContentBlock::Text(text) = chunk.content
+                    && !text.text.is_empty()
+                {
+                    sink(TurnEvent::ThoughtDelta(text.text));
+                }
+            }
+            SessionUpdate::ToolCall(tc) => {
+                sink(TurnEvent::ToolCallStarted {
+                    call_id: tc.tool_call_id.0.to_string(),
+                    title: tc.title,
+                    kind: map_acp_tool_kind(tc.kind),
+                    status: map_acp_tool_status(tc.status),
+                });
+            }
+            SessionUpdate::ToolCallUpdate(upd) => {
+                let output = upd
+                    .fields
+                    .content
+                    .as_deref()
+                    .and_then(extract_tool_call_content_text);
+                sink(TurnEvent::ToolCallUpdated {
+                    call_id: upd.tool_call_id.0.to_string(),
+                    title: upd.fields.title,
+                    kind: upd.fields.kind.map(map_acp_tool_kind),
+                    status: upd.fields.status.map(map_acp_tool_status),
+                    output,
+                });
+            }
+            SessionUpdate::Plan(plan) => {
+                let steps: Vec<PlanStep> = plan
+                    .entries
+                    .into_iter()
+                    .map(|entry| PlanStep {
+                        content: entry.content,
+                        priority: map_acp_plan_priority(&entry.priority),
+                        status: map_acp_plan_status(&entry.status),
+                    })
+                    .collect();
+                sink(TurnEvent::PlanUpdated(steps));
+            }
+            _ => {}
         }
         return;
     }
 
-    if let Some(update) = params.get("update")
-        && update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
-        && let Some(text) = update
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-        && !text.is_empty()
-    {
-        accumulated.push_str(text);
-        sink(TurnEvent::TextDelta(text.to_owned()));
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                accumulated.push_str(text);
+                sink(TurnEvent::TextDelta(text.to_owned()));
+            }
+        }
+        Some("agent_thought_chunk") => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                sink(TurnEvent::ThoughtDelta(text.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_acp_tool_kind(kind: ToolKind) -> ToolCallEventKind {
+    match kind {
+        ToolKind::Read => ToolCallEventKind::Read,
+        ToolKind::Edit => ToolCallEventKind::Edit,
+        ToolKind::Delete => ToolCallEventKind::Delete,
+        ToolKind::Move => ToolCallEventKind::Move,
+        ToolKind::Search => ToolCallEventKind::Search,
+        ToolKind::Execute => ToolCallEventKind::Execute,
+        ToolKind::Think => ToolCallEventKind::Think,
+        ToolKind::Fetch => ToolCallEventKind::Fetch,
+        _ => ToolCallEventKind::Other,
+    }
+}
+
+fn map_acp_tool_status(status: ToolCallStatus) -> ToolCallEventStatus {
+    match status {
+        ToolCallStatus::Pending => ToolCallEventStatus::Pending,
+        ToolCallStatus::InProgress => ToolCallEventStatus::InProgress,
+        ToolCallStatus::Completed => ToolCallEventStatus::Completed,
+        ToolCallStatus::Failed => ToolCallEventStatus::Failed,
+        _ => ToolCallEventStatus::InProgress,
+    }
+}
+
+fn map_acp_plan_priority(priority: &PlanEntryPriority) -> PlanStepPriority {
+    match priority {
+        PlanEntryPriority::High => PlanStepPriority::High,
+        PlanEntryPriority::Medium => PlanStepPriority::Medium,
+        PlanEntryPriority::Low => PlanStepPriority::Low,
+        _ => PlanStepPriority::Medium,
+    }
+}
+
+fn map_acp_plan_status(status: &PlanEntryStatus) -> TaskStatus {
+    match status {
+        PlanEntryStatus::Pending => TaskStatus::Pending,
+        PlanEntryStatus::InProgress => TaskStatus::InProgress,
+        PlanEntryStatus::Completed => TaskStatus::Completed,
+        _ => TaskStatus::InProgress,
+    }
+}
+
+fn extract_tool_call_content_text(items: &[ToolCallContent]) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in items {
+        if let ToolCallContent::Content(content) = item
+            && let ContentBlock::Text(text) = &content.content
+            && !text.text.trim().is_empty()
+        {
+            parts.push(text.text.as_str());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 

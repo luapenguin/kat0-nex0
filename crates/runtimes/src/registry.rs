@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::antigravity::AntigravityAcpAdapter;
 use crate::codex::CodexAppServerAdapter;
+use crate::jsonrpc::TurnTimeouts;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -95,6 +96,10 @@ impl AgentRegistry {
         tracer: WireTracer,
         store: Option<AsyncSqliteStore>,
     ) -> Result<Self, CoreError> {
+        let turn_timeouts = TurnTimeouts::new(
+            Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
+            Duration::from_secs(config.orchestrator.turn_max_timeout_secs),
+        );
         let mut adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>> = BTreeMap::new();
         for (name, agent_cfg) in &config.agents {
             if !agent_cfg.enabled {
@@ -102,18 +107,24 @@ impl AgentRegistry {
             }
             let runtime_id = RuntimeId::new(name)?;
             let adapter: Arc<dyn RuntimeAdapter> = match agent_cfg.runtime_type {
-                RuntimeType::CodexAppServer => Arc::new(CodexAppServerAdapter::new(
-                    runtime_id.clone(),
-                    agent_cfg.clone(),
-                    config.limits,
-                    tracer.clone(),
-                )),
-                RuntimeType::Acp => Arc::new(AntigravityAcpAdapter::new(
-                    runtime_id.clone(),
-                    agent_cfg.clone(),
-                    config.limits,
-                    tracer.clone(),
-                )),
+                RuntimeType::CodexAppServer => Arc::new(
+                    CodexAppServerAdapter::new(
+                        runtime_id.clone(),
+                        agent_cfg.clone(),
+                        config.limits,
+                        tracer.clone(),
+                    )
+                    .with_turn_timeouts(turn_timeouts),
+                ),
+                RuntimeType::Acp => Arc::new(
+                    AntigravityAcpAdapter::new(
+                        runtime_id.clone(),
+                        agent_cfg.clone(),
+                        config.limits,
+                        tracer.clone(),
+                    )
+                    .with_turn_timeouts(turn_timeouts),
+                ),
             };
             adapters.insert(runtime_id, adapter);
         }

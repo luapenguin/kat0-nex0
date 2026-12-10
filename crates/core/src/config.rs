@@ -91,6 +91,26 @@ impl Nex0Config {
                 "orchestrator.max_parallel_agents must be >= 1".to_owned(),
             ));
         }
+        if self.orchestrator.turn_idle_timeout_secs == 0
+            || self.orchestrator.turn_idle_timeout_secs > 3_600
+        {
+            return Err(CoreError::InvalidConfig(
+                "orchestrator.turn_idle_timeout_secs must be in 1..=3600".to_owned(),
+            ));
+        }
+        if self.orchestrator.turn_max_timeout_secs == 0
+            || self.orchestrator.turn_max_timeout_secs > 7_200
+        {
+            return Err(CoreError::InvalidConfig(
+                "orchestrator.turn_max_timeout_secs must be in 1..=7200".to_owned(),
+            ));
+        }
+        if self.orchestrator.turn_idle_timeout_secs > self.orchestrator.turn_max_timeout_secs {
+            return Err(CoreError::InvalidConfig(
+                "orchestrator.turn_idle_timeout_secs must be <= orchestrator.turn_max_timeout_secs"
+                    .to_owned(),
+            ));
+        }
         if self.context.max_handoff_tokens == 0 || self.context.max_handoff_tokens > 128_000 {
             return Err(CoreError::InvalidConfig(
                 "context.max_handoff_tokens must be in 1..=128000".to_owned(),
@@ -230,6 +250,14 @@ pub struct OrchestratorConfig {
     /// Local TTL in seconds for cached discovered model catalogs.
     #[serde(default = "default_model_cache_ttl")]
     pub model_cache_ttl_secs: u64,
+    /// Per-turn inactivity timeout in seconds, reset on every valid runtime
+    /// notification or callback (`1..=3600`, default `120`).
+    #[serde(default = "default_turn_idle_timeout_secs")]
+    pub turn_idle_timeout_secs: u64,
+    /// Hard maximum wall-clock duration in seconds for a single turn
+    /// (`1..=7200`, default `1800`).
+    #[serde(default = "default_turn_max_timeout_secs")]
+    pub turn_max_timeout_secs: u64,
 }
 
 impl Default for OrchestratorConfig {
@@ -238,6 +266,8 @@ impl Default for OrchestratorConfig {
             default_agent: default_agent_name(),
             max_parallel_agents: default_max_parallel(),
             model_cache_ttl_secs: default_model_cache_ttl(),
+            turn_idle_timeout_secs: default_turn_idle_timeout_secs(),
+            turn_max_timeout_secs: default_turn_max_timeout_secs(),
         }
     }
 }
@@ -252,6 +282,14 @@ const fn default_max_parallel() -> usize {
 
 const fn default_model_cache_ttl() -> u64 {
     300
+}
+
+const fn default_turn_idle_timeout_secs() -> u64 {
+    120
+}
+
+const fn default_turn_max_timeout_secs() -> u64 {
+    1_800
 }
 
 /// Supported external runtime protocol types.
@@ -1091,12 +1129,30 @@ profile = "danger-full-access"
 
         let valid_ro = r#"
 schema_version = 1
+[orchestrator]
+turn_idle_timeout_secs = 60
+turn_max_timeout_secs = 600
 [permissions]
 profile = "read-only"
 [context.compression]
 backend = "noop"
 "#;
         assert!(Nex0Config::from_toml_str(valid_ro).is_ok());
+
+        let inverted_timeouts = r#"
+schema_version = 1
+[orchestrator]
+turn_idle_timeout_secs = 500
+turn_max_timeout_secs = 300
+"#;
+        assert!(Nex0Config::from_toml_str(inverted_timeouts).is_err());
+
+        let zero_idle = r#"
+schema_version = 1
+[orchestrator]
+turn_idle_timeout_secs = 0
+"#;
+        assert!(Nex0Config::from_toml_str(zero_idle).is_err());
     }
 
     #[test]

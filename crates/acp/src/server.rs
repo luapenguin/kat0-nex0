@@ -5,17 +5,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
     Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
-    StopReason, TextContent,
+    NewSessionResponse, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
+    PromptRequest, PromptResponse, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use kat0_nex0_context::{
     HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
@@ -26,13 +27,13 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
-    MAX_PROMPT_IMAGES, NativeSessionHandle, PromptImage, PromptInput, RuntimeHostMediator,
-    TurnEvent, TurnEventSink,
+    MAX_PROMPT_IMAGES, NativeSessionHandle, PlanStep, PlanStepPriority, PromptImage, PromptInput,
+    RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
-    RuntimeId, SessionEvent, SessionId, TokenBudget, TokenMetricRecord, TokenSavingsBreakdown,
-    ToolOutputRef, TurnId, TurnState, WorkspaceSnapshot,
+    RuntimeId, SessionEvent, SessionId, TaskItem, TaskStatus, TokenBudget, TokenMetricRecord,
+    TokenSavingsBreakdown, ToolOutputRef, TurnId, TurnState, WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::NewSessionEvent;
 use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager};
@@ -943,8 +944,12 @@ async fn execute_reserved_prompt(
     };
 
     // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
+    let mut activity = TurnActivityTracker::default();
     let outcome = match adapter
-        .run_turn(input, make_turn_sink(out_tx, &session_id, &turn_redactor))
+        .run_turn(
+            input,
+            make_turn_sink(out_tx, &session_id, &turn_redactor, &activity),
+        )
         .await
     {
         Ok(outcome) => outcome,
@@ -1029,10 +1034,11 @@ async fn execute_reserved_prompt(
                 host_mediator,
             };
 
+            activity = TurnActivityTracker::default();
             adapter
                 .run_turn(
                     retry_input,
-                    make_turn_sink(out_tx, &session_id, &turn_redactor),
+                    make_turn_sink(out_tx, &session_id, &turn_redactor, &activity),
                 )
                 .await
                 .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
@@ -1045,7 +1051,8 @@ async fn execute_reserved_prompt(
 
     *state.active_turn_attribution.write().await = None;
 
-    // 6. Persist redacted reply (spilling oversized outputs to payload_blobs).
+    // 6. Persist redacted reply (spilling oversized outputs to payload_blobs)
+    //    plus structured tool summary and task_state updates from the turn.
     let mut last_event_id = user_prompt_event.event_id;
     if !outcome.final_text.is_empty() {
         let redacted_reply = turn_redactor.redact(&outcome.final_text);
@@ -1069,6 +1076,66 @@ async fn execute_reserved_prompt(
             .await
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
         last_event_id = assistant_event.event_id;
+    }
+
+    let snapshot = activity.snapshot();
+    if let Some((summary_text, had_failure)) = snapshot.render_tool_summary() {
+        let redacted_summary = turn_redactor.redact(&summary_text);
+        let tool_summary_event = state
+            .store
+            .append_event(NewSessionEvent {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                runtime_id: model.runtime_id.clone(),
+                kind: EventKind::ToolResult,
+                criticality: if had_failure {
+                    Criticality::Critical
+                } else {
+                    Criticality::Compressible
+                },
+                content: redacted_summary,
+                created_at_ms: now_epoch_ms(),
+            })
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        last_event_id = tool_summary_event.event_id;
+    }
+
+    let task_ts = now_epoch_ms();
+    if let Some(plan_steps) = snapshot.latest_plan
+        && !plan_steps.is_empty()
+    {
+        for (idx, step) in plan_steps.into_iter().take(24).enumerate() {
+            let safe_title = truncate_utf8(&turn_redactor.redact(&step.content), 240).to_owned();
+            if safe_title.trim().is_empty() {
+                continue;
+            }
+            let _ = state
+                .store
+                .upsert_task(TaskItem {
+                    task_id: format!("plan-{}", idx + 1),
+                    session_id: session_id.clone(),
+                    title: safe_title,
+                    status: step.status,
+                    updated_at_ms: task_ts,
+                })
+                .await;
+        }
+    } else if outcome.state != TurnState::Completed {
+        let single_line = user_prompt_event.content.replace(['\r', '\n'], " ");
+        let safe_title = truncate_utf8(single_line.trim(), 160).to_owned();
+        if !safe_title.is_empty() {
+            let _ = state
+                .store
+                .upsert_task(TaskItem {
+                    task_id: format!("open-{}", turn_id.as_str()),
+                    session_id: session_id.clone(),
+                    title: safe_title,
+                    status: TaskStatus::Blocked,
+                    updated_at_ms: task_ts,
+                })
+                .await;
+        }
     }
 
     // 7. Conservative checkpoint advancement: ONLY confirmed Completed turns advance checkpoints.
@@ -1197,26 +1264,264 @@ async fn set_active_turn(
     false
 }
 
+/// Maximum number of tool activity records retained per turn for structured summaries.
+const MAX_TRACKED_TOOLS_PER_TURN: usize = 32;
+
+#[derive(Debug, Clone)]
+struct RecordedToolActivity {
+    call_id: String,
+    title: String,
+    status: ToolCallEventStatus,
+    output_preview: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct TurnActivitySnapshot {
+    latest_plan: Option<Vec<PlanStep>>,
+    tools: Vec<RecordedToolActivity>,
+}
+
+impl TurnActivitySnapshot {
+    fn render_tool_summary(&self) -> Option<(String, bool)> {
+        if self.tools.is_empty() {
+            return None;
+        }
+        let mut had_failure = false;
+        let mut lines = Vec::with_capacity(self.tools.len() + 1);
+        lines.push("Turn tool activity summary:".to_owned());
+        for tool in &self.tools {
+            let status_tag = match tool.status {
+                ToolCallEventStatus::Pending => "pending",
+                ToolCallEventStatus::InProgress => "in_progress",
+                ToolCallEventStatus::Completed => "completed",
+                ToolCallEventStatus::Failed => {
+                    had_failure = true;
+                    "failed"
+                }
+            };
+            match &tool.output_preview {
+                Some(preview) if !preview.is_empty() => {
+                    lines.push(format!("- [{status_tag}] {} :: {preview}", tool.title));
+                }
+                _ => {
+                    lines.push(format!("- [{status_tag}] {}", tool.title));
+                }
+            }
+        }
+        let joined = lines.join("\n");
+        Some((truncate_utf8(&joined, 1_536).to_owned(), had_failure))
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct TurnActivityTracker {
+    inner: Arc<StdMutex<TurnActivitySnapshot>>,
+}
+
+impl TurnActivityTracker {
+    fn record_tool_started(&self, call_id: String, title: String, status: ToolCallEventStatus) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
+                existing.title = title;
+                existing.status = status;
+                return;
+            }
+            if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
+                guard.tools.push(RecordedToolActivity {
+                    call_id,
+                    title,
+                    status,
+                    output_preview: None,
+                });
+            }
+        }
+    }
+
+    fn record_tool_updated(
+        &self,
+        call_id: &str,
+        title: Option<&str>,
+        status: Option<ToolCallEventStatus>,
+        output: Option<&str>,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let preview = output.map(|o| {
+                let single = o.replace(['\r', '\n'], " ");
+                truncate_utf8(single.trim(), 160).to_owned()
+            });
+            if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
+                if let Some(t) = title {
+                    existing.title = t.to_owned();
+                }
+                if let Some(s) = status {
+                    existing.status = s;
+                }
+                if let Some(p) = preview
+                    && !p.is_empty()
+                {
+                    existing.output_preview = Some(p);
+                }
+            } else if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
+                guard.tools.push(RecordedToolActivity {
+                    call_id: call_id.to_owned(),
+                    title: title.unwrap_or("tool").to_owned(),
+                    status: status.unwrap_or(ToolCallEventStatus::InProgress),
+                    output_preview: preview.filter(|p| !p.is_empty()),
+                });
+            }
+        }
+    }
+
+    fn record_plan(&self, steps: Vec<PlanStep>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.latest_plan = Some(steps);
+        }
+    }
+
+    fn snapshot(&self) -> TurnActivitySnapshot {
+        self.inner
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn map_tool_kind_to_acp(kind: ToolCallEventKind) -> ToolKind {
+    match kind {
+        ToolCallEventKind::Read => ToolKind::Read,
+        ToolCallEventKind::Edit => ToolKind::Edit,
+        ToolCallEventKind::Delete => ToolKind::Delete,
+        ToolCallEventKind::Move => ToolKind::Move,
+        ToolCallEventKind::Search => ToolKind::Search,
+        ToolCallEventKind::Execute => ToolKind::Execute,
+        ToolCallEventKind::Think => ToolKind::Think,
+        ToolCallEventKind::Fetch => ToolKind::Fetch,
+        ToolCallEventKind::Other => ToolKind::Other,
+    }
+}
+
+fn map_tool_status_to_acp(status: ToolCallEventStatus) -> ToolCallStatus {
+    match status {
+        ToolCallEventStatus::Pending => ToolCallStatus::Pending,
+        ToolCallEventStatus::InProgress => ToolCallStatus::InProgress,
+        ToolCallEventStatus::Completed => ToolCallStatus::Completed,
+        ToolCallEventStatus::Failed => ToolCallStatus::Failed,
+    }
+}
+
+fn map_plan_priority_to_acp(priority: PlanStepPriority) -> PlanEntryPriority {
+    match priority {
+        PlanStepPriority::High => PlanEntryPriority::High,
+        PlanStepPriority::Medium => PlanEntryPriority::Medium,
+        PlanStepPriority::Low => PlanEntryPriority::Low,
+    }
+}
+
+fn map_task_status_to_acp_plan(status: TaskStatus) -> PlanEntryStatus {
+    match status {
+        TaskStatus::Pending | TaskStatus::Blocked => PlanEntryStatus::Pending,
+        TaskStatus::InProgress => PlanEntryStatus::InProgress,
+        TaskStatus::Completed => PlanEntryStatus::Completed,
+    }
+}
+
 fn make_turn_sink(
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     redactor: &SecretRedactor,
+    tracker: &TurnActivityTracker,
 ) -> TurnEventSink {
     let chunk_tx = out_tx.clone();
     let acp_session_id = AcpSessionId::new(session_id.as_str());
     let chunk_redactor = redactor.clone();
+    let tracker = tracker.clone();
     Box::new(move |event: TurnEvent| {
-        if let TurnEvent::TextDelta(text) = event {
-            let safe_text = chunk_redactor.redact(&text);
-            let notif = SessionNotification::new(
-                acp_session_id.clone(),
+        let update = match event {
+            TurnEvent::TextDelta(text) => {
+                let safe_text = chunk_redactor.redact(&text);
                 SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
                     TextContent::new(safe_text),
-                ))),
-            );
-            if let Ok(notif_val) = serde_json::to_value(&notif) {
-                let _ = chunk_tx.try_send(build_notification("session/update", notif_val));
+                )))
             }
+            TurnEvent::ThoughtDelta(thought) => {
+                let safe_thought = chunk_redactor.redact(&thought);
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(safe_thought),
+                )))
+            }
+            TurnEvent::ToolCallStarted {
+                call_id,
+                title,
+                kind,
+                status,
+            } => {
+                let safe_title = chunk_redactor.redact(&title);
+                tracker.record_tool_started(call_id.clone(), safe_title.clone(), status);
+                SessionUpdate::ToolCall(
+                    ToolCall::new(call_id, safe_title)
+                        .kind(map_tool_kind_to_acp(kind))
+                        .status(map_tool_status_to_acp(status)),
+                )
+            }
+            TurnEvent::ToolCallUpdated {
+                call_id,
+                title,
+                kind,
+                status,
+                output,
+            } => {
+                let safe_title = title.map(|t| chunk_redactor.redact(&t));
+                let safe_output = output.map(|o| chunk_redactor.redact(&o));
+                tracker.record_tool_updated(
+                    &call_id,
+                    safe_title.as_deref(),
+                    status,
+                    safe_output.as_deref(),
+                );
+                let mut fields = ToolCallUpdateFields::new();
+                if let Some(t) = safe_title {
+                    fields = fields.title(t);
+                }
+                if let Some(k) = kind {
+                    fields = fields.kind(map_tool_kind_to_acp(k));
+                }
+                if let Some(s) = status {
+                    fields = fields.status(map_tool_status_to_acp(s));
+                }
+                if let Some(o) = safe_output
+                    && !o.trim().is_empty()
+                {
+                    fields = fields.content(vec![ToolCallContent::from(ContentBlock::Text(
+                        TextContent::new(o),
+                    ))]);
+                }
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields))
+            }
+            TurnEvent::PlanUpdated(steps) => {
+                let safe_steps: Vec<PlanStep> = steps
+                    .into_iter()
+                    .map(|mut s| {
+                        s.content = chunk_redactor.redact(&s.content);
+                        s
+                    })
+                    .collect();
+                let entries: Vec<PlanEntry> = safe_steps
+                    .iter()
+                    .map(|s| {
+                        PlanEntry::new(
+                            s.content.clone(),
+                            map_plan_priority_to_acp(s.priority),
+                            map_task_status_to_acp_plan(s.status),
+                        )
+                    })
+                    .collect();
+                tracker.record_plan(safe_steps);
+                SessionUpdate::Plan(Plan::new(entries))
+            }
+        };
+        let notif = SessionNotification::new(acp_session_id.clone(), update);
+        if let Ok(notif_val) = serde_json::to_value(&notif) {
+            let _ = chunk_tx.try_send(build_notification("session/update", notif_val));
         }
     })
 }
@@ -1340,14 +1645,18 @@ async fn build_handoff_if_needed(
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
-    let retrieved_events = if state.config.context.retrieval.enabled {
+    let retrieved_events = if state.config.context.retrieval.enabled && min_confirmed > 0 {
         state
             .store
             .search_events(session_id.clone(), prompt_text.to_owned(), 5)
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|ev| ev.event_id.0 > min_confirmed && Some(ev.event_id) != exclude_event_id)
+            .filter(|ev| {
+                ev.event_id.0 <= min_confirmed
+                    && Some(ev.event_id) != exclude_event_id
+                    && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
