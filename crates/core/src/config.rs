@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::mcp::validate_local_http_url;
 use crate::permissions::PermissionDecision;
 
 /// Supported `nex0.toml` schema version.
@@ -110,14 +111,24 @@ impl Nex0Config {
         }
         if self.mcp.allow_manual_runtime_config {
             return Err(CoreError::InvalidConfig(
-                "mcp.allow_manual_runtime_config must remain false under broker-only policy"
+                "mcp.allow_manual_runtime_config must remain false so kat0-nex0 manages local MCP injection centrally"
                     .to_owned(),
             ));
         }
-        if self.mcp.access_mode != McpAccessMode::BrokerOnly {
-            return Err(CoreError::InvalidConfig(
-                "mcp.access_mode must be 'broker-only'".to_owned(),
-            ));
+        if !matches!(self.mcp.tool_discovery.as_str(), "progressive" | "direct") {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.tool_discovery must be 'progressive' or 'direct', got '{}'",
+                self.mcp.tool_discovery
+            )));
+        }
+        if !matches!(
+            self.mcp.broker.transport.as_str(),
+            "auto" | "http" | "stdio"
+        ) {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.broker.transport must be 'auto', 'http', or 'stdio', got '{}'",
+                self.mcp.broker.transport
+            )));
         }
         for (name, server) in &self.mcp.servers {
             server.validate(name)?;
@@ -270,12 +281,19 @@ fn default_sqlite() -> String {
     "sqlite".to_owned()
 }
 
-/// Access mode for MCPHub connections.
+/// Access mode controlling how `kat0-nex0` delivers local MCP servers to runtimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpAccessMode {
-    /// Enforce exclusive access through kat0-nex0's centralized local broker.
-    BrokerOnly,
+    /// Aggregate all configured local MCPs behind `kat0-nex0`'s hardened local
+    /// loopback/STDIO broker with centralized policy, progressive discovery,
+    /// and credential isolation.
+    #[serde(alias = "broker-only")]
+    LocalBroker,
+    /// Expose each configured local MCP server individually to runtimes while
+    /// strictly enforcing local-only transports (STDIO or loopback HTTP) and
+    /// keeping upstream credentials isolated inside `kat0-nex0`.
+    LocalIndividual,
 }
 
 impl McpAccessMode {
@@ -283,38 +301,67 @@ impl McpAccessMode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::BrokerOnly => "broker-only",
+            Self::LocalBroker => "local-broker",
+            Self::LocalIndividual => "local-individual",
         }
     }
 }
 
-/// Centralized MCP manager configuration.
+/// Role of a configured local MCP server entry in `nex0.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpServerRole {
+    /// Standalone individual local MCP server (e.g. `rust-code-mcp`, `engram-mcp`).
+    #[default]
+    Individual,
+    /// Local centralized MCP broker/hub aggregating multiple MCPs (e.g. local MCPHub).
+    Broker,
+}
+
+impl McpServerRole {
+    /// Stable display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Individual => "individual",
+            Self::Broker => "broker",
+        }
+    }
+}
+
+/// Centralized local MCP manager configuration.
+///
+/// MCP servers are completely optional: leaving `servers` empty or setting
+/// `enabled = false` runs sessions normally without requiring MCPHub or any
+/// external MCP broker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
-    /// Enable MCP broker integration.
+    /// Enable local MCP management and runtime injection.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Automatically discover upstream tools from MCPHub.
+    /// Automatically discover tools from configured local MCP servers.
     #[serde(default = "default_true")]
     pub auto_discover: bool,
-    /// Automatically inject local broker into supported runtimes.
+    /// Automatically inject local MCP endpoints into supported runtimes.
     #[serde(default = "default_true")]
     pub auto_inject: bool,
     /// Tool discovery strategy (`progressive` or `direct`).
     #[serde(default = "default_tool_discovery")]
     pub tool_discovery: String,
-    /// Mandatory broker-only access mode.
+    /// Delivery mode (`local-broker` or `local-individual`).
     #[serde(default = "default_access_mode")]
     pub access_mode: McpAccessMode,
-    /// Must remain `false` to prohibit manual per-agent MCPHub configuration.
+    /// Must remain `false` to avoid editing or relying on manual per-agent global configs.
     #[serde(default)]
     pub allow_manual_runtime_config: bool,
-    /// Local broker transport settings.
+    /// Local broker listener settings (used when `access_mode = "local-broker"` or
+    /// when proxying credentialed local servers).
     #[serde(default)]
     pub broker: McpBrokerConfig,
-    /// Upstream MCP servers (for example `mcphub`).
-    #[serde(default = "default_mcp_servers")]
+    /// Configured strictly local MCP servers (individual local servers and/or a
+    /// local centralized broker/hub such as MCPHub). Empty by default.
+    #[serde(default)]
     pub servers: BTreeMap<String, McpServerConfig>,
 }
 
@@ -325,10 +372,10 @@ impl Default for McpConfig {
             auto_discover: true,
             auto_inject: true,
             tool_discovery: default_tool_discovery(),
-            access_mode: McpAccessMode::BrokerOnly,
+            access_mode: McpAccessMode::LocalBroker,
             allow_manual_runtime_config: false,
             broker: McpBrokerConfig::default(),
-            servers: default_mcp_servers(),
+            servers: BTreeMap::new(),
         }
     }
 }
@@ -338,24 +385,7 @@ fn default_tool_discovery() -> String {
 }
 
 const fn default_access_mode() -> McpAccessMode {
-    McpAccessMode::BrokerOnly
-}
-
-fn default_mcp_servers() -> BTreeMap<String, McpServerConfig> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "mcphub".to_owned(),
-        McpServerConfig {
-            transport: "streamable-http".to_owned(),
-            url: "http://127.0.0.1:3000/mcp".to_owned(),
-            token_env: Some("MCPHUB_TOKEN".to_owned()),
-            token_file: None,
-            keyring_service: None,
-            keyring_account: None,
-            token_command: None,
-        },
-    );
-    map
+    McpAccessMode::LocalBroker
 }
 
 /// Local MCP broker listener settings.
@@ -383,15 +413,35 @@ fn default_auto() -> String {
     "auto".to_owned()
 }
 
-/// Upstream MCPHub endpoint configuration (never contains literal secrets).
+/// Configuration for a strictly local MCP server (never contains literal secrets).
+///
+/// Supports either:
+/// - `transport = "stdio"` with `command` (and optional `args`, `env`), or
+/// - `transport = "streamable-http"` with a strictly loopback `url` (`127.0.0.1`, `::1`, or `localhost`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
-    /// Upstream transport (`streamable-http`).
+    /// Whether this local MCP server is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Logical role (`individual` or `broker`).
+    #[serde(default)]
+    pub role: McpServerRole,
+    /// Local transport (`stdio` or `streamable-http`).
     pub transport: String,
-    /// Upstream MCPHub endpoint URL.
-    pub url: String,
-    /// Environment variable name holding the bearer token.
+    /// Strictly loopback HTTP(S) URL (required when `transport = "streamable-http"`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Local executable name or path (required when `transport = "stdio"`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Separated command arguments for `transport = "stdio"` (never passed through a shell).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional non-secret environment variables for `transport = "stdio"`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional environment variable name holding a bearer token.
     #[serde(default)]
     pub token_env: Option<String>,
     /// Optional path to a restricted-permission token file for GUI sessions.
@@ -409,18 +459,55 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Validates non-empty transport/URL and well-formed credential references.
+    /// Returns `true` when at least one credential source is configured for this server.
+    #[must_use]
+    pub fn has_credential_source(&self) -> bool {
+        self.token_env.is_some()
+            || self.token_file.is_some()
+            || (self.keyring_service.is_some() && self.keyring_account.is_some())
+            || self.token_command.is_some()
+    }
+
+    /// Validates strictly local transport constraints and well-formed credential references.
     pub fn validate(&self, server_name: &str) -> Result<(), CoreError> {
-        if self.transport.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(format!(
-                "mcp.servers.{server_name}.transport must not be empty"
-            )));
+        match self.transport.as_str() {
+            "streamable-http" => {
+                let Some(url) = &self.url else {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.url is required for transport 'streamable-http'"
+                    )));
+                };
+                validate_local_http_url(url)?;
+                if self.command.is_some() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.command is not allowed for transport 'streamable-http'"
+                    )));
+                }
+            }
+            "stdio" => {
+                let Some(cmd) = &self.command else {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.command is required for transport 'stdio'"
+                    )));
+                };
+                if cmd.trim().is_empty() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.command must not be empty"
+                    )));
+                }
+                if self.url.is_some() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.url is not allowed for transport 'stdio'"
+                    )));
+                }
+            }
+            other => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name}.transport must be 'stdio' or 'streamable-http', got '{other}'"
+                )));
+            }
         }
-        if self.url.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(format!(
-                "mcp.servers.{server_name}.url must not be empty"
-            )));
-        }
+
         if let Some(env_name) = &self.token_env
             && env_name.trim().is_empty()
         {
@@ -1002,6 +1089,73 @@ schema_version = 1
 max_message_bytes = 0
 "#;
         assert!(Nex0Config::from_toml_str(zero_limit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supports_optional_mcps_individual_local_and_local_broker_while_rejecting_remote()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Default config requires no MCPHub or MCP servers at all.
+        let default_cfg = Nex0Config::default();
+        assert!(default_cfg.mcp.servers.is_empty());
+        assert_eq!(default_cfg.mcp.access_mode, McpAccessMode::LocalBroker);
+
+        // Individual local STDIO + local broker combined.
+        let mixed = r#"
+schema_version = 1
+
+[mcp]
+access_mode = "local-individual"
+
+[mcp.servers.local_stdio]
+role = "individual"
+transport = "stdio"
+command = "rust-code-mcp"
+args = ["--stdio"]
+
+[mcp.servers.local_hub]
+role = "broker"
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_env = "MCPHUB_TOKEN"
+"#;
+        let parsed = Nex0Config::from_toml_str(mixed)?;
+        assert_eq!(parsed.mcp.access_mode, McpAccessMode::LocalIndividual);
+        assert_eq!(parsed.mcp.servers.len(), 2);
+        assert_eq!(
+            parsed.mcp.servers["local_stdio"].role,
+            McpServerRole::Individual
+        );
+        assert_eq!(parsed.mcp.servers["local_hub"].role, McpServerRole::Broker);
+
+        // Remote HTTP MCP URL must be rejected.
+        let remote = r#"
+schema_version = 1
+
+[mcp.servers.remote_mcp]
+transport = "streamable-http"
+url = "https://mcp.example.com/mcp"
+"#;
+        assert!(Nex0Config::from_toml_str(remote).is_err());
+
+        // Non-loopback IPv4 bind/target must be rejected.
+        let lan = r#"
+schema_version = 1
+
+[mcp.servers.lan_mcp]
+transport = "streamable-http"
+url = "http://192.168.1.25:3000/mcp"
+"#;
+        assert!(Nex0Config::from_toml_str(lan).is_err());
+
+        // STDIO missing command must be rejected.
+        let bad_stdio = r#"
+schema_version = 1
+
+[mcp.servers.broken]
+transport = "stdio"
+"#;
+        assert!(Nex0Config::from_toml_str(bad_stdio).is_err());
         Ok(())
     }
 }

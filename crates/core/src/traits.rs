@@ -5,6 +5,7 @@
 use secrecy::SecretString;
 
 use crate::error::CoreError;
+use crate::mcp::McpToolGrant;
 use crate::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
 use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{
@@ -159,6 +160,37 @@ pub trait SessionStore {
 
     /// Retrieves a previously stored payload blob by its BLAKE3 hash.
     fn get_payload_blob(&self, blob_hash: &ContentHash) -> Result<Option<PayloadBlob>, CoreError>;
+
+    /// Persists or updates a workspace-scoped MCP tool authorization grant.
+    fn set_mcp_tool_grant(&self, grant: &McpToolGrant) -> Result<(), CoreError>;
+
+    /// Fetches a persisted MCP tool grant for `(workspace_root, tool_name)`, if any.
+    fn get_mcp_tool_grant(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        tool_name: &str,
+    ) -> Result<Option<McpToolGrant>, CoreError>;
+
+    /// Lists all persisted MCP tool grants for `workspace_root`.
+    fn list_mcp_tool_grants(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+    ) -> Result<Vec<McpToolGrant>, CoreError>;
+
+    /// Revokes a single persisted MCP tool grant, returning `true` if a row existed.
+    fn revoke_mcp_tool_grant(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        tool_name: &str,
+        revoked_at_ms: i64,
+    ) -> Result<bool, CoreError>;
+
+    /// Revokes every persisted MCP tool grant for `workspace_root`, returning the count removed.
+    fn revoke_all_mcp_tool_grants(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+    ) -> Result<usize, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

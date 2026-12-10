@@ -10,6 +10,7 @@ license.workspace = true
 agent-client-protocol.workspace = true
 kat0-nex0-core.workspace = true
 kat0-nex0-store.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

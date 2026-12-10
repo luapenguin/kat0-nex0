@@ -169,7 +169,7 @@ pub fn build_notification(method: &str, params: Value) -> Value {
 
 /// Builds a JSON-RPC 2.0 request object.
 #[must_use]
-pub(crate) fn build_request(id: u64, method: &str, params: Value) -> Value {
+pub fn build_request(id: u64, method: &str, params: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -340,11 +340,29 @@ impl ChildJsonRpcClient {
         limits: PayloadLimits,
         tracer: WireTracer,
     ) -> Result<Self, CoreError> {
-        let mut process =
-            ManagedProcess::spawn(program, args, Stdio::piped(), Stdio::piped(), Stdio::null())
-                .map_err(|err| {
-                    CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}"))
-                })?;
+        Self::spawn_with_env(channel, program, args, &[], limits, tracer)
+    }
+
+    /// Spawns a child process with explicit extra environment variables inside
+    /// its own Unix process group and attaches bounded NDJSON JSON-RPC pipes.
+    pub(crate) fn spawn_with_env(
+        channel: &'static str,
+        program: &str,
+        args: &[String],
+        extra_env: &[(String, String)],
+        limits: PayloadLimits,
+        tracer: WireTracer,
+    ) -> Result<Self, CoreError> {
+        let mut process = ManagedProcess::spawn_with_env(
+            program,
+            args,
+            None,
+            extra_env,
+            Stdio::piped(),
+            Stdio::piped(),
+            Stdio::null(),
+        )
+        .map_err(|err| CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}")))?;
 
         let stdin_pipe = process
             .take_stdin()

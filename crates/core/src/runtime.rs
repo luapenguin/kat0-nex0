@@ -9,6 +9,7 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::mcp::McpServerInjection;
 use crate::permissions::CanonicalWorkspaceRoot;
 use crate::session::{RuntimeId, SessionId, TurnId, TurnState};
 
@@ -222,13 +223,15 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Discovers models and capabilities dynamically from the runtime.
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>>;
 
-    /// Starts or resumes a native runtime session bound to `cwd`.
+    /// Starts or resumes a native runtime session bound to `cwd`, optionally
+    /// injecting strictly local MCP servers managed by `kat0-nex0`.
     fn start_session(
         &self,
         logical_session_id: &SessionId,
         cwd: &CanonicalWorkspaceRoot,
         model_id: &str,
         reasoning_effort: Option<&str>,
+        mcp_servers: &[McpServerInjection],
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>>;
 
     /// Executes a single turn, forwarding incremental chunks to `sink`.

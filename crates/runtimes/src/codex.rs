@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
@@ -18,6 +19,7 @@ use kat0_nex0_core::runtime::{
     RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -36,6 +38,7 @@ pub(crate) struct CodexAppServerAdapter {
     limits: PayloadLimits,
     tracer: WireTracer,
     client: Arc<Mutex<Option<ChildJsonRpcClient>>>,
+    injected_mcp_key: Arc<Mutex<Option<String>>>,
     cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
 }
@@ -55,6 +58,7 @@ impl CodexAppServerAdapter {
             limits,
             tracer,
             client: Arc::new(Mutex::new(None)),
+            injected_mcp_key: Arc::new(Mutex::new(None)),
             cancel_stdin: Arc::new(Mutex::new(None)),
             active_turn_id: Arc::new(Mutex::new(None)),
         }
@@ -63,12 +67,29 @@ impl CodexAppServerAdapter {
     async fn ensure_initialized<'a>(
         &'a self,
         guard: &'a mut Option<ChildJsonRpcClient>,
+        mcp_servers: &[McpServerInjection],
     ) -> Result<&'a mut ChildJsonRpcClient, CoreError> {
+        let desired_key = mcp_injection_fingerprint(mcp_servers);
+        let should_respawn = if guard.is_some() {
+            let current_key = self.injected_mcp_key.lock().await;
+            !mcp_servers.is_empty() && current_key.as_deref() != Some(desired_key.as_str())
+        } else {
+            false
+        };
+
+        if should_respawn && let Some(mut old) = guard.take() {
+            let _ = old.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+        }
+
         if guard.is_none() {
-            let mut spawned = ChildJsonRpcClient::spawn(
+            let (mut args, extra_env) = build_codex_ephemeral_mcp_args(mcp_servers);
+            args.extend(self.config.args.iter().cloned());
+
+            let mut spawned = ChildJsonRpcClient::spawn_with_env(
                 "codex",
                 &self.config.command,
-                &self.config.args,
+                &args,
+                &extra_env,
                 self.limits,
                 self.tracer.clone(),
             )?;
@@ -86,6 +107,10 @@ impl CodexAppServerAdapter {
             {
                 let mut writer_slot = self.cancel_stdin.lock().await;
                 *writer_slot = Some(cancel_handle);
+            }
+            {
+                let mut key_slot = self.injected_mcp_key.lock().await;
+                *key_slot = Some(desired_key);
             }
             *guard = Some(spawned);
         }
@@ -124,7 +149,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         Box::pin(async move {
             let version = self.binary_version().await?;
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard).await?;
+            let client = self.ensure_initialized(&mut guard, &[]).await?;
             let result = client
                 .send_request("model/list", json!({}), CODEX_RPC_TIMEOUT, |_, _| {})
                 .await?;
@@ -139,7 +164,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     load_session: true,
                     resume_session: true,
                     reasoning_options: has_reasoning,
-                    mcp_injection: false,
+                    mcp_injection: true,
                 },
                 models,
                 discovered_at_ms: now_epoch_ms(),
@@ -153,13 +178,15 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         cwd: &CanonicalWorkspaceRoot,
         model_id: &str,
         reasoning_effort: Option<&str>,
+        mcp_servers: &[McpServerInjection],
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
         let cwd_str = cwd.as_str().to_owned();
         let model = model_id.to_owned();
         let effort = reasoning_effort.map(str::to_owned);
+        let injected = mcp_servers.to_vec();
         Box::pin(async move {
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard).await?;
+            let client = self.ensure_initialized(&mut guard, &injected).await?;
 
             let mut params = json!({
                 "cwd": cwd_str,
@@ -199,7 +226,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
     ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
         Box::pin(async move {
             let mut guard = self.client.lock().await;
-            let client = self.ensure_initialized(&mut guard).await?;
+            let client = self.ensure_initialized(&mut guard, &[]).await?;
 
             let effective_prompt = input.effective_prompt();
             let mut params = json!({
@@ -491,4 +518,101 @@ fn now_epoch_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+fn sanitize_codex_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn mcp_injection_fingerprint(mcp_servers: &[McpServerInjection]) -> String {
+    let mut parts = Vec::with_capacity(mcp_servers.len());
+    for inj in mcp_servers {
+        match inj {
+            McpServerInjection::LoopbackHttp { name, url, .. } => {
+                parts.push(format!("http:{name}:{url}"));
+            }
+            McpServerInjection::Stdio {
+                name,
+                command,
+                args,
+                ..
+            } => {
+                parts.push(format!("stdio:{name}:{command}:{}", args.join(",")));
+            }
+        }
+    }
+    parts.join("|")
+}
+
+/// Builds ephemeral `codex -c mcp_servers.<name>.*` arguments and session-only
+/// environment variables without ever touching `~/.codex/config.toml` or
+/// forwarding upstream MCP credentials.
+fn build_codex_ephemeral_mcp_args(
+    mcp_servers: &[McpServerInjection],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args = Vec::new();
+    let mut extra_env = Vec::new();
+
+    for (idx, server) in mcp_servers.iter().enumerate() {
+        let key = sanitize_codex_key(server.name());
+        match server {
+            McpServerInjection::LoopbackHttp {
+                url,
+                ephemeral_session_token,
+                ..
+            } => {
+                let encoded_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_owned());
+                args.push("-c".to_owned());
+                args.push(format!("mcp_servers.{key}.url={encoded_url}"));
+
+                if let Some(tok) = ephemeral_session_token {
+                    let env_name = if idx == 0 {
+                        "KAT0_NEX0_MCP_SESSION_TOKEN".to_owned()
+                    } else {
+                        format!("KAT0_NEX0_MCP_SESSION_TOKEN_{idx}")
+                    };
+                    args.push("-c".to_owned());
+                    args.push(format!(
+                        "mcp_servers.{key}.bearer_token_env_var=\"{env_name}\""
+                    ));
+                    extra_env.push((env_name, tok.expose_secret().to_owned()));
+                }
+            }
+            McpServerInjection::Stdio {
+                command,
+                args: srv_args,
+                env,
+                ..
+            } => {
+                let encoded_cmd =
+                    serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_owned());
+                args.push("-c".to_owned());
+                args.push(format!("mcp_servers.{key}.command={encoded_cmd}"));
+
+                if !srv_args.is_empty() {
+                    let encoded_args =
+                        serde_json::to_string(srv_args).unwrap_or_else(|_| "[]".to_owned());
+                    args.push("-c".to_owned());
+                    args.push(format!("mcp_servers.{key}.args={encoded_args}"));
+                }
+
+                for (k, v) in env {
+                    let encoded_val =
+                        serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_owned());
+                    args.push("-c".to_owned());
+                    args.push(format!("mcp_servers.{key}.env.{k}={encoded_val}"));
+                }
+            }
+        }
+    }
+
+    (args, extra_env)
 }

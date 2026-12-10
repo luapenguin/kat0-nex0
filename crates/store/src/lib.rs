@@ -22,7 +22,8 @@ use sqlite::SqliteStore;
 
 #[cfg(test)]
 mod tests {
-    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+    use kat0_nex0_core::mcp::McpToolGrant;
+    use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
     use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
     use kat0_nex0_core::session::{
         Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId, TaskItem,
@@ -397,6 +398,64 @@ mod tests {
             )
             .await?;
         assert_eq!(store.list_runtime_sessions(session_id).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_grants_persist_update_and_revoke_independently_of_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let db_path = dir.path().join("grants.db");
+        let store = AsyncSqliteStore::open(&db_path).await?;
+        let ws = CanonicalWorkspaceRoot::new("/workspace/project-a")?;
+
+        let grant = McpToolGrant {
+            workspace_root: ws.clone(),
+            tool_name: "local_echo".to_owned(),
+            decision: PermissionDecision::Allow,
+            updated_at_ms: 1000,
+        };
+        store.set_mcp_tool_grant(grant.clone()).await?;
+        assert_eq!(
+            store
+                .get_mcp_tool_grant(ws.clone(), "local_echo".to_owned())
+                .await?,
+            Some(grant)
+        );
+        assert_eq!(store.list_mcp_tool_grants(ws.clone()).await?.len(), 1);
+
+        // Revoking a single grant leaves no entry.
+        assert!(
+            store
+                .revoke_mcp_tool_grant(ws.clone(), "local_echo".to_owned(), 2000)
+                .await?
+        );
+        assert!(
+            store
+                .get_mcp_tool_grant(ws.clone(), "local_echo".to_owned())
+                .await?
+                .is_none()
+        );
+
+        // Bulk revocation clears all grants for the workspace.
+        store
+            .set_mcp_tool_grant(McpToolGrant {
+                workspace_root: ws.clone(),
+                tool_name: "tool_a".to_owned(),
+                decision: PermissionDecision::Allow,
+                updated_at_ms: 2100,
+            })
+            .await?;
+        store
+            .set_mcp_tool_grant(McpToolGrant {
+                workspace_root: ws.clone(),
+                tool_name: "tool_b".to_owned(),
+                decision: PermissionDecision::Deny,
+                updated_at_ms: 2200,
+            })
+            .await?;
+        assert_eq!(store.revoke_all_mcp_tool_grants(ws.clone(), 2300).await?, 2);
+        assert!(store.list_mcp_tool_grants(ws).await?.is_empty());
         Ok(())
     }
 }

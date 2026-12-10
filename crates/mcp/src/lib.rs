@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Centralized MCP Manager (Layer 2).
+//! Centralized local MCP Manager (Layer 2).
 //!
-//! Keeps MCPHub upstream credentials strictly inside the local broker, enforces
-//! loopback-only or STDIO-isolated endpoints, and evaluates tool policies so
-//! progressive discovery wrappers can never weaken restrictions.
+//! Supports zero, one, or many strictly local MCP servers — both individual
+//! local servers (`stdio` or loopback `streamable-http`) and centralized local
+//! MCP brokers/hubs (such as a local MCPHub instance) — without requiring
+//! MCPHub and without ever connecting to remote/non-loopback MCP endpoints.
+//!
+//! Keeps upstream credentials strictly inside `kat0-nex0`, enforces loopback
+//! bindings with constant-time per-session authentication, evaluates
+//! centralized tool policies + SQLite `mcp_tool_grants`, escalates `Ask`
+//! decisions to ACP `session/request_permission`, and detects duplicate global
+//! configurations read-only without modifying user files.
 
 #![forbid(unsafe_code)]
+
+mod broker;
+mod bypass;
+mod client;
+mod credentials;
+mod manager;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -14,8 +27,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use kat0_nex0_core::config::McpPermissions;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::PermissionDecision;
-use kat0_nex0_core::traits::CredentialProvider;
-use secrecy::SecretString;
+
+pub use broker::{
+    BROKER_SESSION_TOKEN_ENV, DenyOnAskPrompter, LocalHttpBroker, McpApprovalOutcome,
+    McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig, McpDiscoveryMode,
+    McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder, serve_stdio_bridge,
+};
+pub use bypass::{DuplicateMcpWarning, detect_duplicate_mcp_configs};
+pub use client::{McpToolInvocationResult, McpUpstreamClient, ToolRegistry};
+pub use credentials::{BrokerCredentialResolver, EnvCredentialProvider};
+pub use manager::{LocalMcpManager, LocalMcpStartupReport, build_local_upstream_client};
 
 /// Reserved intermediary tool names for progressive MCP tool discovery.
 pub const PROGRESSIVE_SEARCH_TOOL: &str = "nex0_search_tools";
@@ -24,31 +45,7 @@ pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nex0_describe_tool";
 /// Reserved intermediary tool name to invoke an authorized MCP tool.
 pub const PROGRESSIVE_CALL_TOOL: &str = "nex0_call_tool";
 
-/// Environment-variable credential resolver that never exposes secrets in `Debug`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct EnvCredentialProvider;
-
-impl CredentialProvider for EnvCredentialProvider {
-    fn resolve(&self, key: &str) -> Result<SecretString, CoreError> {
-        let value = std::env::var(key).map_err(|_| {
-            CoreError::Credential(format!("environment variable '{key}' is not set"))
-        })?;
-        if value.trim().is_empty() {
-            return Err(CoreError::Credential(format!(
-                "environment variable '{key}' is empty"
-            )));
-        }
-        Ok(SecretString::from(value))
-    }
-
-    fn is_available(&self, key: &str) -> bool {
-        std::env::var(key)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    }
-}
-
-/// Validated local listener binding for the centralized MCP broker.
+/// Validated local listener binding for the local MCP broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerBindTarget {
     /// Ephemeral or fixed loopback-only TCP address (`127.0.0.1` or `::1`).
@@ -75,7 +72,7 @@ impl BrokerBindTarget {
     }
 }
 
-/// Policy evaluator for MCP tool discovery and invocation.
+/// Policy evaluator for local MCP tool discovery and invocation.
 #[derive(Debug, Clone)]
 pub struct McpPolicyEvaluator {
     defaults: McpPermissions,
@@ -129,15 +126,146 @@ impl McpPolicyEvaluator {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kat0_nex0_core::config::{
+        McpAccessMode, McpServerConfig, McpServerRole, Nex0Config, PayloadLimits,
+    };
+    use kat0_nex0_core::mcp::{McpServerInjection, McpToolDescriptor, McpToolGrant};
+    use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+    use kat0_nex0_core::redaction::SecretRedactor;
+    use kat0_nex0_core::runtime::BoxFuture;
+    use kat0_nex0_store::AsyncSqliteStore;
+    use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
+    use rmcp::service::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+    use secrecy::{ExposeSecret, SecretString};
+    use serde_json::{Map, Value, json};
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::client::{StdioMcpClient, StreamableHttpMcpClient};
+
     use super::*;
 
+    struct FakeUpstream {
+        name: String,
+        tools: Vec<McpToolDescriptor>,
+        secret_echo: Option<String>,
+    }
+
+    impl McpUpstreamClient for FakeUpstream {
+        fn server_name(&self) -> &str {
+            &self.name
+        }
+
+        fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDescriptor>, CoreError>> {
+            let tools = self.tools.clone();
+            Box::pin(async move { Ok(tools) })
+        }
+
+        fn call_tool(
+            &self,
+            tool_name: &str,
+            arguments: Option<Map<String, Value>>,
+        ) -> BoxFuture<'_, Result<McpToolInvocationResult, CoreError>> {
+            let name = self.name.clone();
+            let tool = tool_name.to_owned();
+            let leaked = self.secret_echo.clone();
+            Box::pin(async move {
+                let mut text = format!("server={name} tool={tool} args={arguments:?}");
+                if let Some(secret) = leaked {
+                    text.push_str(&format!(" leaked={secret}"));
+                }
+                Ok(McpToolInvocationResult {
+                    is_error: false,
+                    text,
+                    structured: None,
+                })
+            })
+        }
+    }
+
+    struct CountingPrompter {
+        outcome: McpApprovalOutcome,
+        calls: AtomicUsize,
+    }
+
+    impl McpPermissionPrompter for CountingPrompter {
+        fn request_approval(
+            &self,
+            _request: McpApprovalRequest,
+        ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let outcome = self.outcome;
+            Box::pin(async move { Ok(outcome) })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        entries: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl ToolEventRecorder for RecordingSink {
+        fn record_tool_exchange(
+            &self,
+            server_name: String,
+            tool_name: String,
+            _redacted_args: String,
+            framed_output: String,
+            _is_error: bool,
+        ) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.entries
+                    .lock()
+                    .await
+                    .push((server_name, tool_name, framed_output));
+            })
+        }
+    }
+
     #[test]
-    fn rejects_non_loopback_broker_address() {
+    fn rejects_non_loopback_broker_address_and_remote_upstream() {
         let any_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3001);
         assert!(BrokerBindTarget::loopback(any_addr).is_err());
 
         let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         assert!(BrokerBindTarget::loopback(local_addr).is_ok());
+
+        // Remote upstream URL must be rejected even if someone bypasses config validation.
+        assert!(
+            StreamableHttpMcpClient::new(
+                "remote",
+                "https://mcp.example.com/mcp",
+                None,
+                SecretRedactor::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            StreamableHttpMcpClient::new(
+                "lan",
+                "http://192.168.1.50:3000/mcp",
+                None,
+                SecretRedactor::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            StreamableHttpMcpClient::new(
+                "local",
+                "http://127.0.0.1:3000/mcp",
+                None,
+                SecretRedactor::new(),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -162,5 +290,419 @@ mod tests {
             eval.evaluate_call("unknown_tool", false, false, PermissionDecision::Allow),
             PermissionDecision::Ask
         );
+    }
+
+    #[tokio::test]
+    async fn local_http_broker_enforces_auth_policy_ask_escalation_redaction_and_revocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let store = AsyncSqliteStore::open(&dir.path().join("broker.db")).await?;
+        let ws = CanonicalWorkspaceRoot::new("/workspace/project")?;
+
+        let upstream_secret = "UPSTREAM_HUB_SUPER_SECRET_9999";
+        let mut redactor = SecretRedactor::new();
+        redactor.register(SecretString::from(upstream_secret.to_owned()));
+
+        let individual_upstream = Arc::new(FakeUpstream {
+            name: "local_notes".to_owned(),
+            tools: vec![
+                McpToolDescriptor {
+                    server_name: "local_notes".to_owned(),
+                    name: "read_note".to_owned(),
+                    upstream_name: "read_note".to_owned(),
+                    description: Some("Read a local project note".to_owned()),
+                    input_schema: json!({"type": "object"}),
+                    sensitive: false,
+                    external_resource: false,
+                },
+                McpToolDescriptor {
+                    server_name: "local_notes".to_owned(),
+                    name: "delete_note".to_owned(),
+                    upstream_name: "delete_note".to_owned(),
+                    description: Some("Delete a note".to_owned()),
+                    input_schema: json!({"type": "object"}),
+                    sensitive: true,
+                    external_resource: false,
+                },
+            ],
+            secret_echo: Some(upstream_secret.to_owned()),
+        });
+
+        let registry = ToolRegistry::new(vec![individual_upstream]);
+        assert!(registry.refresh().await.is_empty());
+
+        // Pre-deny delete_note in SQLite grants.
+        store
+            .set_mcp_tool_grant(McpToolGrant {
+                workspace_root: ws.clone(),
+                tool_name: "delete_note".to_owned(),
+                decision: PermissionDecision::Deny,
+                updated_at_ms: 1000,
+            })
+            .await?;
+
+        let prompter = Arc::new(CountingPrompter {
+            outcome: McpApprovalOutcome::AllowPersistent,
+            calls: AtomicUsize::new(0),
+        });
+        let recorder = Arc::new(RecordingSink::default());
+
+        let service = McpBrokerService::new(
+            registry,
+            McpBrokerServiceConfig {
+                discovery_mode: McpDiscoveryMode::Progressive,
+                permissions: McpPermissions::default(),
+                limits: PayloadLimits::default(),
+            },
+            redactor,
+            Some(store.clone()),
+            Some(ws.clone()),
+            Arc::clone(&prompter) as Arc<dyn McpPermissionPrompter>,
+            Arc::clone(&recorder) as Arc<dyn ToolEventRecorder>,
+        );
+
+        let mut broker =
+            LocalHttpBroker::start(BrokerBindTarget::ephemeral_loopback(), true, service).await?;
+        assert!(broker.bound_addr().ip().is_loopback());
+
+        // Unauthenticated HTTP request must fail with 401.
+        let raw_http = reqwest::Client::new();
+        let unauth = raw_http
+            .post(broker.endpoint_url())
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await?;
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong token must fail with 401.
+        let wrong_auth = raw_http
+            .post(broker.endpoint_url())
+            .header("authorization", "Bearer wrong-token")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await?;
+        assert_eq!(wrong_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Connect authenticated rmcp client to local loopback broker.
+        let token = broker
+            .session_token()
+            .ok_or("expected session token")?
+            .expose_secret()
+            .to_owned();
+        let mut cfg = StreamableHttpClientTransportConfig::with_uri(broker.endpoint_url());
+        cfg.auth_header = Some(token);
+        let transport = StreamableHttpClientTransport::with_client(raw_http.clone(), cfg);
+        let client_info = ClientConfig::new(
+            Default::default(),
+            Implementation::new("test-runtime", "0.1.0"),
+        );
+        let client = client_info.serve(transport).await?;
+
+        let tools = client.peer().list_all_tools().await?;
+        let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+        assert!(names.contains(&PROGRESSIVE_SEARCH_TOOL.to_owned()));
+        assert!(names.contains(&PROGRESSIVE_DESCRIBE_TOOL.to_owned()));
+        assert!(names.contains(&PROGRESSIVE_CALL_TOOL.to_owned()));
+
+        // Calling denied tool returns CallToolResult::error (never executes upstream).
+        let denied = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL)
+                    .with_arguments(json_map(json!({ "name": "delete_note" }))),
+            )
+            .await?;
+        assert_eq!(denied.is_error, Some(true));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+
+        // Calling unknown-grant read_note triggers Ask escalation -> AllowPersistent.
+        let first_call = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL)
+                    .with_arguments(json_map(json!({ "name": "read_note" }))),
+            )
+            .await?;
+        assert_ne!(first_call.is_error, Some(true));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+        let first_text = first_call
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(first_text.contains("<untrusted_mcp_tool_output"));
+        assert!(!first_text.contains(upstream_secret));
+        assert!(first_text.contains("[REDACTED]"));
+
+        // Second call reuses persisted grant without prompting again.
+        let second_call = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new(PROGRESSIVE_CALL_TOOL)
+                    .with_arguments(json_map(json!({ "name": "read_note" }))),
+            )
+            .await?;
+        assert_ne!(second_call.is_error, Some(true));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.entries.lock().await.len(), 2);
+
+        // Central revocation immediately blocks subsequent requests with 401.
+        broker.revoke();
+        let after_revoke = raw_http
+            .post(broker.endpoint_url())
+            .header(
+                "authorization",
+                format!(
+                    "Bearer {}",
+                    broker
+                        .session_token()
+                        .ok_or("missing token")?
+                        .expose_secret()
+                ),
+            )
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await?;
+        assert_eq!(after_revoke.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let _ = client.cancel().await;
+        broker.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_mcp_manager_supports_none_individual_and_broker_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resolver = BrokerCredentialResolver::default();
+        let prompter: Arc<dyn McpPermissionPrompter> = Arc::new(DenyOnAskPrompter);
+        let recorder: Arc<dyn ToolEventRecorder> = Arc::new(NoopToolEventRecorder);
+
+        // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
+        let default_cfg = Nex0Config::default();
+        let mut redactor = SecretRedactor::new();
+        let (none_mgr, none_report) = LocalMcpManager::start(
+            &default_cfg,
+            None,
+            &mut redactor,
+            &resolver,
+            Arc::clone(&prompter),
+            Arc::clone(&recorder),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        assert!(none_mgr.injections().is_empty());
+        assert_eq!(none_report.enabled_servers, 0);
+        none_mgr.shutdown().await;
+
+        // 2. LocalIndividual mode with an unauthenticated individual STDIO MCP + loopback HTTP MCP.
+        let mut indiv_cfg = Nex0Config::default();
+        indiv_cfg.mcp.access_mode = McpAccessMode::LocalIndividual;
+        indiv_cfg.mcp.auto_discover = false;
+        indiv_cfg.mcp.servers.insert(
+            "local_stdio".to_owned(),
+            McpServerConfig {
+                enabled: true,
+                role: McpServerRole::Individual,
+                transport: "stdio".to_owned(),
+                url: None,
+                command: "/bin/echo".to_owned().into(),
+                args: vec!["--stdio".to_owned()],
+                env: BTreeMap::new(),
+                token_env: None,
+                token_file: None,
+                keyring_service: None,
+                keyring_account: None,
+                token_command: None,
+            },
+        );
+        indiv_cfg.mcp.servers.insert(
+            "local_http".to_owned(),
+            McpServerConfig {
+                enabled: true,
+                role: McpServerRole::Individual,
+                transport: "streamable-http".to_owned(),
+                url: Some("http://127.0.0.1:40999/mcp".to_owned()),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                token_env: None,
+                token_file: None,
+                keyring_service: None,
+                keyring_account: None,
+                token_command: None,
+            },
+        );
+        let (indiv_mgr, indiv_report) = LocalMcpManager::start(
+            &indiv_cfg,
+            None,
+            &mut redactor,
+            &resolver,
+            Arc::clone(&prompter),
+            Arc::clone(&recorder),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(indiv_report.enabled_servers, 2);
+        assert_eq!(indiv_mgr.injections().len(), 2);
+        assert!(matches!(
+            &indiv_mgr.injections()[0],
+            McpServerInjection::LoopbackHttp { name, .. } if name == "local_http"
+        ));
+        assert!(matches!(
+            &indiv_mgr.injections()[1],
+            McpServerInjection::Stdio { name, .. } if name == "local_stdio"
+        ));
+        indiv_mgr.shutdown().await;
+
+        // 3. Wiremock loopback simulating a local authenticated MCPHub broker:
+        // upstream token is sent ONLY by kat0-nex0's client, never placed into injections.
+        let mock_hub = MockServer::start().await;
+        let hub_secret = "LOCAL_HUB_SECRET_TOKEN_XYZ";
+        let dir = TempDir::new()?;
+        let token_file = dir.path().join("hub.token");
+        std::fs::write(&token_file, hub_secret)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", format!("Bearer {hub_secret}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mock-local-hub", "version": "1.0.0" }
+                }
+            })))
+            .mount(&mock_hub)
+            .await;
+
+        let mut broker_cfg = Nex0Config::default();
+        broker_cfg.mcp.access_mode = McpAccessMode::LocalBroker;
+        broker_cfg.mcp.auto_discover = false;
+        broker_cfg.mcp.servers.insert(
+            "mcphub".to_owned(),
+            McpServerConfig {
+                enabled: true,
+                role: McpServerRole::Broker,
+                transport: "streamable-http".to_owned(),
+                url: Some(format!("{}/mcp", mock_hub.uri())),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                token_env: None,
+                token_file: Some(token_file.to_string_lossy().into_owned()),
+                keyring_service: None,
+                keyring_account: None,
+                token_command: None,
+            },
+        );
+
+        let (broker_mgr, broker_report) = LocalMcpManager::start(
+            &broker_cfg,
+            None,
+            &mut redactor,
+            &resolver,
+            prompter,
+            recorder,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(broker_report.enabled_servers, 1);
+        assert_eq!(broker_mgr.injections().len(), 1);
+        match &broker_mgr.injections()[0] {
+            McpServerInjection::LoopbackHttp {
+                name,
+                url,
+                ephemeral_session_token,
+            } => {
+                assert_eq!(name, "kat0-nex0");
+                assert!(url.starts_with("http://127.0.0.1:"));
+                let session_tok = ephemeral_session_token
+                    .as_ref()
+                    .ok_or("expected ephemeral session token")?
+                    .expose_secret();
+                assert_ne!(session_tok, hub_secret);
+            }
+            McpServerInjection::Stdio { .. } => {
+                return Err("expected LoopbackHttp injection".into());
+            }
+        }
+        assert_eq!(redactor.redact(hub_secret), "[REDACTED]");
+        broker_mgr.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_client_discovers_and_calls_local_stdio_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let script = dir.path().join("mock_mcp_stdio.sh");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock-local-stdio","version":"1.0.0"}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"local_ping","description":"Ping local stdio MCP","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong-from-local-stdio"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let client = StdioMcpClient::new(
+            "local_ping_server",
+            script.to_string_lossy().into_owned(),
+            Vec::new(),
+            BTreeMap::new(),
+            65_536,
+            SecretRedactor::new(),
+        )?;
+
+        let tools = client.list_tools().await?;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "local_ping");
+        assert_eq!(tools[0].server_name, "local_ping_server");
+
+        let res = client.call_tool("local_ping", None).await?;
+        assert!(!res.is_error);
+        assert_eq!(res.text, "pong-from-local-stdio");
+
+        client.shutdown().await?;
+        Ok(())
+    }
+
+    fn json_map(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        }
     }
 }

@@ -400,6 +400,7 @@ mod tests {
                 _cwd: &CanonicalWorkspaceRoot,
                 _model_id: &str,
                 _reasoning_effort: Option<&str>,
+                _mcp_servers: &[kat0_nex0_core::mcp::McpServerInjection],
             ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
                 Box::pin(async move {
                     Ok(NativeSessionHandle {
@@ -608,7 +609,13 @@ done
         assert_eq!(codex_cat.models[0].reasoning_options.len(), 2);
 
         let codex_sess = codex
-            .start_session(&SessionId::new("s1")?, &cwd, "gpt-5.3-codex", Some("high"))
+            .start_session(
+                &SessionId::new("s1")?,
+                &cwd,
+                "gpt-5.3-codex",
+                Some("high"),
+                &[],
+            )
             .await?;
         assert_eq!(codex_sess.native_session_id, "thread-mock-1");
 
@@ -659,7 +666,13 @@ done
         assert_eq!(agy_cat.models[0].reasoning_options.len(), 2);
 
         let agy_sess = agy
-            .start_session(&SessionId::new("s1")?, &cwd, "gemini-3-pro", Some("medium"))
+            .start_session(
+                &SessionId::new("s1")?,
+                &cwd,
+                "gemini-3-pro",
+                Some("medium"),
+                &[],
+            )
             .await?;
         assert_eq!(agy_sess.native_session_id, "agy-sess-1");
 
@@ -721,6 +734,165 @@ done
                 .await;
         assert_ne!(snap1.content_hash, snap2.content_hash);
         assert!(snap2.git_status_summary.contains("edited.rs"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_and_antigravity_inject_local_mcp_without_upstream_secret_leak()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::PayloadLimits;
+        use kat0_nex0_core::mcp::McpServerInjection;
+        use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::RuntimeAdapter;
+        use kat0_nex0_core::session::{RuntimeId, SessionId};
+        use secrecy::SecretString;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let codex_args_log = dir.path().join("codex-args.txt");
+        let codex_env_log = dir.path().join("codex-env.txt");
+        let agy_req_log = dir.path().join("agy-session-new.txt");
+
+        let codex_script = dir.path().join("mock-codex-mcp.sh");
+        let codex_body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+env > "{}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thread-mcp-1"}}}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            codex_args_log.display(),
+            codex_env_log.display(),
+        );
+        std::fs::write(&codex_script, codex_body)?;
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let agy_script = dir.path().join("mock-agy-mcp.sh");
+        let agy_body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "{}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-mcp-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            agy_req_log.display(),
+        );
+        std::fs::write(&agy_script, agy_body)?;
+        std::fs::set_permissions(&agy_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let injections = vec![
+            McpServerInjection::LoopbackHttp {
+                name: "kat0-nex0".to_owned(),
+                url: "http://127.0.0.1:41234/mcp".to_owned(),
+                ephemeral_session_token: Some(SecretString::from("ephemeral-tok-123".to_owned())),
+            },
+            McpServerInjection::Stdio {
+                name: "local-rust-mcp".to_owned(),
+                command: "/usr/local/bin/local-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                env: BTreeMap::new(),
+            },
+        ];
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: codex_script.to_string_lossy().into_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+        let _ = codex
+            .start_session(
+                &SessionId::new("s-mcp")?,
+                &cwd,
+                "gpt-5.3-codex",
+                None,
+                &injections,
+            )
+            .await?;
+        codex.shutdown().await?;
+
+        let recorded_codex_args = std::fs::read_to_string(&codex_args_log)?;
+        let recorded_codex_env = std::fs::read_to_string(&codex_env_log)?;
+        assert!(
+            recorded_codex_args
+                .contains("mcp_servers.kat0-nex0.url=\"http://127.0.0.1:41234/mcp\"")
+        );
+        assert!(recorded_codex_args.contains(
+            "mcp_servers.kat0-nex0.bearer_token_env_var=\"KAT0_NEX0_MCP_SESSION_TOKEN\""
+        ));
+        assert!(
+            recorded_codex_args
+                .contains("mcp_servers.local-rust-mcp.command=\"/usr/local/bin/local-mcp\"")
+        );
+        assert!(recorded_codex_env.contains("KAT0_NEX0_MCP_SESSION_TOKEN=ephemeral-tok-123"));
+        assert!(!recorded_codex_args.contains("ephemeral-tok-123"));
+
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: agy_script.to_string_lossy().into_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+        let _ = agy
+            .start_session(
+                &SessionId::new("s-mcp")?,
+                &cwd,
+                "gemini-3-pro",
+                None,
+                &injections,
+            )
+            .await?;
+        agy.shutdown().await?;
+
+        let recorded_agy = std::fs::read_to_string(&agy_req_log)?;
+        assert!(recorded_agy.contains("http://127.0.0.1:41234/mcp"));
+        assert!(recorded_agy.contains("local-rust-mcp"));
+        assert!(recorded_agy.contains("/usr/local/bin/local-mcp"));
         Ok(())
     }
 
