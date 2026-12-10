@@ -1,0 +1,17 @@
+[package]
+name = "kat0-nex0-runtimes"
+description = "Native Runtime Manager: safe subprocess probing, version discovery, and Unix process-group isolation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kat0-nex0-core.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

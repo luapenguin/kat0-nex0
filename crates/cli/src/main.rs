@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `kat0-nex0` CLI binary and ACP entry point (Layer 3 adapter).
+
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use directories::BaseDirs;
+use kat0_nex0_context::{HandoffBuilder, NoopCompressor};
+use kat0_nex0_core::config::Nex0Config;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nex0_core::session::TokenBudget;
+use kat0_nex0_core::traits::{CredentialProvider, SessionStore};
+use kat0_nex0_mcp::{BrokerBindTarget, EnvCredentialProvider};
+use kat0_nex0_runtimes::probe_configured_runtimes;
+use kat0_nex0_store::SqliteStore;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "kat0-nex0",
+    version,
+    about = "Session-centric multi-agent orchestrator for Zed and ACP clients"
+)]
+struct Cli {
+    /// Optional explicit path to nex0.toml (defaults to ~/.config/nex0/nex0.toml).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/nex0/nex0.db).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Validate configuration, local SQLite WAL/FTS5 store, MCPHub readiness, and native runtimes.
+    Doctor,
+    /// Start the Agent Client Protocol (ACP) stdio server for Zed and compatible clients.
+    Acp,
+    /// Inspect configured external runtimes.
+    Agents {
+        #[command(subcommand)]
+        action: AgentsAction,
+    },
+    /// Inspect discovered models across runtimes.
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
+    },
+    /// Inspect persisted logical sessions.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Manage explicit workspace trust authorizations.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentsAction {
+    /// List configured runtimes from nex0.toml.
+    List,
+    /// Probe enabled runtimes in parallel for binary availability and versions.
+    Discover,
+    /// Show detailed status of configured runtimes.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsAction {
+    /// List discovered models (requires PoC ACP/App Server adapters).
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    /// List stored logical sessions.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceAction {
+    /// List persisted workspace trust records.
+    List,
+    /// Grant persistent trust to a canonical project directory.
+    Trust {
+        /// Path to the workspace directory to authorize.
+        path: PathBuf,
+    },
+    /// Revoke persisted trust for a project directory.
+    Revoke {
+        /// Path to the workspace directory to revoke.
+        path: PathBuf,
+    },
+}
+
+struct AppPaths {
+    config_path: PathBuf,
+    db_path: PathBuf,
+}
+
+fn resolve_paths(cli: &Cli) -> Result<AppPaths, CoreError> {
+    let base = BaseDirs::new()
+        .ok_or_else(|| CoreError::InvalidPath("could not resolve user base directories".into()))?;
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| base.config_dir().join("nex0").join("nex0.toml"));
+    let db_path = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| base.data_local_dir().join("nex0").join("nex0.db"));
+    Ok(AppPaths {
+        config_path,
+        db_path,
+    })
+}
+
+fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
+    if !path.exists() {
+        let cfg = Nex0Config::default();
+        cfg.validate()?;
+        return Ok((cfg, false));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        CoreError::InvalidConfig(format!("failed to read '{}': {err}", path.display()))
+    })?;
+    let cfg = Nex0Config::from_toml_str(&raw)?;
+    Ok((cfg, true))
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn canonicalize_workspace(path: &Path) -> Result<CanonicalWorkspaceRoot, CoreError> {
+    let canonical = std::fs::canonicalize(path).map_err(|err| {
+        CoreError::InvalidPath(format!(
+            "failed to canonicalize '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "'{}' is not a directory",
+            canonical.display()
+        )));
+    }
+    let as_str = canonical
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidPath("workspace path is not valid UTF-8".into()))?;
+    CanonicalWorkspaceRoot::new(as_str)
+}
+
+async fn run_doctor(paths: &AppPaths) -> Result<bool, CoreError> {
+    println!("kat0-nex0 doctor");
+    println!("----------------");
+
+    let (config, from_file) = load_config(&paths.config_path)?;
+    if from_file {
+        println!(
+            "[ok]   config: {} (schema v{})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    } else {
+        println!(
+            "[info] config: {} not found; using validated defaults (schema v{})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    }
+
+    let store = SqliteStore::open(&paths.db_path)?;
+    let health = store.health_check()?;
+    println!(
+        "[ok]   store:  {} (journal={}, fts5={}, schema=v{})",
+        paths.db_path.display(),
+        health.journal_mode,
+        health.fts5_ready,
+        health.schema_version
+    );
+
+    let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
+    let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
+    let _baseline = NoopCompressor;
+    println!(
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({})",
+        config.context.strategy,
+        budget.max_tokens(),
+        config.context.compression.engine,
+        config.context.compression.backend
+    );
+
+    let broker_bind = BrokerBindTarget::ephemeral_loopback();
+    let creds = EnvCredentialProvider;
+    println!(
+        "[ok]   mcp:    mode=broker-only, broker={broker_bind:?}, discovery={}",
+        config.mcp.tool_discovery
+    );
+    for (name, server) in &config.mcp.servers {
+        let cred_status = match (&server.token_env, &server.token_file) {
+            (Some(env_key), _) => {
+                if creds.is_available(env_key) {
+                    format!("env:{env_key}=present")
+                } else {
+                    format!("env:{env_key}=missing")
+                }
+            }
+            (None, Some(file_path)) => {
+                if Path::new(file_path).exists() {
+                    "token_file=present".to_owned()
+                } else {
+                    "token_file=missing".to_owned()
+                }
+            }
+            (None, None) => "no-token-configured".to_owned(),
+        };
+        println!(
+            "       server '{name}': {} ({}, {cred_status})",
+            server.url, server.transport
+        );
+    }
+
+    let reports = probe_configured_runtimes(&config).await;
+    let mut any_enabled_available = false;
+    println!("[info] runtimes:");
+    for report in &reports {
+        if report.available {
+            any_enabled_available = true;
+            println!(
+                "       [ok]   {:<12} ({:?}) -> {} [{}]",
+                report.name,
+                report.runtime_type,
+                report.command,
+                report.version.as_deref().unwrap_or("unknown version")
+            );
+        } else if !report.enabled {
+            println!(
+                "       [skip] {:<12} ({:?}) -> disabled",
+                report.name, report.runtime_type
+            );
+        } else {
+            println!(
+                "       [warn] {:<12} ({:?}) -> {} ({})",
+                report.name,
+                report.runtime_type,
+                report.command,
+                report.detail.as_deref().unwrap_or("unavailable")
+            );
+        }
+    }
+
+    Ok(health.fts5_ready && any_enabled_available)
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
+    let paths = resolve_paths(&cli)?;
+    match cli.command {
+        Commands::Doctor => {
+            let healthy = run_doctor(&paths).await?;
+            if healthy {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
+            }
+        }
+        Commands::Acp => {
+            tracing::info!("ACP stdio server bootstrap requested");
+            eprintln!(
+                "kat0-nex0 acp: workspace scaffold is ready; ACP protocol bridge will be wired in the PoC phase."
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Agents { action } => {
+            let (config, _) = load_config(&paths.config_path)?;
+            match action {
+                AgentsAction::List => {
+                    for (name, cfg) in &config.agents {
+                        println!(
+                            "{name}\t{:?}\tenabled={}\t{} {}",
+                            cfg.runtime_type,
+                            cfg.enabled,
+                            cfg.command,
+                            cfg.args.join(" ")
+                        );
+                    }
+                }
+                AgentsAction::Discover | AgentsAction::Status => {
+                    let reports = probe_configured_runtimes(&config).await;
+                    for report in reports {
+                        let state = if !report.enabled {
+                            "disabled"
+                        } else if report.available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        };
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            report.name,
+                            state,
+                            report.command,
+                            report
+                                .version
+                                .or(report.detail)
+                                .unwrap_or_else(|| "-".to_owned())
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Models {
+            action: ModelsAction::List,
+        } => {
+            let (config, _) = load_config(&paths.config_path)?;
+            println!(
+                "Dynamic model discovery will query {} configured agent(s) once PoC adapters are connected.",
+                config.agents.values().filter(|a| a.enabled).count()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Session {
+            action: SessionAction::List,
+        } => {
+            let store = SqliteStore::open(&paths.db_path)?;
+            let sessions = store.list_sessions()?;
+            if sessions.is_empty() {
+                println!("No logical sessions stored yet.");
+            } else {
+                for id in sessions {
+                    println!("{id}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Workspace { action } => {
+            let store = SqliteStore::open(&paths.db_path)?;
+            match action {
+                WorkspaceAction::List => {
+                    let records = store.list_workspace_trusts()?;
+                    if records.is_empty() {
+                        println!("No trusted workspaces registered.");
+                    } else {
+                        for record in records {
+                            println!(
+                                "{}\t{}",
+                                record.scope.as_str(),
+                                record.workspace_root.as_str()
+                            );
+                        }
+                    }
+                }
+                WorkspaceAction::Trust { path } => {
+                    let root = canonicalize_workspace(&path)?;
+                    store.set_workspace_trust(&root, TrustScope::Persistent, now_epoch_ms())?;
+                    println!("Trusted workspace (persistent): {}", root.as_str());
+                }
+                WorkspaceAction::Revoke { path } => {
+                    let root = canonicalize_workspace(&path)?;
+                    let revoked = store.revoke_workspace_trust(&root, now_epoch_ms())?;
+                    if revoked {
+                        println!("Revoked workspace trust: {}", root.as_str());
+                    } else {
+                        println!("Workspace was not trusted: {}", root.as_str());
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn canonicalize_workspace_accepts_existing_dir_and_rejects_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonicalize_workspace(dir.path())?;
+        assert!(root.as_str().starts_with('/'));
+
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, b"hello")?;
+        assert!(canonicalize_workspace(&file).is_err());
+        Ok(())
+    }
+}

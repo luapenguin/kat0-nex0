@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+kat0-nex0-core = { version = "0.1.0", path = "crates/core" }
+kat0-nex0-store = { version = "0.1.0", path = "crates/store" }
+kat0-nex0-context = { version = "0.1.0", path = "crates/context" }
+kat0-nex0-mcp = { version = "0.1.0", path = "crates/mcp" }
+kat0-nex0-runtimes = { version = "0.1.0", path = "crates/runtimes" }
+
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rustix = { version = "1.1.6", features = ["process"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "process", "rt-multi-thread", "time"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

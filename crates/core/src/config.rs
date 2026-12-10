@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Strict, versioned configuration schema for `~/.config/nex0/nex0.toml`.
+//!
+//! Every configuration struct uses `#[serde(deny_unknown_fields)]` to fail fast
+//! on typos or unexpected keys.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::permissions::PermissionDecision;
+
+/// Supported `nex0.toml` schema version.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// Root configuration loaded from `~/.config/nex0/nex0.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nex0Config {
+    /// Explicit configuration schema version.
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// Core orchestrator settings.
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
+    /// Configured external runtime adapters keyed by runtime name.
+    #[serde(default = "default_agents")]
+    pub agents: BTreeMap<String, AgentConfig>,
+    /// Shared session engine settings.
+    #[serde(default)]
+    pub session: SessionConfig,
+    /// Centralized MCP manager settings.
+    #[serde(default)]
+    pub mcp: McpConfig,
+    /// Context optimization engine settings.
+    #[serde(default)]
+    pub context: ContextConfig,
+    /// Workspace trust detection settings.
+    #[serde(default)]
+    pub workspace: WorkspaceConfig,
+    /// Workspace permission policy defaults.
+    #[serde(default)]
+    pub permissions: PermissionsConfig,
+    /// Token and savings telemetry settings.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+impl Default for Nex0Config {
+    fn default() -> Self {
+        Self {
+            schema_version: SUPPORTED_SCHEMA_VERSION,
+            orchestrator: OrchestratorConfig::default(),
+            agents: default_agents(),
+            session: SessionConfig::default(),
+            mcp: McpConfig::default(),
+            context: ContextConfig::default(),
+            workspace: WorkspaceConfig::default(),
+            permissions: PermissionsConfig::default(),
+            telemetry: TelemetryConfig::default(),
+        }
+    }
+}
+
+impl Nex0Config {
+    /// Parses and validates a `nex0.toml` document.
+    pub fn from_toml_str(input: &str) -> Result<Self, CoreError> {
+        let cfg: Self =
+            toml::from_str(input).map_err(|err| CoreError::InvalidConfig(err.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates cross-field invariants on a parsed configuration.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(CoreError::InvalidConfig(format!(
+                "unsupported schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        if self.orchestrator.max_parallel_agents == 0 {
+            return Err(CoreError::InvalidConfig(
+                "orchestrator.max_parallel_agents must be >= 1".to_owned(),
+            ));
+        }
+        if self.context.max_handoff_tokens == 0 {
+            return Err(CoreError::InvalidConfig(
+                "context.max_handoff_tokens must be > 0".to_owned(),
+            ));
+        }
+        if !self.agents.contains_key(&self.orchestrator.default_agent) {
+            return Err(CoreError::InvalidConfig(format!(
+                "orchestrator.default_agent '{}' is not defined under [agents]",
+                self.orchestrator.default_agent
+            )));
+        }
+        for (name, agent) in &self.agents {
+            if agent.command.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "agents.{name}.command must not be empty"
+                )));
+            }
+        }
+        if self.mcp.allow_manual_runtime_config {
+            return Err(CoreError::InvalidConfig(
+                "mcp.allow_manual_runtime_config must remain false under broker-only policy"
+                    .to_owned(),
+            ));
+        }
+        if self.mcp.access_mode != McpAccessMode::BrokerOnly {
+            return Err(CoreError::InvalidConfig(
+                "mcp.access_mode must be 'broker-only'".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn default_schema_version() -> u32 {
+    SUPPORTED_SCHEMA_VERSION
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_agents() -> BTreeMap<String, AgentConfig> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "codex".to_owned(),
+        AgentConfig {
+            enabled: true,
+            runtime_type: RuntimeType::CodexAppServer,
+            command: "codex".to_owned(),
+            args: vec!["app-server".to_owned()],
+            discover_models: true,
+        },
+    );
+    map.insert(
+        "antigravity".to_owned(),
+        AgentConfig {
+            enabled: true,
+            runtime_type: RuntimeType::Acp,
+            command: "agy".to_owned(),
+            args: vec!["acp".to_owned(), "--process-per-session".to_owned()],
+            discover_models: true,
+        },
+    );
+    map.insert(
+        "opencode".to_owned(),
+        AgentConfig {
+            enabled: false,
+            runtime_type: RuntimeType::Acp,
+            command: "opencode".to_owned(),
+            args: vec!["acp".to_owned()],
+            discover_models: true,
+        },
+    );
+    map
+}
+
+/// Top-level orchestrator configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorConfig {
+    /// Default runtime key selected on new sessions.
+    #[serde(default = "default_agent_name")]
+    pub default_agent: String,
+    /// Upper bound on concurrent agent executions.
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel_agents: usize,
+    /// Local TTL in seconds for cached discovered model catalogs.
+    #[serde(default = "default_model_cache_ttl")]
+    pub model_cache_ttl_secs: u64,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            default_agent: default_agent_name(),
+            max_parallel_agents: default_max_parallel(),
+            model_cache_ttl_secs: default_model_cache_ttl(),
+        }
+    }
+}
+
+fn default_agent_name() -> String {
+    "codex".to_owned()
+}
+
+const fn default_max_parallel() -> usize {
+    1
+}
+
+const fn default_model_cache_ttl() -> u64 {
+    300
+}
+
+/// Supported external runtime protocol types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeType {
+    /// OpenAI Codex CLI App Server JSON-RPC protocol.
+    CodexAppServer,
+    /// Standard Agent Client Protocol (ACP) runtime.
+    Acp,
+}
+
+/// Configuration for a single external native runtime binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Whether this runtime is enabled for discovery and routing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Communication protocol adapter.
+    #[serde(rename = "type")]
+    pub runtime_type: RuntimeType,
+    /// Official executable name on `PATH` or absolute path.
+    pub command: String,
+    /// Separated command arguments (never passed through a shell).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Whether to dynamically discover models from this runtime.
+    #[serde(default = "default_true")]
+    pub discover_models: bool,
+}
+
+/// Session persistence and checkpointing settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Persistence backend (`sqlite`).
+    #[serde(default = "default_sqlite")]
+    pub backend: String,
+    /// Persist original append-only history locally.
+    #[serde(default = "default_true")]
+    pub persist_history: bool,
+    /// Enable cross-runtime context handoffs.
+    #[serde(default = "default_true")]
+    pub context_handoff: bool,
+    /// Enable conservative checkpoint tracking.
+    #[serde(default = "default_true")]
+    pub checkpoint: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_sqlite(),
+            persist_history: true,
+            context_handoff: true,
+            checkpoint: true,
+        }
+    }
+}
+
+fn default_sqlite() -> String {
+    "sqlite".to_owned()
+}
+
+/// Access mode for MCPHub connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpAccessMode {
+    /// Enforce exclusive access through kat0-nex0's centralized local broker.
+    BrokerOnly,
+}
+
+/// Centralized MCP manager configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// Enable MCP broker integration.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Automatically discover upstream tools from MCPHub.
+    #[serde(default = "default_true")]
+    pub auto_discover: bool,
+    /// Automatically inject local broker into supported runtimes.
+    #[serde(default = "default_true")]
+    pub auto_inject: bool,
+    /// Tool discovery strategy (`progressive` or `direct`).
+    #[serde(default = "default_tool_discovery")]
+    pub tool_discovery: String,
+    /// Mandatory broker-only access mode.
+    #[serde(default = "default_access_mode")]
+    pub access_mode: McpAccessMode,
+    /// Must remain `false` to prohibit manual per-agent MCPHub configuration.
+    #[serde(default)]
+    pub allow_manual_runtime_config: bool,
+    /// Local broker transport settings.
+    #[serde(default)]
+    pub broker: McpBrokerConfig,
+    /// Upstream MCP servers (for example `mcphub`).
+    #[serde(default = "default_mcp_servers")]
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_discover: true,
+            auto_inject: true,
+            tool_discovery: default_tool_discovery(),
+            access_mode: McpAccessMode::BrokerOnly,
+            allow_manual_runtime_config: false,
+            broker: McpBrokerConfig::default(),
+            servers: default_mcp_servers(),
+        }
+    }
+}
+
+fn default_tool_discovery() -> String {
+    "progressive".to_owned()
+}
+
+const fn default_access_mode() -> McpAccessMode {
+    McpAccessMode::BrokerOnly
+}
+
+fn default_mcp_servers() -> BTreeMap<String, McpServerConfig> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "mcphub".to_owned(),
+        McpServerConfig {
+            transport: "streamable-http".to_owned(),
+            url: "http://127.0.0.1:3000/mcp".to_owned(),
+            token_env: Some("MCPHUB_TOKEN".to_owned()),
+            token_file: None,
+        },
+    );
+    map
+}
+
+/// Local MCP broker listener settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpBrokerConfig {
+    /// Transport mode (`auto`, `http`, or `stdio`).
+    #[serde(default = "default_auto")]
+    pub transport: String,
+    /// Require per-session authentication on local HTTP endpoints.
+    #[serde(default = "default_true")]
+    pub require_session_auth: bool,
+}
+
+impl Default for McpBrokerConfig {
+    fn default() -> Self {
+        Self {
+            transport: default_auto(),
+            require_session_auth: true,
+        }
+    }
+}
+
+fn default_auto() -> String {
+    "auto".to_owned()
+}
+
+/// Upstream MCPHub endpoint configuration (never contains literal secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// Upstream transport (`streamable-http`).
+    pub transport: String,
+    /// Upstream MCPHub endpoint URL.
+    pub url: String,
+    /// Environment variable name holding the bearer token.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Optional path to a restricted-permission token file for GUI sessions.
+    #[serde(default)]
+    pub token_file: Option<String>,
+}
+
+/// Context Optimization Engine settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Selection strategy (`incremental`).
+    #[serde(default = "default_incremental")]
+    pub strategy: String,
+    /// Upper bound on estimated tokens per handoff package.
+    #[serde(default = "default_max_handoff_tokens")]
+    pub max_handoff_tokens: usize,
+    /// Deduplicate repeated non-critical fragments via `blake3`.
+    #[serde(default = "default_true")]
+    pub deduplicate: bool,
+    /// Local FTS5 retrieval settings.
+    #[serde(default)]
+    pub retrieval: ContextRetrievalConfig,
+    /// Local compression backend settings.
+    #[serde(default)]
+    pub compression: ContextCompressionConfig,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            strategy: default_incremental(),
+            max_handoff_tokens: default_max_handoff_tokens(),
+            deduplicate: true,
+            retrieval: ContextRetrievalConfig::default(),
+            compression: ContextCompressionConfig::default(),
+        }
+    }
+}
+
+fn default_incremental() -> String {
+    "incremental".to_owned()
+}
+
+const fn default_max_handoff_tokens() -> usize {
+    8000
+}
+
+/// Local SQLite FTS5 retrieval settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRetrievalConfig {
+    /// Enable selective FTS5 context retrieval.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Retrieval backend (`sqlite-fts5`).
+    #[serde(default = "default_fts5")]
+    pub backend: String,
+}
+
+impl Default for ContextRetrievalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: default_fts5(),
+        }
+    }
+}
+
+fn default_fts5() -> String {
+    "sqlite-fts5".to_owned()
+}
+
+/// Local LLMLingua-2 compression settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCompressionConfig {
+    /// Enable local prompt compression for eligible narrative content.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Compression engine (`llmlingua-2`).
+    #[serde(default = "default_engine")]
+    pub engine: String,
+    /// Execution locality (`local`).
+    #[serde(default = "default_local")]
+    pub execution: String,
+    /// Candidate local model identifier.
+    #[serde(default = "default_model")]
+    pub model: String,
+    /// Backend (`reference`, `ort`, `candle`, `tract`, or `noop`).
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    /// Always keep critical content verbatim.
+    #[serde(default = "default_true")]
+    pub preserve_critical_content: bool,
+    /// Fallback strategy (`uncompressed`).
+    #[serde(default = "default_fallback")]
+    pub fallback: String,
+}
+
+impl Default for ContextCompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: default_engine(),
+            execution: default_local(),
+            model: default_model(),
+            backend: default_backend(),
+            preserve_critical_content: true,
+            fallback: default_fallback(),
+        }
+    }
+}
+
+fn default_engine() -> String {
+    "llmlingua-2".to_owned()
+}
+
+fn default_local() -> String {
+    "local".to_owned()
+}
+
+fn default_model() -> String {
+    "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank".to_owned()
+}
+
+fn default_backend() -> String {
+    "reference".to_owned()
+}
+
+fn default_fallback() -> String {
+    "uncompressed".to_owned()
+}
+
+/// Workspace auto-detection and trust settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    /// Detect workspace directory from ACP `cwd`.
+    #[serde(default = "default_true")]
+    pub auto_detect: bool,
+    /// Workspace source (`acp`).
+    #[serde(default = "default_acp")]
+    pub source: String,
+    /// Reuse equivalent permissions across runtimes inside the same workspace.
+    #[serde(default = "default_true")]
+    pub inherit_permissions: bool,
+    /// Allow persistent per-project trust storage.
+    #[serde(default = "default_true")]
+    pub persist_trust: bool,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            auto_detect: true,
+            source: default_acp(),
+            inherit_permissions: true,
+            persist_trust: true,
+        }
+    }
+}
+
+fn default_acp() -> String {
+    "acp".to_owned()
+}
+
+/// Centralized workspace permission defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsConfig {
+    /// Sandbox profile (`workspace-write`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Authorization scope (`workspace`).
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    /// Approval policy (`on-escalation`).
+    #[serde(default = "default_approval")]
+    pub approval: String,
+    /// Filesystem rules.
+    #[serde(default)]
+    pub filesystem: FilesystemPermissions,
+    /// Terminal execution rules.
+    #[serde(default)]
+    pub terminal: TerminalPermissions,
+    /// Git operation rules.
+    #[serde(default)]
+    pub git: GitPermissions,
+    /// MCP tool authorization rules.
+    #[serde(default)]
+    pub mcp: McpPermissions,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            profile: default_profile(),
+            scope: default_scope(),
+            approval: default_approval(),
+            filesystem: FilesystemPermissions::default(),
+            terminal: TerminalPermissions::default(),
+            git: GitPermissions::default(),
+            mcp: McpPermissions::default(),
+        }
+    }
+}
+
+fn default_profile() -> String {
+    "workspace-write".to_owned()
+}
+
+fn default_scope() -> String {
+    "workspace".to_owned()
+}
+
+fn default_approval() -> String {
+    "on-escalation".to_owned()
+}
+
+/// Filesystem access rules inside and outside the trusted workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemPermissions {
+    /// Allow reading inside trusted workspace roots.
+    #[serde(default = "default_true")]
+    pub read: bool,
+    /// Allow writing inside trusted workspace roots.
+    #[serde(default = "default_true")]
+    pub write: bool,
+    /// Decision when accessing paths outside authorized roots.
+    #[serde(default = "default_ask")]
+    pub outside_workspace: PermissionDecision,
+}
+
+impl Default for FilesystemPermissions {
+    fn default() -> Self {
+        Self {
+            read: true,
+            write: true,
+            outside_workspace: PermissionDecision::Ask,
+        }
+    }
+}
+
+/// Terminal command categories inside the workspace sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalPermissions {
+    /// Build commands inside sandbox.
+    #[serde(default = "default_allow")]
+    pub build: PermissionDecision,
+    /// Test commands inside sandbox.
+    #[serde(default = "default_allow")]
+    pub test: PermissionDecision,
+    /// Lint commands inside sandbox.
+    #[serde(default = "default_allow")]
+    pub lint: PermissionDecision,
+    /// Destructive commands.
+    #[serde(default = "default_ask")]
+    pub destructive: PermissionDecision,
+    /// Privilege escalation (`sudo`) — denied by default.
+    #[serde(default = "default_deny")]
+    pub sudo: PermissionDecision,
+}
+
+impl Default for TerminalPermissions {
+    fn default() -> Self {
+        Self {
+            build: PermissionDecision::Allow,
+            test: PermissionDecision::Allow,
+            lint: PermissionDecision::Allow,
+            destructive: PermissionDecision::Ask,
+            sudo: PermissionDecision::Deny,
+        }
+    }
+}
+
+/// Git command permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitPermissions {
+    /// Read-only local Git queries (`status`, `diff`, `log`).
+    #[serde(default = "default_allow")]
+    pub read: PermissionDecision,
+    /// Creating commits.
+    #[serde(default = "default_ask")]
+    pub commit: PermissionDecision,
+    /// Pushing to remotes.
+    #[serde(default = "default_ask")]
+    pub push: PermissionDecision,
+}
+
+impl Default for GitPermissions {
+    fn default() -> Self {
+        Self {
+            read: PermissionDecision::Allow,
+            commit: PermissionDecision::Ask,
+            push: PermissionDecision::Ask,
+        }
+    }
+}
+
+/// MCP tool authorization defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPermissions {
+    /// Reuse explicit equivalent MCP authorizations across runtimes.
+    #[serde(default = "default_true")]
+    pub inherit: bool,
+    /// Scope of MCP authorizations (`workspace`).
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    /// Decision for tools without an explicit authorization.
+    #[serde(default = "default_ask")]
+    pub unknown_tool: PermissionDecision,
+    /// Decision for sensitive operations.
+    #[serde(default = "default_ask")]
+    pub sensitive_operation: PermissionDecision,
+    /// Decision for external resources (databases, external APIs).
+    #[serde(default = "default_ask")]
+    pub external_resource: PermissionDecision,
+}
+
+impl Default for McpPermissions {
+    fn default() -> Self {
+        Self {
+            inherit: true,
+            scope: default_scope(),
+            unknown_tool: PermissionDecision::Ask,
+            sensitive_operation: PermissionDecision::Ask,
+            external_resource: PermissionDecision::Ask,
+        }
+    }
+}
+
+const fn default_allow() -> PermissionDecision {
+    PermissionDecision::Allow
+}
+
+const fn default_ask() -> PermissionDecision {
+    PermissionDecision::Ask
+}
+
+const fn default_deny() -> PermissionDecision {
+    PermissionDecision::Deny
+}
+
+/// Telemetry settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Token tracking settings.
+    #[serde(default)]
+    pub tokens: TokenTelemetryConfig,
+}
+
+/// Token savings and usage tracking configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenTelemetryConfig {
+    /// Record estimated vs real token metrics.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Track metrics per runtime/agent.
+    #[serde(default = "default_true")]
+    pub track_per_agent: bool,
+    /// Track metrics per logical session.
+    #[serde(default = "default_true")]
+    pub track_per_session: bool,
+}
+
+impl Default for TokenTelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            track_per_agent: true,
+            track_per_session: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_and_validates() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = Nex0Config::default();
+        cfg.validate()?;
+        let serialized = toml::to_string_pretty(&cfg)?;
+        let reparsed = Nex0Config::from_toml_str(&serialized)?;
+        assert_eq!(cfg, reparsed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let bad = r#"
+schema_version = 1
+unexpected_field = true
+"#;
+        assert!(Nex0Config::from_toml_str(bad).is_err());
+    }
+
+    #[test]
+    fn rejects_manual_mcp_runtime_config() {
+        let bad = r#"
+schema_version = 1
+
+[mcp]
+allow_manual_runtime_config = true
+"#;
+        assert!(Nex0Config::from_toml_str(bad).is_err());
+    }
+}

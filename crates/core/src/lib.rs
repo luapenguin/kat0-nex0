@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure domain model, validated configuration, policies, redaction, and traits
+//! for `kat0-nex0`.
+//!
+//! This crate sits at Layer 0/1: it performs no filesystem, network, or
+//! subprocess I/O so all core invariants remain deterministic and fast to test.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod error;
+pub mod permissions;
+pub mod redaction;
+pub mod session;
+pub mod traits;

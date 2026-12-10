@@ -1,0 +1,17 @@
+[package]
+name = "kat0-nex0-core"
+description = "Pure domain types, validated configuration, policies, and traits for kat0-nex0."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

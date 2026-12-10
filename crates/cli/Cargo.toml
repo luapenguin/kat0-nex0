@@ -1,0 +1,29 @@
+[package]
+name = "kat0-nex0"
+description = "Session-centric multi-agent orchestrator CLI and ACP server for Zed and compatible clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kat0-nex0"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+directories.workspace = true
+kat0-nex0-context.workspace = true
+kat0-nex0-core.workspace = true
+kat0-nex0-mcp.workspace = true
+kat0-nex0-runtimes.workspace = true
+kat0-nex0-store.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
