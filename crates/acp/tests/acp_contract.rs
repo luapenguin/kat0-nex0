@@ -403,17 +403,23 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
         }),
     )
     .await?;
-    let chunk1 = read_json(&mut client_reader).await?;
-    assert_eq!(chunk1["method"], "session/update");
-    let text1 = chunk1["params"]["update"]["content"]["text"]
-        .as_str()
-        .ok_or("missing chunk text")?;
+    let (prompt_resp1, updates1) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(prompt_resp1["id"], 3);
+    assert_eq!(prompt_resp1["result"]["stopReason"], "end_turn");
+    assert!(updates1.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+            && u["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("[kat0-nex0] active: codex · gpt-5.3-codex"))
+    }));
+    let text1 = updates1
+        .iter()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .and_then(|u| u["params"]["update"]["content"]["text"].as_str())
+        .ok_or("missing agent_message_chunk text")?;
     assert!(text1.contains("CODEX[gpt-5.3-codex|low]"));
     assert!(!text1.contains("tok_secret_never_leak"));
     assert!(text1.contains("[REDACTED]"));
-    let prompt_resp1 = read_json(&mut client_reader).await?;
-    assert_eq!(prompt_resp1["id"], 3);
-    assert_eq!(prompt_resp1["result"]["stopReason"], "end_turn");
 
     // 4. Reject invalid config option (-32602)
     send_json(
@@ -480,14 +486,25 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
         }),
     )
     .await?;
-    let chunk2 = read_json(&mut client_reader).await?;
-    let text2 = chunk2["params"]["update"]["content"]["text"]
-        .as_str()
-        .ok_or("missing agy chunk")?;
-    assert!(text2.contains("AGY[gemini-3-pro|deep]: continue task"));
-    let prompt_resp2 = read_json(&mut client_reader).await?;
+    let (prompt_resp2, updates2) = read_until_response_id(&mut client_reader, 6).await?;
     assert_eq!(prompt_resp2["id"], 6);
     assert_eq!(prompt_resp2["result"]["stopReason"], "end_turn");
+    assert!(updates2.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+            && u["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| {
+                    t.contains(
+                        "[kat0-nex0] handoff: codex/gpt-5.3-codex → antigravity/gemini-3-pro",
+                    )
+                })
+    }));
+    let text2 = updates2
+        .iter()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .and_then(|u| u["params"]["update"]["content"]["text"].as_str())
+        .ok_or("missing agy agent_message_chunk")?;
+    assert!(text2.contains("AGY[gemini-3-pro|deep]: continue task"));
 
     // 7. session/load replays observable history before responding
     send_json(
@@ -605,7 +622,7 @@ async fn session_cancel_propagates_concurrently_to_active_turn()
     )
     .await?;
 
-    let prompt_resp = read_json(&mut client_reader).await?;
+    let (prompt_resp, _cancel_updates) = read_until_response_id(&mut client_reader, 2).await?;
     assert_eq!(prompt_resp["id"], 2);
     assert_eq!(prompt_resp["result"]["stopReason"], "cancelled");
     assert_eq!(slow.cancel_calls.load(Ordering::SeqCst), 1);
@@ -3003,6 +3020,404 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
     assert!(agy_handoff.contains("<task_state protected=\"verbatim\">"));
     assert!(agy_handoff.contains("Verify Zed streaming"));
     assert!(agy_handoff.contains("[failed] Execute: cargo test"));
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_model_id_and_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nex0_core::runtime::ConfirmedSessionConfig;
+
+    struct StatefulModelSwitchAdapter {
+        runtime_id: RuntimeId,
+        active_model: StdMutex<String>,
+        configure_calls: StdMutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl RuntimeAdapter for StatefulModelSwitchAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("1.5.27".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let rt = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: rt.clone(),
+                    binary_version: "1.5.27".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        reasoning_options: true,
+                        mcp_injection: true,
+                    },
+                    models: vec![
+                        ModelDescriptor {
+                            runtime_id: rt.clone(),
+                            provider: "Anthropic".to_owned(),
+                            model_id: "claude-opus-5-5".to_owned(),
+                            display_name: "Claude Opus 5.5".to_owned(),
+                            reasoning_options: vec![
+                                ReasoningOption {
+                                    id: "high".to_owned(),
+                                    label: "High".to_owned(),
+                                    description: None,
+                                },
+                                ReasoningOption {
+                                    id: "xhigh".to_owned(),
+                                    label: "Extra".to_owned(),
+                                    description: None,
+                                },
+                            ],
+                            default_reasoning: Some("high".to_owned()),
+                        },
+                        ModelDescriptor {
+                            runtime_id: rt.clone(),
+                            provider: "Google".to_owned(),
+                            model_id: "gemini-4-neon".to_owned(),
+                            display_name: "Gemini 4 Neon".to_owned(),
+                            reasoning_options: vec![
+                                ReasoningOption {
+                                    id: "high".to_owned(),
+                                    label: "High".to_owned(),
+                                    description: None,
+                                },
+                                ReasoningOption {
+                                    id: "xhigh".to_owned(),
+                                    label: "Extra".to_owned(),
+                                    description: None,
+                                },
+                            ],
+                            default_reasoning: Some("high".to_owned()),
+                        },
+                        ModelDescriptor {
+                            runtime_id: rt,
+                            provider: "Google".to_owned(),
+                            model_id: "broken-model".to_owned(),
+                            display_name: "Broken Model".to_owned(),
+                            reasoning_options: vec![],
+                            default_reasoning: None,
+                        },
+                    ],
+                    discovered_at_ms: 1_750_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let rt = self.runtime_id.clone();
+            if let Ok(mut guard) = self.active_model.lock() {
+                *guard = model_id.to_owned();
+            }
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: rt,
+                    native_session_id: "agy-native-switch-1".to_owned(),
+                })
+            })
+        }
+
+        fn configure_session(
+            &self,
+            _native_session: &NativeSessionHandle,
+            model_id: &str,
+            reasoning_effort: Option<&str>,
+        ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+            let model_owned = model_id.to_owned();
+            let reasoning_owned = reasoning_effort.map(str::to_owned);
+            if let Ok(mut calls) = self.configure_calls.lock() {
+                calls.push((model_owned.clone(), reasoning_owned.clone()));
+            }
+            if model_owned == "broken-model" {
+                return Box::pin(async {
+                    Err(CoreError::Runtime(
+                        "Unknown model ID: broken-model".to_owned(),
+                    ))
+                });
+            }
+            if let Ok(mut guard) = self.active_model.lock() {
+                *guard = model_owned.clone();
+            }
+            Box::pin(async move {
+                Ok(ConfirmedSessionConfig {
+                    model_id: model_owned,
+                    reasoning_effort: reasoning_owned,
+                    verified_by_runtime: true,
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            let active = self
+                .active_model
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| input.model_id.clone());
+            Box::pin(async move {
+                let reply = format!("served-by={active}");
+                sink(TurnEvent::TextDelta(reply.clone()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: reply,
+                    real_input_tokens: Some(30),
+                    real_output_tokens: Some(10),
+                    confirmed_model_id: Some(active),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let store = AsyncSqliteStore::open(&dir.path().join("stage4-switch.db")).await?;
+    let mut cfg = Nex0Config::default();
+    cfg.orchestrator.default_agent = "antigravity".to_owned();
+    assert!(cfg.session.announce_active_model);
+
+    let agy = Arc::new(StatefulModelSwitchAdapter {
+        runtime_id: RuntimeId::new("antigravity")?,
+        active_model: StdMutex::new(String::new()),
+        configure_calls: StdMutex::new(Vec::new()),
+    });
+
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&agy) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(store.clone()),
+    );
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(cfg, store.clone(), registry, redactor, tracer);
+
+    let (mut client_to_srv, srv_in) = tokio::io::duplex(16_384);
+    let (srv_out, client_from_srv) = tokio::io::duplex(16_384);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(srv_in), srv_out).await });
+
+    // 1. session/new starts on antigravity:claude-opus-5-5
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": dir.path().to_string_lossy(), "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let sid_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let sid = SessionId::new(&sid_str)?;
+
+    // 2. Turn 1 executes on claude-opus-5-5 and emits confirmed active-model banner.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Turn one"}]
+            }
+        }),
+    )
+    .await?;
+    let (p1, u1) = read_until_response_id(&mut client_reader, 2).await?;
+    assert_eq!(p1["result"]["stopReason"], "end_turn");
+    assert!(u1.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+            && u["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| {
+                    t.contains(
+                        "[kat0-nex0] active: antigravity · claude-opus-5-5 (confirmed by runtime",
+                    )
+                })
+    }));
+
+    // 3. Switch intra-runtime to gemini-4-neon -> immediately calls configure_session BEFORE prompt.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid_str,
+                "configId": "model",
+                "value": "antigravity:gemini-4-neon"
+            }
+        }),
+    )
+    .await?;
+    let (sw_resp, _) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(
+        sw_resp["result"]["configOptions"][0]["currentValue"],
+        "antigravity:gemini-4-neon"
+    );
+    assert!(
+        agy.configure_calls
+            .lock()
+            .map(|c| c.iter().any(|(m, _)| m == "gemini-4-neon"))
+            .unwrap_or(false),
+        "expected immediate configure_session call on session/set_config_option"
+    );
+
+    // 4. Turn 2 runs on gemini-4-neon and emits new banner.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Turn two"}]
+            }
+        }),
+    )
+    .await?;
+    let (p2, u2) = read_until_response_id(&mut client_reader, 4).await?;
+    assert_eq!(p2["result"]["stopReason"], "end_turn");
+    assert!(u2.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+            && u["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| {
+                    t.contains(
+                        "[kat0-nex0] active: antigravity · gemini-4-neon (confirmed by runtime",
+                    )
+                })
+    }));
+
+    // 5. Turn 3 on SAME model must NOT emit a duplicate banner.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Turn three"}]
+            }
+        }),
+    )
+    .await?;
+    let (p3, u3) = read_until_response_id(&mut client_reader, 5).await?;
+    assert_eq!(p3["result"]["stopReason"], "end_turn");
+    assert!(
+        !u3.iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"),
+        "banner must only emit on first turn or when active model/reasoning changes"
+    );
+
+    // 6. Fail-closed: switching to a model rejected by the runtime returns JSON-RPC error
+    //    and preserves previous selection (`gemini-4-neon`).
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid_str,
+                "configId": "model",
+                "value": "antigravity:broken-model"
+            }
+        }),
+    )
+    .await?;
+    let (bad_sw, _) = read_until_response_id(&mut client_reader, 6).await?;
+    assert!(
+        bad_sw.get("error").is_some(),
+        "expected JSON-RPC error when runtime rejects model switch"
+    );
+
+    // Turn 4 still executes on `gemini-4-neon` (selection did not diverge).
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Turn four after rejected switch"}]
+            }
+        }),
+    )
+    .await?;
+    let (p4, _) = read_until_response_id(&mut client_reader, 7).await?;
+    assert_eq!(p4["result"]["stopReason"], "end_turn");
+
+    // Verify SQLite persisted exact model_id per turn and NEVER stored the banner in session_events.
+    let events = store.list_events_after(sid.clone(), None).await?;
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.content.contains("[kat0-nex0] active:")),
+        "active-model banner must never pollute session_events"
+    );
+    let assistant_models: Vec<Option<String>> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::AssistantMessage)
+        .map(|e| e.model_id.clone())
+        .collect();
+    assert_eq!(
+        assistant_models,
+        vec![
+            Some("claude-opus-5-5".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+        ]
+    );
+    let metrics = store.list_token_metrics(sid).await?;
+    let metric_models: Vec<Option<String>> = metrics.into_iter().map(|m| m.model_id).collect();
+    assert_eq!(
+        metric_models,
+        vec![
+            Some("claude-opus-5-5".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+            Some("gemini-4-neon".to_owned()),
+        ]
+    );
 
     drop(client_to_srv);
     server_task.await??;

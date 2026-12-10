@@ -37,6 +37,7 @@ pub(crate) struct ActiveTurnAttribution {
     pub(crate) session_id: SessionId,
     pub(crate) turn_id: TurnId,
     pub(crate) runtime_id: RuntimeId,
+    pub(crate) model_id: Option<String>,
 }
 
 /// Shared outbound-request registry for server -> client ACP RPCs such as
@@ -272,7 +273,7 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                     session_id: attr.session_id.clone(),
                     turn_id: attr.turn_id.clone(),
                     runtime_id: attr.runtime_id.clone(),
-                    model_id: None,
+                    model_id: attr.model_id.clone(),
                     kind: EventKind::ToolCall,
                     criticality: Criticality::Compressible,
                     content: call_text,
@@ -301,7 +302,7 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                     session_id: attr.session_id,
                     turn_id: attr.turn_id,
                     runtime_id: attr.runtime_id,
-                    model_id: None,
+                    model_id: attr.model_id,
                     kind: EventKind::ToolResult,
                     criticality: if is_error {
                         Criticality::Critical

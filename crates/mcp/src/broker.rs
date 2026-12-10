@@ -660,6 +660,7 @@ impl McpBrokerService {
                 "kind": ev.kind.as_str(),
                 "criticality": ev.criticality.as_str(),
                 "runtime_id": ev.runtime_id.as_str(),
+                "model_id": ev.model_id,
                 "created_at_ms": ev.created_at_ms,
                 "content": safe_content,
             }));
