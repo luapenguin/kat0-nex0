@@ -2,39 +2,98 @@
 
 > **Multiple agents. One session. Shared tools. Fewer tokens.**
 
-A session-centric, multi-provider agent orchestrator written in **Rust** for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
+A session-centric, multi-provider agent orchestrator written in **Rust** (Edition 2024) for **Zed Editor** and any **ACP (Agent Client Protocol)**-compatible client.
 
-> **Status:** In the design and proof-of-concept (PoC) preparation phase. No binary or implementation has been published yet.
+> **Status:** `v0.1.0` MVP ready — all four pillars are implemented, verified with `kat0-pipeline` and security/resilience contract tests, and packaged as a single native Rust binary with no Node.js, Python, or Go runtime dependencies in the core.
 
 ## What problem does it solve?
 
-`kat0-nex0` lets different AI agents continue working within the **same logical session** without having to repeat context when switching agents. It preserves conversation history, decisions, task state, tool results, and project changes. Initial targets are **Codex** (`codex app-server`) and **Antigravity** (`agy acp`), with **OpenCode** and other ACP runtimes planned for later.
+`kat0-nex0` lets different AI agents continue working within the **same logical session** without having to repeat context when switching agents. It preserves conversation history, decisions, task state, tool results, and Git workspace changes. Initial targets are **Codex** (`codex app-server`) and **Antigravity** (`agy acp --process-per-session`), with **OpenCode** (`opencode acp`) and additional ACP runtimes planned for later releases.
 
-`kat0-nex0` uses the installed official binaries directly. It does **not** replace Zed or external runtimes, merge binaries, intercept private inference traffic, or extract OAuth tokens from personal subscriptions.
+`kat0-nex0` invokes the installed official binaries directly. It does **not** replace Zed or external runtimes, merge binaries, intercept private inference traffic, modify global agent/editor configuration files (`~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or Zed's `context_servers`), or extract OAuth tokens from personal subscriptions.
 
 ## The four pillars
 
 | Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Maintain a shared logical session (SQLite WAL + FTS5, *append-only* history, checkpoints, and incremental handoffs) mapped to each agent's native sessions. |
-| **Centralized MCP Manager** | Configure **MCPHub** once in `kat0-nex0` and expose an authenticated local MCP broker to compatible agents without modifying their global settings or exposing upstream credentials. |
-| **Context Optimization Engine** | Reduce the number of tokens transferred in each handoff through incremental checkpoints, selective retrieval, deduplication (`blake3`), progressive MCP tool discovery, and local compression with **LLMLingua-2**, while preserving code, diffs, commands, instructions, and critical errors. |
-| **Workspace Permission Manager** | Authorize the project directory once (per session or through a persistent, revocable grant) and translate a common policy into each runtime's sandbox and approval mechanisms, always enforcing the intersection of permissions (`kat0-nex0 ∩ runtime ∩ OS ∩ MCPHub`). |
+| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v3`), *append-only* history, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
+| **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nex0`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
+| **Context Optimization Engine** | Reduces handoff token overhead via incremental checkpoints, `blake3` deduplication, SQLite FTS5 selective retrieval, `payload_ref` spilling, progressive MCP discovery, and a local 512-token LLMLingua-2 token-classification pipeline with verbatim span shielding (`VerbatimShield`), automatic uncompressed fallback, and disaggregated `token_metrics` strictly separated from runtime-reported usage. |
+| **Workspace Permission Manager** | Authorizes the project directory once (per session or persistent/revocable grant) via ACP `session/request_permission`, enforces descriptor-based `cap-std` filesystem confinement and bidirectional Codex/Antigravity approval mediation, blocks `sudo`, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. |
 
 ## Target runtimes and protocols
 
-- **Frontend:** An **ACP** server for Zed or other compatible clients (`kat0-nex0 acp`).
+- **Frontend:** ACP v1 STDIO server for Zed and compatible clients (`kat0-nex0 acp`).
 - **Native runtimes:**
   - OpenAI Codex CLI (`codex app-server`)
   - Google Antigravity CLI (`agy acp --process-per-session`)
-  - OpenCode (`opencode acp`, planned for a later stage)
-- **Tools:** An **MCP** client and broker that connects to MCPHub over authenticated Streamable HTTP.
+  - OpenCode (`opencode acp`, planned for `v0.3.0`)
+- **Local MCP support (optional):** Individual local STDIO / loopback (`127.0.0.1`) Streamable HTTP MCP servers or a local centralized MCP broker.
 
-## Roadmap
+## Quick start
 
-1. **Risk validation PoC:** A unified ACP selector in Zed, bidirectional handoffs (`Codex → Antigravity → Codex`), an MCPHub broker tested with clean profiles, workspace permissions tested in real sandboxes, and a local LLMLingua-2 benchmark.
-2. **`v0.1.0` — Integrated MVP:** All four pillars integrated into a native Rust binary, with automated tests and security tests.
-3. **`v0.2.0+` — Optimization and collaboration:** Improvements to the native compression backend, multi-agent delegation and review, support for more runtimes, and bounded concurrency.
+### Build the native release binary
+
+```bash
+cargo build --release --locked
+```
+
+The single native binary is produced at `target/release/kat0-nex0` (check release integrity with `sha256sum -c SHA256SUMS.txt`).
+
+### Essential CLI commands
+
+```bash
+# Validate configuration, SQLite WAL/FTS5 store, local MCP settings, and native runtimes
+kat0-nex0 doctor
+
+# Start the ACP v1 STDIO server (configured as an External Agent in Zed)
+kat0-nex0 acp
+
+# Inspect configured runtimes and dynamically discovered models
+kat0-nex0 agents status
+kat0-nex0 models list [--refresh]
+
+# Inspect logical sessions, checkpoints, workspace drift, and estimated vs real token metrics
+kat0-nex0 session list
+kat0-nex0 session show <session_id>
+
+# Manage local MCP servers and workspace-scoped MCP tool grants
+kat0-nex0 mcp list
+kat0-nex0 mcp grants --workspace /path/to/repo
+kat0-nex0 mcp revoke --workspace /path/to/repo --all
+
+# Manage explicit workspace trust and inspect isolated permission audit logs
+kat0-nex0 workspace list
+kat0-nex0 workspace trust /path/to/repo
+kat0-nex0 workspace revoke /path/to/repo
+kat0-nex0 workspace audit --workspace /path/to/repo
+
+# Run the reproducible multilingual Context Optimization benchmark
+kat0-nex0 context bench --iterations 10
+```
+
+Configuration is loaded from `~/.config/nex0/nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/nex0/nex0.db` with owner-only Unix permissions (`0700` / `0600`).
+
+## Verification
+
+All local quality, security, and regression gates run declaratively through `kat0-pipeline` (no `.github/workflows/`):
+
+```bash
+kat0-pipeline check --strict-portable kat0-pipeline.toml
+kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
+```
+
+Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
+
+```bash
+cargo test --workspace -- --ignored
+```
+
+## Security & Architecture
+
+- Security invariants and vulnerability disclosure policy: [SECURITY.md](SECURITY.md)
+- Architecture Decision Records: [docs/adr/README.md](docs/adr/README.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 
