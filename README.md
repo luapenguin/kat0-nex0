@@ -76,12 +76,21 @@ Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_versi
 
 ## Verification
 
-All local quality, security, and regression gates run declaratively through `kat0-pipeline` (no `.github/workflows/`):
+`kat0-pipeline.toml` defines the quality and security checks for local runs and GitHub Actions. Run the checks locally with history enabled.
 
 ```bash
 kat0-pipeline check --strict-portable kat0-pipeline.toml
 kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
 ```
+
+The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests, pushes to `main` and `development`, and manual runs. It uploads HTML, JSON, and JUnit reports. Regenerate the workflow with `kat0-pipeline` 0.17.0 and verify that it is in sync.
+
+```bash
+kat0-pipeline export-ci --github --check-portable
+kat0-pipeline export-ci --github --check-portable --check
+```
+
+Release binaries and their checksums are uploaded separately through GitHub Releases.
 
 Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
 

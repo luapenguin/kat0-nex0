@@ -41,6 +41,7 @@ title = "Supply chain & license audit"
 stage = "Security"
 paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "deny.toml"]
 steps = [
+  { id = "install-cargo-deny", title = "Install cargo-deny on GitHub Actions", if = "env.GITHUB_ACTIONS == 'true'", timeout_ms = 900000, command = ["cargo", "install", "cargo-deny", "--locked", "--version", "0.22.3"] },
   { id = "cargo-deny", title = "cargo deny check", command = ["cargo", "deny", "--locked", "check"] },
 ]
 
