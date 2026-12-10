@@ -69,6 +69,7 @@ struct LogicalSessionState {
     cwd: CanonicalWorkspaceRoot,
     selection: SessionSelection,
     native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
+    last_announced_model: Option<(RuntimeId, String, Option<String>)>,
     turn_in_progress: bool,
     cancel_requested: bool,
     active_turn: Option<ActiveTurn>,
@@ -432,6 +433,7 @@ impl AcpServer {
                     cwd,
                     selection,
                     native_sessions: HashMap::new(),
+                    last_announced_model: None,
                     turn_in_progress: false,
                     cancel_requested: false,
                     active_turn: None,
@@ -525,6 +527,7 @@ impl AcpServer {
                         &self.state.config.orchestrator.default_agent,
                     ),
                     native_sessions: HashMap::new(),
+                    last_announced_model: None,
                     turn_in_progress: false,
                     cancel_requested: false,
                     active_turn: None,
@@ -577,6 +580,61 @@ impl AcpServer {
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let catalog = self.ensure_catalog().await;
 
+        // 1. Validate the requested selection against a cloned copy without holding
+        //    the sessions lock across any runtime RPC.
+        let (mut candidate_selection, existing_native) = {
+            let sessions = self.state.sessions.lock().await;
+            let Some(session) = sessions.get(&session_id) else {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!("unknown sessionId '{session_id}'"),
+                ));
+            };
+            if session.turn_in_progress || session.active_turn.is_some() {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "cannot switch model or runtime while a turn is active; cancel first",
+                ));
+            }
+            let mut candidate = session.selection.clone();
+            candidate
+                .apply(&catalog, config_id, value)
+                .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
+            let native = candidate
+                .model
+                .as_ref()
+                .and_then(|m| session.native_sessions.get(&m.runtime_id))
+                .cloned();
+            (candidate, native)
+        };
+
+        // 2. If the target runtime already has an open native session, synchronize
+        //    the change immediately and fail closed if the runtime rejects it so
+        //    the editor selector never diverges from the real active model.
+        if let (Some(target_model), Some(native_handle)) =
+            (candidate_selection.model.as_ref(), existing_native.as_ref())
+            && let Some(adapter) = self.state.registry.adapter(&target_model.runtime_id)
+        {
+            let confirmed = adapter
+                .configure_session(
+                    native_handle,
+                    &target_model.model_id,
+                    candidate_selection.reasoning.as_deref(),
+                )
+                .await
+                .map_err(|err| {
+                    JsonRpcError::new(
+                        ERR_INTERNAL,
+                        format!("runtime rejected model/reasoning switch: {err}"),
+                    )
+                })?;
+            // Adopt runtime-clamped reasoning effort (e.g., xhigh -> high) when applicable.
+            if confirmed.verified_by_runtime {
+                candidate_selection.reasoning = confirmed.reasoning_effort;
+            }
+        }
+
+        // 3. Commit the validated (and runtime-confirmed) selection.
         let updated_options = {
             let mut sessions = self.state.sessions.lock().await;
             let Some(session) = sessions.get_mut(&session_id) else {
@@ -591,10 +649,7 @@ impl AcpServer {
                     "cannot switch model or runtime while a turn is active; cancel first",
                 ));
             }
-            session
-                .selection
-                .apply(&catalog, config_id, value)
-                .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
+            session.selection = candidate_selection;
             build_config_options(&catalog, &session.selection)
         };
 
@@ -818,9 +873,15 @@ async fn execute_reserved_prompt(
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     // 1. Capture workspace drift snapshot at turn boundary and record WorkspaceDiff on change.
-    let active_workspace =
-        capture_and_record_workspace_drift(state, &session_id, &turn_id, &model.runtime_id, &cwd)
-            .await?;
+    let active_workspace = capture_and_record_workspace_drift(
+        state,
+        &session_id,
+        &turn_id,
+        &model.runtime_id,
+        Some(&model.model_id),
+        &cwd,
+    )
+    .await?;
 
     // 2. Build incremental handoff from confirmed checkpoint BEFORE appending current prompt.
     let mut active_handoff = build_handoff_if_needed(
@@ -842,7 +903,7 @@ async fn execute_reserved_prompt(
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 runtime_id: model.runtime_id.clone(),
-                model_id: None,
+                model_id: Some(model.model_id.clone()),
                 kind: EventKind::Handoff,
                 criticality: Criticality::Critical,
                 content: redacted_handoff,
@@ -884,7 +945,7 @@ async fn execute_reserved_prompt(
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             runtime_id: model.runtime_id.clone(),
-            model_id: None,
+            model_id: Some(model.model_id.clone()),
             kind: EventKind::UserPrompt,
             criticality: Criticality::Critical,
             content: stored_prompt_content,
@@ -904,14 +965,31 @@ async fn execute_reserved_prompt(
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             runtime_id: model.runtime_id.clone(),
+            model_id: Some(model.model_id.clone()),
         });
     }
 
-    // 4. Obtain or start the native runtime session.
-    let mut native_session = match existing_native {
-        Some(handle) => handle,
+    // 4. Obtain or start the native runtime session and confirm active model/reasoning.
+    let (mut native_session, verified_by_runtime, effective_reasoning) = match existing_native {
+        Some(handle) => {
+            let confirmed = adapter
+                .configure_session(&handle, &model.model_id, reasoning.as_deref())
+                .await
+                .map_err(|err| {
+                    JsonRpcError::new(
+                        ERR_INTERNAL,
+                        format!("failed to confirm active model on runtime: {err}"),
+                    )
+                })?;
+            let eff_reasoning = if confirmed.verified_by_runtime {
+                confirmed.reasoning_effort
+            } else {
+                reasoning.clone()
+            };
+            (handle, confirmed.verified_by_runtime, eff_reasoning)
+        }
         None => {
-            start_and_register_native_session(
+            let started = start_and_register_native_session(
                 state,
                 adapter.as_ref(),
                 &session_id,
@@ -919,7 +997,17 @@ async fn execute_reserved_prompt(
                 &model.model_id,
                 reasoning.as_deref(),
             )
-            .await?
+            .await?;
+            let confirmed = adapter
+                .configure_session(&started, &model.model_id, reasoning.as_deref())
+                .await
+                .ok();
+            let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+            let eff_reasoning = confirmed
+                .filter(|c| c.verified_by_runtime)
+                .map(|c| c.reasoning_effort)
+                .unwrap_or_else(|| reasoning.clone());
+            (started, verified, eff_reasoning)
         }
     };
 
@@ -933,6 +1021,49 @@ async fn execute_reserved_prompt(
     }
 
     let turn_redactor = state.redactor.read().await.clone();
+
+    // Emit a concise, runtime-confirmed active-model banner directly to Zed
+    // when starting or switching (runtime, model, reasoning). Never persisted
+    // to `session_events` so handoffs and FTS5 remain unpolluted.
+    if state.config.session.announce_active_model {
+        let next_key = (
+            model.runtime_id.clone(),
+            model.model_id.clone(),
+            effective_reasoning.clone(),
+        );
+        let prev_announced = {
+            let mut sessions = state.sessions.lock().await;
+            sessions.get_mut(&session_id).and_then(|s| {
+                if s.last_announced_model.as_ref() == Some(&next_key) {
+                    None
+                } else {
+                    Some(s.last_announced_model.replace(next_key.clone()))
+                }
+            })
+        };
+        if let Some(prev_opt) = prev_announced {
+            let banner = format_active_model_banner(
+                prev_opt.as_ref(),
+                &model.runtime_id,
+                &model.model_id,
+                effective_reasoning.as_deref(),
+                active_handoff.as_ref().map(|(pkg, _)| pkg.reconstructed),
+                verified_by_runtime,
+            );
+            let safe_banner = turn_redactor.redact(&banner);
+            let notif = SessionNotification::new(
+                AcpSessionId::new(session_id.as_str()),
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(safe_banner),
+                ))),
+            );
+            if let Ok(notif_val) = serde_json::to_value(&notif) {
+                let _ = out_tx
+                    .send(build_notification("session/update", notif_val))
+                    .await;
+            }
+        }
+    }
     let host_mediator: Option<Arc<dyn RuntimeHostMediator>> = state
         .permission_manager
         .read()
@@ -1018,7 +1149,7 @@ async fn execute_reserved_prompt(
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
                         runtime_id: model.runtime_id.clone(),
-                        model_id: None,
+                        model_id: Some(model.model_id.clone()),
                         kind: EventKind::Handoff,
                         criticality: Criticality::Critical,
                         content: redacted_handoff,
@@ -1061,6 +1192,11 @@ async fn execute_reserved_prompt(
 
     *state.active_turn_attribution.write().await = None;
 
+    let effective_model_id = outcome
+        .confirmed_model_id
+        .clone()
+        .unwrap_or_else(|| model.model_id.clone());
+
     // 6. Persist redacted reply (spilling oversized outputs to payload_blobs)
     //    plus structured tool summary and task_state updates from the turn.
     let mut last_event_id = user_prompt_event.event_id;
@@ -1078,7 +1214,7 @@ async fn execute_reserved_prompt(
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 runtime_id: model.runtime_id.clone(),
-                model_id: None,
+                model_id: Some(effective_model_id.clone()),
                 kind: EventKind::AssistantMessage,
                 criticality: Criticality::Compressible,
                 content: stored_content,
@@ -1098,7 +1234,7 @@ async fn execute_reserved_prompt(
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 runtime_id: model.runtime_id.clone(),
-                model_id: None,
+                model_id: Some(effective_model_id.clone()),
                 kind: EventKind::ToolResult,
                 criticality: if had_failure {
                     Criticality::Critical
@@ -1172,7 +1308,7 @@ async fn execute_reserved_prompt(
                 metric_id: None,
                 session_id: session_id.clone(),
                 runtime_id: model.runtime_id.clone(),
-                model_id: None,
+                model_id: Some(effective_model_id),
                 turn_id,
                 estimated_original_bytes: pkg.estimated_original_bytes,
                 estimated_final_bytes: pkg.estimated_final_bytes,
@@ -1191,7 +1327,7 @@ async fn execute_reserved_prompt(
                 metric_id: None,
                 session_id: session_id.clone(),
                 runtime_id: model.runtime_id.clone(),
-                model_id: None,
+                model_id: Some(effective_model_id),
                 turn_id,
                 estimated_original_bytes: 0,
                 estimated_final_bytes: 0,
@@ -1540,11 +1676,46 @@ fn make_turn_sink(
     })
 }
 
+fn format_active_model_banner(
+    previous: Option<&(RuntimeId, String, Option<String>)>,
+    runtime_id: &RuntimeId,
+    model_id: &str,
+    reasoning: Option<&str>,
+    handoff_reconstructed: Option<bool>,
+    verified_by_runtime: bool,
+) -> String {
+    let status = if verified_by_runtime {
+        "confirmed by runtime"
+    } else {
+        "applied"
+    };
+    let reasoning_suffix = reasoning
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(", reasoning: {r}"))
+        .unwrap_or_default();
+
+    if let (Some((prev_rt, prev_model, _)), Some(reconstructed)) = (previous, handoff_reconstructed)
+        && prev_rt != runtime_id
+    {
+        let mode = if reconstructed {
+            "reconstructed"
+        } else {
+            "incremental"
+        };
+        return format!(
+            "[kat0-nex0] handoff: {prev_rt}/{prev_model} → {runtime_id}/{model_id} ({mode}{reasoning_suffix}, {status})\n"
+        );
+    }
+
+    format!("[kat0-nex0] active: {runtime_id} · {model_id} ({status}{reasoning_suffix})\n")
+}
+
 async fn capture_and_record_workspace_drift(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     turn_id: &TurnId,
     runtime_id: &RuntimeId,
+    model_id: Option<&str>,
     cwd: &CanonicalWorkspaceRoot,
 ) -> Result<Option<WorkspaceSnapshot>, JsonRpcError> {
     let latest_snap =
@@ -1581,7 +1752,7 @@ async fn capture_and_record_workspace_drift(
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 runtime_id: runtime_id.clone(),
-                model_id: None,
+                model_id: model_id.map(str::to_owned),
                 kind: EventKind::WorkspaceDiff,
                 criticality: Criticality::Critical,
                 content: diff_summary,

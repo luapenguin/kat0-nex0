@@ -741,7 +741,7 @@ done
                 session_id: sid_a.clone(),
                 turn_id: turn.clone(),
                 runtime_id: rt.clone(),
-                model_id: None,
+                model_id: Some("gemini-4-neon".to_owned()),
                 kind: EventKind::AssistantMessage,
                 criticality: Criticality::Critical,
                 content: format!(
@@ -837,6 +837,7 @@ done
             .unwrap_or("");
         assert!(recall_text.contains("<untrusted_mcp_tool_output"));
         assert!(recall_text.contains("crates/acp/src/server.rs"));
+        assert!(recall_text.contains("gemini-4-neon"));
         assert!(!recall_text.contains(secret));
         assert!(recall_text.contains("[REDACTED]"));
         assert!(!recall_text.contains("otra sesión"));
