@@ -1600,6 +1600,353 @@ done
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_hot_switches_model_clamps_thought_level_and_rejects_invalid_or_unconfirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let script = dir.path().join("mock-agy-hot-switch.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.27"
+  exit 0
+fi
+ACTIVE_MODEL="claude-opus-5-5"
+ACTIVE_THOUGHT="high"
+emit_config_options() {
+  if [ "$ACTIVE_MODEL" = "gemini-4-neon" ]; then
+    THOUGHT_OPTS='[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]'
+  else
+    THOUGHT_OPTS='[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]'
+  fi
+  printf '[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"%s","options":%s}]' "$ACTIVE_MODEL" "$ACTIVE_THOUGHT" "$THOUGHT_OPTS"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      opts=$(emit_config_options)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-hot-1","configOptions":%s}}\n' "$id" "$opts"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      cfg_id=$(printf '%s' "$line" | sed -n 's/.*"configId":"\([^"]*\)".*/\1/p')
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      if [ "$cfg_id" = "model" ]; then
+        case "$val" in
+          claude-opus-5-5|gemini-4-neon|gemini-4-carbon)
+            ACTIVE_MODEL="$val"
+            if [ "$ACTIVE_MODEL" != "gemini-4-neon" ] && [ "$ACTIVE_THOUGHT" = "xhigh" ]; then
+              ACTIVE_THOUGHT="high"
+            fi
+            opts=$(emit_config_options)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$opts"
+            ;;
+          silent-ignore-model)
+            # Simulate misbehaving server returning Ok while keeping previous model.
+            opts=$(emit_config_options)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$opts"
+            ;;
+          *)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown model ID: %s"}}\n' "$id" "$val"
+            ;;
+        esac
+      elif [ "$cfg_id" = "thought_level" ]; then
+        if [ "$val" = "xhigh" ] && [ "$ACTIVE_MODEL" != "gemini-4-neon" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unsupported thought_level xhigh for %s"}}\n' "$id" "$ACTIVE_MODEL"
+        else
+          ACTIVE_THOUGHT="$val"
+          opts=$(emit_config_options)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$opts"
+        fi
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-hot-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"active=%s/%s"}}}}\n' "$ACTIVE_MODEL" "$ACTIVE_THOUGHT"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+
+        // Start native session on Claude Opus 5.5 (high).
+        let sess = agy
+            .start_session(
+                &SessionId::new("s-hot")?,
+                &cwd,
+                "claude-opus-5-5",
+                Some("high"),
+                &[],
+                &sandbox,
+            )
+            .await?;
+
+        let out1 = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-hot")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t1")?,
+                    native_session: sess.clone(),
+                    model_id: "claude-opus-5-5".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    handoff_context: None,
+                    prompt: "who are you".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out1.state, TurnState::Completed);
+        assert_eq!(out1.final_text, "active=claude-opus-5-5/high");
+        assert_eq!(out1.confirmed_model_id.as_deref(), Some("claude-opus-5-5"));
+
+        // Switch intra-runtime to Gemini 4 Neon (xhigh) directly via run_turn on the SAME session.
+        let out2 = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-hot")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t2")?,
+                    native_session: sess.clone(),
+                    model_id: "gemini-4-neon".to_owned(),
+                    reasoning_effort: Some("xhigh".to_owned()),
+                    handoff_context: None,
+                    prompt: "now who are you".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out2.state, TurnState::Completed);
+        assert_eq!(out2.final_text, "active=gemini-4-neon/xhigh");
+        assert_eq!(out2.confirmed_model_id.as_deref(), Some("gemini-4-neon"));
+
+        // Switch from gemini-4-neon (xhigh) -> gemini-4-carbon (caps at high):
+        // must apply model first and clamp reasoning to runtime's `high` without failing.
+        let confirmed = agy
+            .configure_session(&sess, "gemini-4-carbon", Some("xhigh"))
+            .await?;
+        assert_eq!(confirmed.model_id, "gemini-4-carbon");
+        assert_eq!(confirmed.reasoning_effort.as_deref(), Some("high"));
+        assert!(confirmed.verified_by_runtime);
+
+        let out3 = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-hot")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t3")?,
+                    native_session: sess.clone(),
+                    model_id: "gemini-4-carbon".to_owned(),
+                    reasoning_effort: Some("xhigh".to_owned()),
+                    handoff_context: None,
+                    prompt: "confirm clamped".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out3.final_text, "active=gemini-4-carbon/high");
+        assert_eq!(out3.confirmed_model_id.as_deref(), Some("gemini-4-carbon"));
+
+        // Negative 1: unknown model returns explicit error (never silently swallowed).
+        let err_unknown = agy
+            .configure_session(&sess, "nonexistent-model-xyz", None)
+            .await;
+        assert!(err_unknown.is_err());
+        assert!(
+            err_unknown
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("Unknown model ID")
+        );
+
+        // Negative 2: server returning Ok while keeping previous model MUST fail closed.
+        let err_unconfirmed = agy
+            .configure_session(&sess, "silent-ignore-model", None)
+            .await;
+        assert!(err_unconfirmed.is_err());
+        assert!(
+            err_unconfirmed
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("active model remains 'gemini-4-carbon'")
+        );
+
+        agy.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_switches_model_per_turn_and_confirms_effective_model_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let script = dir.path().join("mock-codex-model-switch.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.175.0"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-codex"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-switch-1"},"model":"gpt-5.3-codex"}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1","model":"%s"}}}\n' "$id" "$model"
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"codex-model=%s"}}\n' "$model"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed","usage":{"inputTokens":20,"outputTokens":7}}}\n'
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+
+        let sess = codex
+            .start_session(
+                &SessionId::new("s-codex-sw")?,
+                &cwd,
+                "gpt-5.3-codex",
+                Some("high"),
+                &[],
+                &sandbox,
+            )
+            .await?;
+
+        let out1 = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-codex-sw")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t1")?,
+                    native_session: sess.clone(),
+                    model_id: "gpt-5.3-codex".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    handoff_context: None,
+                    prompt: "first".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out1.state, TurnState::Completed);
+        assert_eq!(out1.final_text, "codex-model=gpt-5.3-codex");
+        assert_eq!(out1.confirmed_model_id.as_deref(), Some("gpt-5.3-codex"));
+
+        let cfg = codex
+            .configure_session(&sess, "gpt-6.2-sol", Some("low"))
+            .await?;
+        assert_eq!(cfg.model_id, "gpt-6.2-sol");
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("low"));
+
+        let out2 = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-codex-sw")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t2")?,
+                    native_session: sess,
+                    model_id: "gpt-6.2-sol".to_owned(),
+                    reasoning_effort: Some("low".to_owned()),
+                    handoff_context: None,
+                    prompt: "second".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out2.state, TurnState::Completed);
+        assert_eq!(out2.final_text, "codex-model=gpt-6.2-sol");
+        assert_eq!(out2.confirmed_model_id.as_deref(), Some("gpt-6.2-sol"));
+
+        codex.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires real local codex/agy binaries and active user authentication"]
     async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {

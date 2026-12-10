@@ -17,9 +17,10 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, ModelDescriptor, NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput,
-    ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
-    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
+    BoxFuture, ConfirmedSessionConfig, ModelDescriptor, NativeSessionHandle, PlanStep,
+    PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
+    RuntimeCatalog, RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
+    TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -247,6 +248,25 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         })
     }
 
+    fn configure_session(
+        &self,
+        _native_session: &NativeSessionHandle,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+        // Codex app-server applies `model` and `effort` per `turn/start` request,
+        // so switching models within an existing thread requires no extra RPC.
+        let model_id = model_id.to_owned();
+        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        Box::pin(async move {
+            Ok(ConfirmedSessionConfig {
+                model_id,
+                reasoning_effort,
+                verified_by_runtime: false,
+            })
+        })
+    }
+
     fn run_turn(
         &self,
         input: PromptInput,
@@ -347,6 +367,9 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 *active = turn_id;
             }
 
+            let confirmed_model_id = extract_codex_model(&start_result)
+                .or_else(|| (!input.model_id.is_empty()).then_some(input.model_id.clone()));
+
             // If turn/start returned final text synchronously, avoid waiting for a second completion event.
             if let Some(direct_text) = extract_string_field(&start_result, &["text", "output"])
                 && !direct_text.is_empty()
@@ -363,7 +386,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     final_text: accumulated,
                     real_input_tokens: real_in,
                     real_output_tokens: real_out,
-                    confirmed_model_id: None,
+                    confirmed_model_id,
                 });
             }
 
@@ -427,7 +450,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 final_text: accumulated,
                 real_input_tokens: real_in,
                 real_output_tokens: real_out,
-                confirmed_model_id: None,
+                confirmed_model_id,
             })
         })
     }
@@ -722,6 +745,14 @@ fn extract_string_field(value: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_codex_model(value: &Value) -> Option<String> {
+    extract_string_field(value, &["model"]).or_else(|| {
+        value
+            .get("turn")
+            .and_then(|t| extract_string_field(t, &["model"]))
+    })
 }
 
 fn extract_usage(value: &Value) -> (Option<u64>, Option<u64>) {
