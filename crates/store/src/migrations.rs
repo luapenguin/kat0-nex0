@@ -6,7 +6,7 @@ use kat0_nex0_core::error::CoreError;
 use rusqlite::{Connection, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 2;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 3;
 
 pub(crate) const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -150,6 +150,19 @@ CREATE TABLE IF NOT EXISTS model_cache (
 );
 "#;
 
+const MIGRATION_V3: &str = r#"
+ALTER TABLE token_metrics ADD COLUMN estimated_original_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN estimated_final_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN baseline_full_history_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN checkpoint_saved_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN dedup_saved_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN fts5_and_ref_saved_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN mcp_progressive_saved_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN compression_saved_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE token_metrics ADD COLUMN peak_rss_kb INTEGER;
+ALTER TABLE token_metrics ADD COLUMN compressor_backend TEXT NOT NULL DEFAULT 'noop';
+"#;
+
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`].
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     conn.execute_batch(
@@ -179,6 +192,9 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     }
     if current_version < 2 {
         apply_step(conn, 2, MIGRATION_V2)?;
+    }
+    if current_version < 3 {
+        apply_step(conn, 3, MIGRATION_V3)?;
     }
 
     Ok(())

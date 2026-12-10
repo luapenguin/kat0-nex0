@@ -2346,3 +2346,191 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
     server_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn token_metrics_recorded_with_disaggregated_savings_and_real_usage_separation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codex = Arc::new(MockRuntimeAdapter::new(
+        "codex",
+        "OpenAI",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+        vec![],
+        "CODEX",
+    )?);
+    codex.set_override_reply(Some(
+        "Básicamente en esta revisión realmente verificamos todos los detalles generales de la arquitectura del sistema y además comprobamos que nunca debemos usar unsafe en el código fuente.\n```rust\npub fn safe_budget() -> usize { 4096 }\n```\nAlso note that actually this explanation is very verbose and generally repetitive so local compression trims filler without losing `cargo test --offline`."
+            .to_owned(),
+    ));
+    let agy = Arc::new(MockRuntimeAdapter::new(
+        "antigravity",
+        "Google",
+        "gemini-3-pro",
+        "Gemini 3 Pro",
+        vec![],
+        "AGY",
+    )?);
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+        ],
+        300,
+        Some(store.clone()),
+    );
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(
+        Nex0Config::default(),
+        store.clone(),
+        registry,
+        redactor,
+        tracer,
+    );
+
+    let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
+    let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_io(BufReader::new(srv_from_client), srv_to_client)
+            .await
+    });
+
+    let workspace_dir = TempDir::new()?;
+    let cwd_str = workspace_dir.path().to_str().ok_or("utf8")?;
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": cwd_str, "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let session_id_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let session_id = SessionId::new(&session_id_str)?;
+
+    // Turn 1: Codex
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [{"type": "text", "text": "CRITICAL: preserve safe_budget and zero unsafe"}]
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 2).await?;
+
+    // Switch to Antigravity and run Turn 2 (triggers local LLMLingua-2 compression on spawn_blocking)
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id_str,
+                "configId": "model",
+                "value": "antigravity:gemini-3-pro"
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 3).await?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [{"type": "text", "text": "Verify compressed handoff integrity"}]
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 4).await?;
+
+    // Switch back to Codex and run Turn 3 (incremental handoff with checkpoint savings)
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id_str,
+                "configId": "model",
+                "value": "codex:gpt-5.3-codex"
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 5).await?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [{"type": "text", "text": "Finalize Stage 5"}]
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 6).await?;
+
+    // Verify fenced code block and critical directive survived local LLMLingua-2 handoff verbatim.
+    let agy_turns = agy.recorded();
+    let agy_handoff = agy_turns[0]
+        .handoff_context
+        .as_deref()
+        .ok_or("missing antigravity handoff")?;
+    assert!(agy_handoff.contains("CRITICAL: preserve safe_budget and zero unsafe"));
+    assert!(agy_handoff.contains("pub fn safe_budget() -> usize { 4096 }"));
+    assert!(agy_handoff.contains("`cargo test --offline`"));
+
+    // Verify persisted token_metrics telemetry separates estimated savings from real runtime usage.
+    let metrics = store.list_token_metrics(session_id).await?;
+    assert_eq!(metrics.len(), 3);
+
+    assert_eq!(metrics[0].estimated_final_tokens, 0);
+    assert_eq!(metrics[0].real_input_tokens, Some(10));
+    assert_eq!(metrics[0].real_output_tokens, Some(5));
+
+    assert_eq!(metrics[1].compressor_backend, "llmlingua-2-local");
+    assert!(!metrics[1].used_fallback);
+    assert!(metrics[1].estimated_original_bytes > 0);
+    assert!(metrics[1].estimated_final_bytes > 0);
+    assert!(metrics[1].savings.compression_saved_tokens > 0);
+    assert_eq!(metrics[1].real_input_tokens, Some(10));
+    assert_eq!(metrics[1].real_output_tokens, Some(5));
+
+    assert!(metrics[2].savings.checkpoint_saved_tokens > 0);
+    assert!(
+        metrics[2].savings.total_attributed_saved_tokens()
+            <= metrics[2].savings.baseline_full_history_tokens
+    );
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}

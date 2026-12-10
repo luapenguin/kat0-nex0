@@ -27,7 +27,7 @@ mod tests {
     use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
     use kat0_nex0_core::session::{
         Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId, TaskItem,
-        TaskStatus, TurnId, WorkspaceSnapshot,
+        TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId, WorkspaceSnapshot,
     };
     use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
     use rusqlite::{Connection, params};
@@ -123,7 +123,7 @@ mod tests {
 
         let upgraded = SqliteStore::open(&db_path)?;
         let health = upgraded.health_check()?;
-        assert_eq!(health.schema_version, 2);
+        assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
 
         let sessions = upgraded.list_sessions()?;
         assert_eq!(sessions, vec![SessionId::new("legacy-session")?]);
@@ -461,6 +461,87 @@ mod tests {
         let audits = store.list_permission_audit(Some(ws), 20).await?;
         assert!(audits.len() >= 5);
         assert_eq!(audits[0].action, "mcp_revoke_all");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_metrics_roundtrip_separates_estimated_and_real_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let session_id = SessionId::new("sess-metrics-1")?;
+        let codex = RuntimeId::new("codex")?;
+        let agy = RuntimeId::new("antigravity")?;
+        store.ensure_session(session_id.clone(), None, 1000).await?;
+
+        let rec1 = TokenMetricRecord {
+            metric_id: None,
+            session_id: session_id.clone(),
+            runtime_id: codex,
+            turn_id: TurnId::new("turn-1")?,
+            estimated_original_bytes: 4_800,
+            estimated_final_bytes: 1_200,
+            estimated_original_tokens: 1_200,
+            estimated_final_tokens: 300,
+            savings: TokenSavingsBreakdown {
+                baseline_full_history_tokens: 2_000,
+                checkpoint_saved_tokens: 800,
+                dedup_saved_tokens: 200,
+                fts5_and_ref_saved_tokens: 450,
+                mcp_progressive_saved_tokens: 100,
+                compression_saved_tokens: 150,
+            },
+            real_input_tokens: Some(412),
+            real_output_tokens: Some(98),
+            compression_ms: 4,
+            peak_rss_kb: Some(48_120),
+            used_fallback: false,
+            compressor_backend: "llmlingua-2-local".to_owned(),
+            recorded_at_ms: 2000,
+        };
+        let rec2 = TokenMetricRecord {
+            metric_id: None,
+            session_id: session_id.clone(),
+            runtime_id: agy,
+            turn_id: TurnId::new("turn-2")?,
+            estimated_original_bytes: 2_400,
+            estimated_final_bytes: 2_400,
+            estimated_original_tokens: 600,
+            estimated_final_tokens: 600,
+            savings: TokenSavingsBreakdown {
+                baseline_full_history_tokens: 600,
+                checkpoint_saved_tokens: 0,
+                dedup_saved_tokens: 0,
+                fts5_and_ref_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
+                compression_saved_tokens: 0,
+            },
+            real_input_tokens: None,
+            real_output_tokens: None,
+            compression_ms: 1,
+            peak_rss_kb: None,
+            used_fallback: true,
+            compressor_backend: "llmlingua-reference".to_owned(),
+            recorded_at_ms: 3000,
+        };
+
+        store.record_token_metric(rec1.clone()).await?;
+        store.record_token_metric(rec2.clone()).await?;
+
+        let metrics = store.list_token_metrics(session_id).await?;
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].metric_id, Some(1));
+        assert_eq!(metrics[0].estimated_final_tokens, 300);
+        assert_eq!(metrics[0].real_input_tokens, Some(412));
+        assert_eq!(metrics[0].real_output_tokens, Some(98));
+        assert_eq!(metrics[0].savings, rec1.savings);
+        assert_eq!(metrics[0].compressor_backend, "llmlingua-2-local");
+        assert!(!metrics[0].used_fallback);
+
+        assert_eq!(metrics[1].metric_id, Some(2));
+        assert_eq!(metrics[1].real_input_tokens, None);
+        assert_eq!(metrics[1].real_output_tokens, None);
+        assert!(metrics[1].used_fallback);
+        assert_eq!(metrics[1].compressor_backend, "llmlingua-reference");
         Ok(())
     }
 }

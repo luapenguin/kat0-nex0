@@ -52,6 +52,7 @@ pub struct LocalMcpManager {
     brokers: Mutex<Vec<LocalHttpBroker>>,
     registries: Vec<ToolRegistry>,
     injections: Vec<McpServerInjection>,
+    discovered_tools: usize,
     store: Option<AsyncSqliteStore>,
 }
 
@@ -98,6 +99,7 @@ impl LocalMcpManager {
                     brokers: Mutex::new(Vec::new()),
                     registries: Vec::new(),
                     injections: Vec::new(),
+                    discovered_tools: 0,
                     store,
                 },
                 report,
@@ -118,6 +120,7 @@ impl LocalMcpManager {
                     brokers: Mutex::new(Vec::new()),
                     registries: Vec::new(),
                     injections: Vec::new(),
+                    discovered_tools: 0,
                     store,
                 },
                 report,
@@ -213,6 +216,7 @@ impl LocalMcpManager {
                         brokers: Mutex::new(brokers),
                         registries: vec![registry],
                         injections,
+                        discovered_tools: report.discovered_tools,
                         store,
                     },
                     report,
@@ -299,6 +303,7 @@ impl LocalMcpManager {
                         brokers: Mutex::new(brokers),
                         registries,
                         injections,
+                        discovered_tools: report.discovered_tools,
                         store,
                     },
                     report,
@@ -311,6 +316,12 @@ impl LocalMcpManager {
     #[must_use]
     pub fn injections(&self) -> &[McpServerInjection] {
         &self.injections
+    }
+
+    /// Returns the number of upstream local MCP tools discovered at startup.
+    #[must_use]
+    pub const fn discovered_tool_count(&self) -> usize {
+        self.discovered_tools
     }
 
     /// Binds all active local broker instances to `workspace_root` for `mcp_tool_grants` lookups.

@@ -12,13 +12,32 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, RuntimeId,
-    SessionEvent, SessionId, TaskItem, TokenBudget, ToolOutputRef, WorkspaceSnapshot,
+    SessionEvent, SessionId, TaskItem, TokenBudget, TokenSavingsBreakdown, ToolOutputRef,
+    WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::PromptCompressor;
+
+mod benchmark;
+mod chunker;
+mod llmlingua;
+#[cfg(feature = "llmlingua-reference")]
+mod reference;
+
+pub use benchmark::{
+    ContextBenchmarkReport, StrategyBenchmarkResult, read_peak_rss_kb, run_context_benchmark,
+};
+pub use chunker::{Chunker512, MAX_CONTENT_TOKENS, MAX_MODEL_WINDOW_TOKENS, VerbatimShield};
+pub use llmlingua::{
+    LLMLINGUA2_MULTILINGUAL_SPEC, LexicalTokenClassifier, Llmlingua2Compressor, ModelArtifactSpec,
+    TokenClassifier,
+};
+#[cfg(feature = "llmlingua-reference")]
+pub use reference::{ReferenceProcessCompressor, ReferenceProcessConfig};
 
 /// Baseline no-op compressor that returns text unchanged.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,6 +80,13 @@ pub struct HandoffInput<'a> {
     pub retrieved_events: &'a [SessionEvent],
     /// References to spilled large outputs stored in `payload_blobs`.
     pub tool_output_refs: &'a [ToolOutputRef],
+    /// Optional explicit baseline token count (defaults to all non-handoff/non-permission
+    /// events in `events` plus spilled payload and progressive MCP overhead).
+    pub baseline_full_history_tokens: Option<usize>,
+    /// Tokens avoided by spilling oversized tool payloads to `payload_blobs`.
+    pub spilled_payload_saved_tokens: usize,
+    /// Tokens avoided by progressive MCP tool discovery vs full schema injection.
+    pub mcp_progressive_saved_tokens: usize,
 }
 
 /// Builds bounded, delimited handoff packages for switching between runtimes.
@@ -109,6 +135,10 @@ impl HandoffBuilder {
         let mut through_event_id = None;
         let mut deduplicated_events = 0usize;
         let mut estimated_original_tokens = 0usize;
+        let mut estimated_original_bytes = 0usize;
+        let mut full_history_event_tokens = 0usize;
+        let mut checkpoint_saved_tokens = 0usize;
+        let mut dedup_saved_tokens = 0usize;
 
         for event in input.events {
             if matches!(
@@ -117,14 +147,18 @@ impl HandoffBuilder {
             ) {
                 continue;
             }
+            let event_tokens = count_tokens(&event.content);
+            full_history_event_tokens = full_history_event_tokens.saturating_add(event_tokens);
+
             if event.event_id.0 <= min_event_id {
+                checkpoint_saved_tokens = checkpoint_saved_tokens.saturating_add(event_tokens);
                 continue;
             }
 
             seen_event_ids.insert(event.event_id);
             through_event_id = Some(event.event_id);
-            estimated_original_tokens =
-                estimated_original_tokens.saturating_add(count_tokens(&event.content));
+            estimated_original_tokens = estimated_original_tokens.saturating_add(event_tokens);
+            estimated_original_bytes = estimated_original_bytes.saturating_add(event.content.len());
 
             match (event.kind, event.criticality) {
                 (EventKind::WorkspaceDiff, _) => {
@@ -145,6 +179,7 @@ impl HandoffBuilder {
                 (_, Criticality::Compressible) => {
                     if self.deduplicate && !seen_compressible.insert(&event.content_hash) {
                         deduplicated_events = deduplicated_events.saturating_add(1);
+                        dedup_saved_tokens = dedup_saved_tokens.saturating_add(event_tokens);
                         continue;
                     }
                     compressible_blocks.push(format!(
@@ -177,20 +212,30 @@ impl HandoffBuilder {
         let remaining_budget = self.budget.max_tokens().saturating_sub(critical_tokens);
 
         let mut used_fallback = false;
+        let mut compression_ms = 0u64;
+        let mut compression_saved_tokens = 0usize;
         let narrative_final = if compressible_blocks.is_empty() {
             String::new()
         } else {
             let narrative_raw = compressible_blocks.join("\n\n");
+            let raw_narrative_tokens = count_tokens(&narrative_raw);
             let sub_limit = remaining_budget.max(1);
+            let started = Instant::now();
             let candidate = match TokenBudget::new(sub_limit)
                 .and_then(|sub_budget| compressor.compress(&narrative_raw, sub_budget))
             {
-                Ok(compressed) => compressed,
+                Ok(compressed) => {
+                    let compressed_tokens = count_tokens(&compressed);
+                    compression_saved_tokens =
+                        raw_narrative_tokens.saturating_sub(compressed_tokens);
+                    compressed
+                }
                 Err(_) => {
                     used_fallback = true;
                     narrative_raw
                 }
             };
+            compression_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             fit_compressible_to_budget(&candidate, remaining_budget)
         };
 
@@ -255,16 +300,35 @@ impl HandoffBuilder {
 
         rendered.push_str("</nex0_handoff>");
 
+        let estimated_final_bytes = rendered.len();
         let estimated_final_tokens = count_tokens(&rendered);
+        let baseline_full_history_tokens =
+            input.baseline_full_history_tokens.unwrap_or_else(|| {
+                full_history_event_tokens
+                    .saturating_add(input.spilled_payload_saved_tokens)
+                    .saturating_add(input.mcp_progressive_saved_tokens)
+            });
+        let savings = TokenSavingsBreakdown {
+            baseline_full_history_tokens,
+            checkpoint_saved_tokens,
+            dedup_saved_tokens,
+            fts5_and_ref_saved_tokens: input.spilled_payload_saved_tokens,
+            mcp_progressive_saved_tokens: input.mcp_progressive_saved_tokens,
+            compression_saved_tokens,
+        };
 
         HandoffPackage {
             session_id: input.session_id,
             target_runtime: input.target_runtime,
             through_event_id,
             rendered,
+            estimated_original_bytes,
+            estimated_final_bytes,
             estimated_original_tokens,
             estimated_final_tokens,
+            savings,
             deduplicated_events,
+            compression_ms,
             used_fallback,
             reconstructed,
         }
@@ -458,6 +522,9 @@ mod tests {
                 latest_workspace: Some(&snap),
                 retrieved_events: &retrieved,
                 tool_output_refs: &tool_refs,
+                baseline_full_history_tokens: None,
+                spilled_payload_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
             },
             &SummarizingMockCompressor,
         );
@@ -516,6 +583,9 @@ mod tests {
                 latest_workspace: None,
                 retrieved_events: &[],
                 tool_output_refs: &[],
+                baseline_full_history_tokens: None,
+                spilled_payload_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
             },
             &FailingCompressor,
         );
@@ -563,6 +633,9 @@ mod tests {
                 latest_workspace: None,
                 retrieved_events: &[],
                 tool_output_refs: &[],
+                baseline_full_history_tokens: None,
+                spilled_payload_saved_tokens: 0,
+                mcp_progressive_saved_tokens: 0,
             },
             &NoopCompressor,
         );

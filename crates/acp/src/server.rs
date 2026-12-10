@@ -16,7 +16,10 @@ use agent_client_protocol::v1::schema::{
     NewSessionResponse, PromptRequest, PromptResponse, SessionId as AcpSessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionResponse, StopReason, TextContent,
 };
-use kat0_nex0_context::{HandoffBuilder, HandoffInput, NoopCompressor};
+use kat0_nex0_context::{
+    HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
+    read_peak_rss_kb,
+};
 use kat0_nex0_core::config::Nex0Config;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
@@ -26,8 +29,8 @@ use kat0_nex0_core::runtime::{
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
-    RuntimeId, SessionEvent, SessionId, TokenBudget, ToolOutputRef, TurnId, TurnState,
-    WorkspaceSnapshot,
+    RuntimeId, SessionEvent, SessionId, TokenBudget, TokenMetricRecord, TokenSavingsBreakdown,
+    ToolOutputRef, TurnId, TurnState, WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::NewSessionEvent;
 use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager};
@@ -802,7 +805,7 @@ async fn execute_reserved_prompt(
             .await?;
 
     // 2. Build incremental handoff from confirmed checkpoint BEFORE appending current prompt.
-    let handoff_pkg = build_handoff_if_needed(
+    let mut active_handoff = build_handoff_if_needed(
         state,
         &session_id,
         &model.runtime_id,
@@ -813,7 +816,7 @@ async fn execute_reserved_prompt(
     )
     .await?;
 
-    if let Some(pkg) = &handoff_pkg {
+    if let Some((pkg, _backend)) = &active_handoff {
         let redacted_handoff = state.redactor.read().await.redact(&pkg.rendered);
         state
             .store
@@ -898,7 +901,7 @@ async fn execute_reserved_prompt(
         native_session: native_session.clone(),
         model_id: model.model_id.clone(),
         reasoning_effort: reasoning.clone(),
-        handoff_context: handoff_pkg.map(|pkg| pkg.rendered),
+        handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
         prompt: prompt_text.clone(),
         host_mediator: host_mediator.clone(),
     };
@@ -957,7 +960,7 @@ async fn execute_reserved_prompt(
             )
             .await?;
 
-            if let Some(pkg) = &reconstructed {
+            if let Some((pkg, _backend)) = &reconstructed {
                 let redacted_handoff = turn_redactor.redact(&pkg.rendered);
                 state
                     .store
@@ -974,6 +977,9 @@ async fn execute_reserved_prompt(
                     .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
             }
 
+            let retry_handoff_context = reconstructed.as_ref().map(|(pkg, _)| pkg.rendered.clone());
+            active_handoff = reconstructed;
+
             let retry_input = PromptInput {
                 session_id: session_id.clone(),
                 workspace_root: cwd.clone(),
@@ -981,7 +987,7 @@ async fn execute_reserved_prompt(
                 native_session,
                 model_id: model.model_id.clone(),
                 reasoning_effort: reasoning,
-                handoff_context: reconstructed.map(|pkg| pkg.rendered),
+                handoff_context: retry_handoff_context,
                 prompt: prompt_text,
                 host_mediator,
             };
@@ -1016,7 +1022,7 @@ async fn execute_reserved_prompt(
             .store
             .append_event(NewSessionEvent {
                 session_id: session_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
                 runtime_id: model.runtime_id.clone(),
                 kind: EventKind::AssistantMessage,
                 criticality: Criticality::Compressible,
@@ -1033,13 +1039,59 @@ async fn execute_reserved_prompt(
         state
             .store
             .set_checkpoint(Checkpoint {
-                session_id,
-                runtime_id: model.runtime_id,
+                session_id: session_id.clone(),
+                runtime_id: model.runtime_id.clone(),
                 last_confirmed_event_id: last_event_id,
                 updated_at_ms: now_epoch_ms(),
             })
             .await
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    }
+
+    // 8. Record disaggregated token telemetry strictly separating estimated handoff
+    //    savings from real token usage reported by the runtime.
+    if state.config.telemetry.tokens.enabled {
+        let metric = match active_handoff {
+            Some((pkg, backend)) => TokenMetricRecord {
+                metric_id: None,
+                session_id: session_id.clone(),
+                runtime_id: model.runtime_id.clone(),
+                turn_id,
+                estimated_original_bytes: pkg.estimated_original_bytes,
+                estimated_final_bytes: pkg.estimated_final_bytes,
+                estimated_original_tokens: pkg.estimated_original_tokens,
+                estimated_final_tokens: pkg.estimated_final_tokens,
+                savings: pkg.savings,
+                real_input_tokens: outcome.real_input_tokens,
+                real_output_tokens: outcome.real_output_tokens,
+                compression_ms: pkg.compression_ms,
+                peak_rss_kb: read_peak_rss_kb(),
+                used_fallback: pkg.used_fallback,
+                compressor_backend: backend,
+                recorded_at_ms: now_epoch_ms(),
+            },
+            None => TokenMetricRecord {
+                metric_id: None,
+                session_id: session_id.clone(),
+                runtime_id: model.runtime_id.clone(),
+                turn_id,
+                estimated_original_bytes: 0,
+                estimated_final_bytes: 0,
+                estimated_original_tokens: 0,
+                estimated_final_tokens: 0,
+                savings: TokenSavingsBreakdown::default(),
+                real_input_tokens: outcome.real_input_tokens,
+                real_output_tokens: outcome.real_output_tokens,
+                compression_ms: 0,
+                peak_rss_kb: read_peak_rss_kb(),
+                used_fallback: false,
+                compressor_backend: selected_compressor_label(&state.config).to_owned(),
+                recorded_at_ms: now_epoch_ms(),
+            },
+        };
+        if let Err(err) = state.store.record_token_metric(metric).await {
+            tracing::warn!("failed to persist token_metrics telemetry: {err}");
+        }
     }
 
     let stop_reason = match outcome.state {
@@ -1188,6 +1240,15 @@ async fn capture_and_record_workspace_drift(
     Ok(has_git_info.then_some(effective_snap))
 }
 
+fn selected_compressor_label(config: &Nex0Config) -> &'static str {
+    let comp = &config.context.compression;
+    if !comp.enabled || comp.backend.eq_ignore_ascii_case("noop") {
+        "noop"
+    } else {
+        "llmlingua-2-local"
+    }
+}
+
 async fn build_handoff_if_needed(
     state: &Arc<ServerState>,
     session_id: &SessionId,
@@ -1196,7 +1257,7 @@ async fn build_handoff_if_needed(
     active_workspace: Option<&WorkspaceSnapshot>,
     force_reconstruct: bool,
     exclude_event_id: Option<EventId>,
-) -> Result<Option<HandoffPackage>, JsonRpcError> {
+) -> Result<Option<(HandoffPackage, String)>, JsonRpcError> {
     if !state.config.session.context_handoff && !force_reconstruct {
         return Ok(None);
     }
@@ -1211,22 +1272,27 @@ async fn build_handoff_if_needed(
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
     };
 
-    let mut delta_events = state
+    let min_confirmed = checkpoint
+        .as_ref()
+        .map(|c| c.last_confirmed_event_id.0)
+        .unwrap_or(0);
+
+    // Fetch full session event history so HandoffBuilder accurately attributes
+    // checkpoint savings vs delta events without double counting.
+    let mut all_events = state
         .store
-        .list_events_after(
-            session_id.clone(),
-            checkpoint.as_ref().map(|c| c.last_confirmed_event_id),
-        )
+        .list_events_after(session_id.clone(), None)
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     if let Some(excluded) = exclude_event_id {
-        delta_events.retain(|ev| ev.event_id != excluded);
+        all_events.retain(|ev| ev.event_id != excluded);
     }
 
-    let has_meaningful_delta = delta_events
-        .iter()
-        .any(|ev| !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision));
+    let has_meaningful_delta = all_events.iter().any(|ev| {
+        ev.event_id.0 > min_confirmed
+            && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
+    });
     if !has_meaningful_delta {
         return Ok(None);
     }
@@ -1238,10 +1304,6 @@ async fn build_handoff_if_needed(
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     let retrieved_events = if state.config.context.retrieval.enabled {
-        let min_confirmed = checkpoint
-            .as_ref()
-            .map(|c| c.last_confirmed_event_id.0)
-            .unwrap_or(0);
         state
             .store
             .search_events(session_id.clone(), prompt_text.to_owned(), 5)
@@ -1254,33 +1316,70 @@ async fn build_handoff_if_needed(
         Vec::new()
     };
 
-    let tool_output_refs = collect_payload_refs_from_events(&state.store, &delta_events).await;
-    let delta_has_workspace_diff = delta_events
+    let delta_slice: Vec<SessionEvent> = all_events
+        .iter()
+        .filter(|ev| ev.event_id.0 > min_confirmed)
+        .cloned()
+        .collect();
+    let (tool_output_refs, spilled_payload_saved_tokens) =
+        collect_payload_refs_from_events(&state.store, &delta_slice).await;
+    let delta_has_workspace_diff = delta_slice
         .iter()
         .any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
+    let mcp_progressive_saved_tokens =
+        if state.config.mcp.enabled && state.config.mcp.tool_discovery == "progressive" {
+            match state.mcp_manager.read().await.as_ref() {
+                Some(mgr) => mgr
+                    .discovered_tool_count()
+                    .saturating_sub(3)
+                    .saturating_mul(120),
+                None => 0,
+            }
+        } else {
+            0
+        };
+
     let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-    let builder = HandoffBuilder::new(budget, state.config.context.deduplicate);
-    let pkg = builder.build(
-        HandoffInput {
-            session_id: session_id.clone(),
-            target_runtime: runtime_id.clone(),
+    let deduplicate = state.config.context.deduplicate;
+    let backend_label = selected_compressor_label(&state.config).to_owned();
+    let use_local_llmlingua = backend_label != "noop";
+    let session_id_owned = session_id.clone();
+    let runtime_id_owned = runtime_id.clone();
+    let workspace_owned = if delta_has_workspace_diff {
+        None
+    } else {
+        active_workspace.cloned()
+    };
+
+    // Offload CPU-bound BPE token counting & local compression to Tokio's blocking pool.
+    let pkg = tokio::task::spawn_blocking(move || {
+        let builder = HandoffBuilder::new(budget, deduplicate);
+        let input = HandoffInput {
+            session_id: session_id_owned,
+            target_runtime: runtime_id_owned,
             checkpoint: checkpoint.as_ref(),
-            events: &delta_events,
+            events: &all_events,
             tasks: &tasks,
-            latest_workspace: if delta_has_workspace_diff {
-                None
-            } else {
-                active_workspace
-            },
+            latest_workspace: workspace_owned.as_ref(),
             retrieved_events: &retrieved_events,
             tool_output_refs: &tool_output_refs,
-        },
-        &NoopCompressor,
-    );
+            baseline_full_history_tokens: None,
+            spilled_payload_saved_tokens,
+            mcp_progressive_saved_tokens,
+        };
+        if use_local_llmlingua {
+            let compressor = Llmlingua2Compressor::local_default();
+            builder.build(input, &compressor)
+        } else {
+            builder.build(input, &NoopCompressor)
+        }
+    })
+    .await
+    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))?;
 
-    Ok(Some(pkg))
+    Ok(Some((pkg, backend_label)))
 }
 
 async fn maybe_spill_large_output(
@@ -1305,9 +1404,10 @@ async fn maybe_spill_large_output(
 async fn collect_payload_refs_from_events(
     store: &AsyncSqliteStore,
     events: &[SessionEvent],
-) -> Vec<ToolOutputRef> {
+) -> (Vec<ToolOutputRef>, usize) {
     const PREFIX: &str = "[payload_ref:";
     let mut refs = Vec::new();
+    let mut saved_tokens = 0usize;
     for event in events {
         let mut rest = event.content.as_str();
         while let Some(pos) = rest.find(PREFIX) {
@@ -1319,17 +1419,22 @@ async fn collect_payload_refs_from_events(
             if let Ok(hash) = ContentHash::from_hex(hex.to_owned())
                 && let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
             {
-                let preview = String::from_utf8_lossy(&blob.content_bytes);
+                let full_text = String::from_utf8_lossy(&blob.content_bytes);
+                let preview = truncate_utf8(&full_text, 120).to_owned();
+                let full_tokens = count_tokens(&full_text);
+                let preview_tokens = count_tokens(&preview);
+                saved_tokens =
+                    saved_tokens.saturating_add(full_tokens.saturating_sub(preview_tokens));
                 refs.push(ToolOutputRef {
                     blob_hash: hash,
                     byte_len: blob.content_bytes.len(),
-                    preview: truncate_utf8(&preview, 120).to_owned(),
+                    preview,
                 });
             }
             rest = &after[end + 1..];
         }
     }
-    refs
+    (refs, saved_tokens)
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> &str {

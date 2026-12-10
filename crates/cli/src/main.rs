@@ -12,7 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use kat0_nex0_acp::AcpServer;
-use kat0_nex0_context::{HandoffBuilder, NoopCompressor, count_tokens};
+use kat0_nex0_context::{
+    ContextBenchmarkReport, HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor,
+    count_tokens, run_context_benchmark,
+};
 use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
@@ -85,6 +88,11 @@ enum Commands {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// Run Context Optimization Engine diagnostics and reproducible benchmarks.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
     /// Manage explicit workspace trust authorizations.
     Workspace {
         #[command(subcommand)]
@@ -147,6 +155,19 @@ enum SessionAction {
         /// Maximum number of recent events to display.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContextAction {
+    /// Run the reproducible multilingual Context Optimization benchmark (Baseline vs Structural vs Local LLMLingua-2).
+    Bench {
+        /// Number of timed iterations per strategy (1..=50).
+        #[arg(long, default_value_t = 5)]
+        iterations: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -353,6 +374,7 @@ async fn format_session_show(
     let checkpoints = store.list_checkpoints(session_id.clone()).await?;
     let tasks = store.list_tasks(session_id.clone()).await?;
     let snapshot = store.latest_workspace_snapshot(session_id.clone()).await?;
+    let metrics = store.list_token_metrics(session_id.clone()).await?;
     let events = store.list_events_after(session_id.clone(), None).await?;
 
     let mut out = String::new();
@@ -412,6 +434,44 @@ async fn format_session_show(
         out.push_str("  (none)\n");
     }
 
+    out.push_str("Token metrics (estimated handoff vs real runtime usage):\n");
+    if metrics.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for m in &metrics {
+            let real_in = m
+                .real_input_tokens
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            let real_out = m
+                .real_output_tokens
+                .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+            let rss = m.peak_rss_kb.map_or_else(
+                || "n/a".to_owned(),
+                |kb| format!("{:.1}MiB", kb as f64 / 1024.0),
+            );
+            out.push_str(&format!(
+                "  - {} @ {}: est_handoff={}->{} tok ({}->{} B), saved[cp={}, dedup={}, ref={}, mcp={}, comp={}], real_runtime=[in={}, out={}], backend={}, comp_ms={}, rss={}, fallback={}\n",
+                m.turn_id.as_str(),
+                m.runtime_id,
+                m.estimated_original_tokens,
+                m.estimated_final_tokens,
+                m.estimated_original_bytes,
+                m.estimated_final_bytes,
+                m.savings.checkpoint_saved_tokens,
+                m.savings.dedup_saved_tokens,
+                m.savings.fts5_and_ref_saved_tokens,
+                m.savings.mcp_progressive_saved_tokens,
+                m.savings.compression_saved_tokens,
+                real_in,
+                real_out,
+                m.compressor_backend,
+                m.compression_ms,
+                rss,
+                m.used_fallback,
+            ));
+        }
+    }
+
     let total_events = events.len();
     let est_tokens: usize = events.iter().map(|e| count_tokens(&e.content)).sum();
     let skip = total_events.saturating_sub(limit);
@@ -456,6 +516,49 @@ async fn format_workspace_audit(
         ));
     }
     Ok(out)
+}
+
+fn format_context_benchmark(report: &ContextBenchmarkReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "kat0-nex0 context bench ({} corpus cases x {} iterations)\n",
+        report.corpus_cases, report.iterations
+    ));
+    out.push_str(&format!(
+        "Reference model spec: {} (license={}, window={} tok, est_disk={} MiB, est_ram={} MiB)\n",
+        LLMLINGUA2_MULTILINGUAL_SPEC.model_id,
+        LLMLINGUA2_MULTILINGUAL_SPEC.spdx_license,
+        LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
+        LLMLINGUA2_MULTILINGUAL_SPEC.disk_footprint_mb,
+        LLMLINGUA2_MULTILINGUAL_SPEC.peak_ram_mb,
+    ));
+    out.push_str(
+        "--------------------------------------------------------------------------------\n",
+    );
+    for s in &report.strategies {
+        let rss = s.peak_rss_kb.map_or_else(
+            || "n/a".to_owned(),
+            |kb| format!("{:.1} MiB", kb as f64 / 1024.0),
+        );
+        out.push_str(&format!(
+            "- {}\n  tokens: {} -> {} (net savings: {:.1}%)\n  breakdown (disjoint): checkpoint={}, dedup={}, fts5/ref={}, mcp_prog={}, compression={}\n  latency: avg={:.2}ms, p95={:.2}ms | peak_rss={} | critical_preserved={:.1}% | fallbacks={}\n",
+            s.strategy_name,
+            s.baseline_tokens,
+            s.final_tokens,
+            s.net_savings_pct,
+            s.savings.checkpoint_saved_tokens,
+            s.savings.dedup_saved_tokens,
+            s.savings.fts5_and_ref_saved_tokens,
+            s.savings.mcp_progressive_saved_tokens,
+            s.savings.compression_saved_tokens,
+            s.avg_latency_ms,
+            s.p95_latency_ms,
+            rss,
+            s.critical_preservation_pct,
+            s.fallback_count,
+        ));
+    }
+    out
 }
 
 fn truncate_utf8_preview(input: &str, max_bytes: usize) -> &str {
@@ -513,11 +616,13 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
     let _baseline = NoopCompressor;
     println!(
-        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({})",
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({}, fallback={}, ref_window={})",
         config.context.strategy,
         budget.max_tokens(),
         config.context.compression.engine,
-        config.context.compression.backend
+        config.context.compression.backend,
+        config.context.compression.fallback,
+        LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
     );
 
     let broker_bind = BrokerBindTarget::ephemeral_loopback();
@@ -802,6 +907,27 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Context { action } => {
+            match action {
+                ContextAction::Bench { iterations, json } => {
+                    let report =
+                        tokio::task::spawn_blocking(move || run_context_benchmark(iterations))
+                            .await
+                            .map_err(|err| {
+                                CoreError::Compression(format!("benchmark worker failed: {err}"))
+                            })??;
+                    if json {
+                        let rendered = serde_json::to_string_pretty(&report).map_err(|err| {
+                            CoreError::Compression(format!("failed to serialize benchmark: {err}"))
+                        })?;
+                        println!("{rendered}");
+                    } else {
+                        print!("{}", format_context_benchmark(&report));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Workspace { action } => {
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
             match action {
@@ -1071,6 +1197,60 @@ mod tests {
         assert!(rendered.contains("revoke"));
         assert!(rendered.contains("grant"));
         assert!(rendered.contains("/workspace/audit-demo"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn format_session_show_renders_token_metrics_and_context_benchmark_table()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::session::{
+            RuntimeId, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+        };
+
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let sid = SessionId::new("sess-metrics-cli")?;
+        store
+            .ensure_session(sid.clone(), None, 1_700_000_000_000)
+            .await?;
+        store
+            .record_token_metric(TokenMetricRecord {
+                metric_id: None,
+                session_id: sid.clone(),
+                runtime_id: RuntimeId::new("antigravity")?,
+                turn_id: TurnId::new("turn-2")?,
+                estimated_original_bytes: 2_000,
+                estimated_final_bytes: 900,
+                estimated_original_tokens: 500,
+                estimated_final_tokens: 220,
+                savings: TokenSavingsBreakdown {
+                    baseline_full_history_tokens: 1_000,
+                    checkpoint_saved_tokens: 500,
+                    dedup_saved_tokens: 80,
+                    fts5_and_ref_saved_tokens: 0,
+                    mcp_progressive_saved_tokens: 120,
+                    compression_saved_tokens: 80,
+                },
+                real_input_tokens: Some(310),
+                real_output_tokens: Some(64),
+                compression_ms: 2,
+                peak_rss_kb: Some(40_960),
+                used_fallback: false,
+                compressor_backend: "llmlingua-2-local".to_owned(),
+                recorded_at_ms: 1_700_000_000_100,
+            })
+            .await?;
+
+        let rendered = format_session_show(&store, &sid, 10).await?;
+        assert!(rendered.contains("Token metrics (estimated handoff vs real runtime usage):"));
+        assert!(rendered.contains("est_handoff=500->220 tok"));
+        assert!(rendered.contains("real_runtime=[in=310, out=64]"));
+        assert!(rendered.contains("backend=llmlingua-2-local"));
+
+        let bench = run_context_benchmark(2)?;
+        let table = format_context_benchmark(&bench);
+        assert!(table.contains("Baseline (no optimization)"));
+        assert!(table.contains("Structural + Local LLMLingua-2"));
+        assert!(table.contains("critical_preserved=100.0%"));
         Ok(())
     }
 }

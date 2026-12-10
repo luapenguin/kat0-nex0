@@ -492,6 +492,85 @@ pub struct ToolOutputRef {
     pub preview: String,
 }
 
+/// Disaggregated, non-double-counted token savings attribution for a handoff.
+///
+/// Every bucket represents a disjoint reduction stage so their sum never
+/// double-counts overlapping optimizations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSavingsBreakdown {
+    /// Estimated token count of naive full-history replay before optimization.
+    pub baseline_full_history_tokens: usize,
+    /// Tokens omitted because earlier events were already confirmed by checkpoint.
+    pub checkpoint_saved_tokens: usize,
+    /// Tokens eliminated by `blake3` deduplication of repeated non-critical events.
+    pub dedup_saved_tokens: usize,
+    /// Tokens saved by spilling oversized outputs to `payload_blobs` and selective FTS5.
+    pub fts5_and_ref_saved_tokens: usize,
+    /// Tokens saved by progressive MCP tool discovery relative to full schema injection.
+    pub mcp_progressive_saved_tokens: usize,
+    /// Net tokens eliminated by local prompt compression on eligible narrative.
+    pub compression_saved_tokens: usize,
+}
+
+impl TokenSavingsBreakdown {
+    /// Returns the total attributed savings across all disjoint stages, capped
+    /// strictly at `baseline_full_history_tokens` to prevent double counting.
+    #[must_use]
+    pub fn total_attributed_saved_tokens(&self) -> usize {
+        let raw_sum = self
+            .checkpoint_saved_tokens
+            .saturating_add(self.dedup_saved_tokens)
+            .saturating_add(self.fts5_and_ref_saved_tokens)
+            .saturating_add(self.mcp_progressive_saved_tokens)
+            .saturating_add(self.compression_saved_tokens);
+        if self.baseline_full_history_tokens == 0 {
+            raw_sum
+        } else {
+            raw_sum.min(self.baseline_full_history_tokens)
+        }
+    }
+}
+
+/// Persisted telemetry record in SQLite `token_metrics`.
+///
+/// Strictly separates estimated handoff savings from real token usage reported
+/// by each external runtime (never conflated with subscription quotas).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMetricRecord {
+    /// Monotonic SQLite row identifier, populated on read.
+    pub metric_id: Option<u64>,
+    /// Logical session identifier.
+    pub session_id: SessionId,
+    /// Runtime that executed the turn.
+    pub runtime_id: RuntimeId,
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// Estimated raw handoff bytes before optimization.
+    pub estimated_original_bytes: usize,
+    /// Estimated final handoff bytes after optimization.
+    pub estimated_final_bytes: usize,
+    /// Estimated token count before compression (delta input).
+    pub estimated_original_tokens: usize,
+    /// Estimated token count of final rendered handoff.
+    pub estimated_final_tokens: usize,
+    /// Disaggregated savings attribution without double counting.
+    pub savings: TokenSavingsBreakdown,
+    /// Real input tokens reported directly by the runtime (never estimated).
+    pub real_input_tokens: Option<u64>,
+    /// Real output tokens reported directly by the runtime (never estimated).
+    pub real_output_tokens: Option<u64>,
+    /// Elapsed local compression latency in milliseconds.
+    pub compression_ms: u64,
+    /// Optional process peak resident memory (RSS) in KiB observed on host.
+    pub peak_rss_kb: Option<u64>,
+    /// `true` when local compression failed/skipped and safe uncompressed fallback ran.
+    pub used_fallback: bool,
+    /// Compression backend label (`noop`, `llmlingua-2-local`, `llmlingua-reference`).
+    pub compressor_backend: String,
+    /// Timestamp in Unix epoch milliseconds.
+    pub recorded_at_ms: i64,
+}
+
 /// A rendered handoff package prepared for a target runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffPackage {
@@ -503,12 +582,20 @@ pub struct HandoffPackage {
     pub through_event_id: Option<EventId>,
     /// Delimited handoff payload (never echoed as a user chat message).
     pub rendered: String,
+    /// Estimated byte size before optimization.
+    pub estimated_original_bytes: usize,
+    /// Estimated byte size of final rendered handoff.
+    pub estimated_final_bytes: usize,
     /// Estimated token count before compression.
     pub estimated_original_tokens: usize,
     /// Estimated token count after optimization.
     pub estimated_final_tokens: usize,
+    /// Disaggregated savings attribution without double counting.
+    pub savings: TokenSavingsBreakdown,
     /// Number of duplicate non-critical events skipped via `blake3`.
     pub deduplicated_events: usize,
+    /// Elapsed compression latency in milliseconds.
+    pub compression_ms: u64,
     /// Whether the compressor failed and safe uncompressed fallback was used.
     pub used_fallback: bool,
     /// `true` when rebuilt conservatively without relying on a prior checkpoint.
@@ -549,5 +636,28 @@ mod tests {
         assert!(SessionId::new("").is_err());
         assert!(SessionId::new("bad/path/../id").is_err());
         assert!(SessionId::new("shared-session-001").is_ok());
+    }
+
+    #[test]
+    fn token_savings_breakdown_prevents_double_counting() {
+        let breakdown = TokenSavingsBreakdown {
+            baseline_full_history_tokens: 1_000,
+            checkpoint_saved_tokens: 600,
+            dedup_saved_tokens: 150,
+            fts5_and_ref_saved_tokens: 100,
+            mcp_progressive_saved_tokens: 50,
+            compression_saved_tokens: 80,
+        };
+        assert_eq!(breakdown.total_attributed_saved_tokens(), 980);
+
+        let capped = TokenSavingsBreakdown {
+            baseline_full_history_tokens: 500,
+            checkpoint_saved_tokens: 400,
+            dedup_saved_tokens: 200,
+            fts5_and_ref_saved_tokens: 0,
+            mcp_progressive_saved_tokens: 0,
+            compression_saved_tokens: 100,
+        };
+        assert_eq!(capped.total_attributed_saved_tokens(), 500);
     }
 }

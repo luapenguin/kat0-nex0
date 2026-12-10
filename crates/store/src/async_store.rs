@@ -13,7 +13,7 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
-    WorkspaceSnapshot,
+    TokenMetricRecord, WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use tokio::sync::{mpsc, oneshot};
@@ -166,6 +166,14 @@ enum StoreCommand {
         workspace_root: Option<CanonicalWorkspaceRoot>,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<PermissionAuditRecord>, CoreError>>,
+    },
+    RecordTokenMetric {
+        metric: TokenMetricRecord,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListTokenMetrics {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<TokenMetricRecord>, CoreError>>,
     },
 }
 
@@ -577,6 +585,21 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Persists a disaggregated token telemetry record into `token_metrics`.
+    pub async fn record_token_metric(&self, metric: TokenMetricRecord) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::RecordTokenMetric { metric, reply })
+            .await
+    }
+
+    /// Lists recorded token metrics for `session_id` in chronological order.
+    pub async fn list_token_metrics(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<TokenMetricRecord>, CoreError> {
+        self.request(|reply| StoreCommand::ListTokenMetrics { session_id, reply })
+            .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -746,6 +769,12 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             reply,
         } => {
             let _ = reply.send(store.list_permission_audit(workspace_root.as_ref(), limit));
+        }
+        StoreCommand::RecordTokenMetric { metric, reply } => {
+            let _ = reply.send(store.record_token_metric(&metric));
+        }
+        StoreCommand::ListTokenMetrics { session_id, reply } => {
+            let _ = reply.send(store.list_token_metrics(&session_id));
         }
     }
 }
