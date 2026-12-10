@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{Checkpoint, EventId, RuntimeId, SessionEvent, SessionId};
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use tokio::sync::{mpsc, oneshot};
@@ -70,6 +71,26 @@ enum StoreCommand {
         workspace_root: CanonicalWorkspaceRoot,
         revoked_at_ms: i64,
         reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    GetCachedCatalog {
+        runtime_id: RuntimeId,
+        reply: oneshot::Sender<Result<Option<CachedCatalogRecord>, CoreError>>,
+    },
+    PutCachedCatalog {
+        record: CachedCatalogRecord,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    UpsertRuntimeSession {
+        session_id: SessionId,
+        handle: NativeSessionHandle,
+        status: String,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    GetRuntimeSession {
+        session_id: SessionId,
+        runtime_id: RuntimeId,
+        reply: oneshot::Sender<Result<Option<NativeSessionHandle>, CoreError>>,
     },
 }
 
@@ -276,6 +297,54 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Fetches a cached model catalog record for `runtime_id`, if present.
+    pub async fn get_cached_catalog(
+        &self,
+        runtime_id: RuntimeId,
+    ) -> Result<Option<CachedCatalogRecord>, CoreError> {
+        self.request(|reply| StoreCommand::GetCachedCatalog { runtime_id, reply })
+            .await
+    }
+
+    /// Persists or updates a cached model catalog record.
+    pub async fn put_cached_catalog(&self, record: CachedCatalogRecord) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::PutCachedCatalog { record, reply })
+            .await
+    }
+
+    /// Persists or updates the mapping from a logical session to a native runtime session.
+    pub async fn upsert_runtime_session(
+        &self,
+        session_id: SessionId,
+        handle: NativeSessionHandle,
+        status: impl Into<String>,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        let status = status.into();
+        self.request(|reply| StoreCommand::UpsertRuntimeSession {
+            session_id,
+            handle,
+            status,
+            updated_at_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Fetches the mapped native runtime session handle for `(session_id, runtime_id)`.
+    pub async fn get_runtime_session(
+        &self,
+        session_id: SessionId,
+        runtime_id: RuntimeId,
+    ) -> Result<Option<NativeSessionHandle>, CoreError> {
+        self.request(|reply| StoreCommand::GetRuntimeSession {
+            session_id,
+            runtime_id,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -349,6 +418,33 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             reply,
         } => {
             let _ = reply.send(store.revoke_workspace_trust(&workspace_root, revoked_at_ms));
+        }
+        StoreCommand::GetCachedCatalog { runtime_id, reply } => {
+            let _ = reply.send(store.get_cached_catalog(&runtime_id));
+        }
+        StoreCommand::PutCachedCatalog { record, reply } => {
+            let _ = reply.send(store.put_cached_catalog(&record));
+        }
+        StoreCommand::UpsertRuntimeSession {
+            session_id,
+            handle,
+            status,
+            updated_at_ms,
+            reply,
+        } => {
+            let _ = reply.send(store.upsert_runtime_session(
+                &session_id,
+                &handle,
+                &status,
+                updated_at_ms,
+            ));
+        }
+        StoreCommand::GetRuntimeSession {
+            session_id,
+            runtime_id,
+            reply,
+        } => {
+            let _ = reply.send(store.get_runtime_session(&session_id, &runtime_id));
         }
     }
 }

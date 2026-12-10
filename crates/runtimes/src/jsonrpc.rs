@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bounded, secret-redacting NDJSON JSON-RPC 2.0 framing and child-process
+//! client shared across ACP and App Server adapters.
+
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kat0_nex0_core::config::PayloadLimits;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::redaction::{WireDirection, WireTracer};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
+
+use crate::supervisor::{ManagedProcess, ShutdownStage};
+
+/// Standard JSON-RPC 2.0 parse error code.
+pub(crate) const ERR_PARSE: i64 = -32700;
+/// Standard JSON-RPC 2.0 invalid request error code.
+pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
+/// Standard JSON-RPC 2.0 method not found error code.
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+/// Standard JSON-RPC 2.0 invalid params error code.
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+/// Standard JSON-RPC 2.0 internal error code.
+pub const ERR_INTERNAL: i64 = -32603;
+
+/// Structured JSON-RPC 2.0 error payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    /// Numeric JSON-RPC error code.
+    pub code: i64,
+    /// Human-readable error message (never contains secrets).
+    pub message: String,
+    /// Optional structured error details.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl JsonRpcError {
+    /// Creates a new JSON-RPC error without extra data.
+    #[must_use]
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// Decoded inbound JSON-RPC 2.0 frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboundFrame {
+    /// Request expecting a response carrying the same `id`.
+    Request {
+        /// Request identifier (`string` or `number`).
+        id: Value,
+        /// JSON-RPC method name.
+        method: String,
+        /// Optional request parameters (defaults to `{}` when omitted).
+        params: Value,
+    },
+    /// One-way notification (no `id` field).
+    Notification {
+        /// JSON-RPC notification method name.
+        method: String,
+        /// Optional notification parameters.
+        params: Value,
+    },
+    /// Response to an outbound request.
+    Response {
+        /// Matching request identifier.
+        id: Value,
+        /// Successful result payload, if any.
+        result: Option<Value>,
+        /// Error payload, if the request failed.
+        error: Option<JsonRpcError>,
+    },
+}
+
+/// Parses a single JSON-RPC 2.0 line into a typed [`InboundFrame`].
+pub fn parse_frame(line: &str) -> Result<InboundFrame, JsonRpcError> {
+    let raw: Value = serde_json::from_str(line)
+        .map_err(|err| JsonRpcError::new(ERR_PARSE, format!("malformed JSON: {err}")))?;
+    let Some(obj) = raw.as_object() else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_REQUEST,
+            "JSON-RPC frame must be an object",
+        ));
+    };
+
+    if let Some(method_val) = obj.get("method") {
+        let Some(method) = method_val.as_str() else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_REQUEST,
+                "JSON-RPC method must be a string",
+            ));
+        };
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+        if let Some(id) = obj.get("id") {
+            Ok(InboundFrame::Request {
+                id: id.clone(),
+                method: method.to_owned(),
+                params,
+            })
+        } else {
+            Ok(InboundFrame::Notification {
+                method: method.to_owned(),
+                params,
+            })
+        }
+    } else if let Some(id) = obj.get("id") {
+        let error = match obj.get("error") {
+            Some(err_val) if !err_val.is_null() => Some(
+                serde_json::from_value::<JsonRpcError>(err_val.clone()).map_err(|err| {
+                    JsonRpcError::new(ERR_INVALID_REQUEST, format!("invalid error object: {err}"))
+                })?,
+            ),
+            _ => None,
+        };
+        let result = obj.get("result").cloned();
+        Ok(InboundFrame::Response {
+            id: id.clone(),
+            result,
+            error,
+        })
+    } else {
+        Err(JsonRpcError::new(
+            ERR_INVALID_REQUEST,
+            "JSON-RPC frame must contain either 'method' or 'id'",
+        ))
+    }
+}
+
+/// Builds a JSON-RPC 2.0 success response object.
+#[must_use]
+pub fn build_response_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+/// Builds a JSON-RPC 2.0 error response object.
+#[must_use]
+pub fn build_response_err(id: Value, error: &JsonRpcError) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": error,
+    })
+}
+
+/// Builds a JSON-RPC 2.0 notification object.
+#[must_use]
+pub fn build_notification(method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    })
+}
+
+/// Builds a JSON-RPC 2.0 request object.
+#[must_use]
+pub(crate) fn build_request(id: u64, method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+}
+
+/// Reads one newline-delimited frame enforcing `limits.max_message_bytes`
+/// without allocating unbounded memory.
+///
+/// Returns `Ok(None)` on clean EOF.
+pub async fn read_bounded_line<R>(
+    reader: &mut R,
+    limits: PayloadLimits,
+) -> Result<Option<String>, CoreError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let max_bytes = limits.max_message_bytes;
+    let mut collected = Vec::new();
+    let mut exceeded = false;
+    let mut total_seen: usize = 0;
+
+    loop {
+        let available = reader.fill_buf().await.map_err(|err| {
+            CoreError::Runtime(format!("I/O error reading JSON-RPC frame: {err}"))
+        })?;
+
+        if available.is_empty() {
+            if exceeded {
+                return Err(CoreError::BudgetExceeded {
+                    requested: total_seen,
+                    limit: max_bytes,
+                });
+            }
+            if collected.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let segment = &available[..nl_pos];
+            total_seen = total_seen.saturating_add(segment.len());
+            if !exceeded {
+                if collected.len().saturating_add(segment.len()) > max_bytes {
+                    exceeded = true;
+                } else {
+                    collected.extend_from_slice(segment);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if exceeded {
+                return Err(CoreError::BudgetExceeded {
+                    requested: total_seen,
+                    limit: max_bytes,
+                });
+            }
+            break;
+        }
+
+        let len = available.len();
+        total_seen = total_seen.saturating_add(len);
+        if !exceeded {
+            if collected.len().saturating_add(len) > max_bytes {
+                exceeded = true;
+                collected.clear();
+            } else {
+                collected.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+
+    if collected.last() == Some(&b'\r') {
+        collected.pop();
+    }
+
+    String::from_utf8(collected)
+        .map(Some)
+        .map_err(|err| CoreError::Runtime(format!("non-UTF-8 JSON-RPC frame: {err}")))
+}
+
+/// Serializes and writes one newline-delimited JSON-RPC frame, enforcing
+/// `limits.max_message_bytes` and emitting a redacted `--trace-wire` line when enabled.
+pub async fn write_bounded_frame<W>(
+    writer: &mut W,
+    frame: &Value,
+    channel: &str,
+    limits: PayloadLimits,
+    tracer: &WireTracer,
+) -> Result<(), CoreError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let serialized = serde_json::to_string(frame)
+        .map_err(|err| CoreError::Runtime(format!("failed to serialize JSON-RPC frame: {err}")))?;
+    limits.check_message_bytes(serialized.len())?;
+
+    if let Some(trace_line) = tracer.format_frame(channel, WireDirection::Outbound, &serialized) {
+        eprintln!("{trace_line}");
+    }
+
+    writer
+        .write_all(serialized.as_bytes())
+        .await
+        .map_err(|err| CoreError::Runtime(format!("I/O error writing JSON-RPC frame: {err}")))?;
+    writer
+        .write_all(b"\n")
+        .await
+        .map_err(|err| CoreError::Runtime(format!("I/O error writing frame newline: {err}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| CoreError::Runtime(format!("I/O error flushing JSON-RPC stream: {err}")))?;
+    Ok(())
+}
+
+/// Cloneable, short-lock handle for writing JSON-RPC notifications (such as
+/// `session/cancel` or `turn/cancel`) to a child's `stdin` concurrently while
+/// another task awaits `stdout`.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildStdinHandle {
+    channel: &'static str,
+    stdin: Arc<Mutex<ChildStdin>>,
+    limits: PayloadLimits,
+    tracer: WireTracer,
+}
+
+impl ChildStdinHandle {
+    /// Writes a single JSON-RPC notification frame immediately to child `stdin`.
+    pub(crate) async fn send_notification(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(), CoreError> {
+        let frame = build_notification(method, params);
+        let mut stdin = self.stdin.lock().await;
+        write_bounded_frame(&mut *stdin, &frame, self.channel, self.limits, &self.tracer).await
+    }
+
+    async fn write_frame(&self, frame: &Value) -> Result<(), CoreError> {
+        let mut stdin = self.stdin.lock().await;
+        write_bounded_frame(&mut *stdin, frame, self.channel, self.limits, &self.tracer).await
+    }
+}
+
+/// Supervised child-process JSON-RPC 2.0 client over STDIO pipes.
+#[derive(Debug)]
+pub(crate) struct ChildJsonRpcClient {
+    channel: &'static str,
+    process: ManagedProcess,
+    stdin: ChildStdinHandle,
+    stdout: BufReader<ChildStdout>,
+    limits: PayloadLimits,
+    tracer: WireTracer,
+    next_id: u64,
+}
+
+impl ChildJsonRpcClient {
+    /// Spawns a child process inside its own Unix process group and attaches
+    /// bounded NDJSON JSON-RPC pipes.
+    pub(crate) fn spawn(
+        channel: &'static str,
+        program: &str,
+        args: &[String],
+        limits: PayloadLimits,
+        tracer: WireTracer,
+    ) -> Result<Self, CoreError> {
+        let mut process =
+            ManagedProcess::spawn(program, args, Stdio::piped(), Stdio::piped(), Stdio::null())
+                .map_err(|err| {
+                    CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}"))
+                })?;
+
+        let stdin_pipe = process
+            .take_stdin()
+            .ok_or_else(|| CoreError::Runtime("child process missing piped stdin".to_owned()))?;
+        let stdout = process
+            .take_stdout()
+            .ok_or_else(|| CoreError::Runtime("child process missing piped stdout".to_owned()))?;
+
+        let stdin = ChildStdinHandle {
+            channel,
+            stdin: Arc::new(Mutex::new(stdin_pipe)),
+            limits,
+            tracer: tracer.clone(),
+        };
+
+        Ok(Self {
+            channel,
+            process,
+            stdin,
+            stdout: BufReader::new(stdout),
+            limits,
+            tracer,
+            next_id: 1,
+        })
+    }
+
+    /// Returns a cloneable writer handle safe to use concurrently during active turns.
+    pub(crate) fn stdin_handle(&self) -> ChildStdinHandle {
+        self.stdin.clone()
+    }
+
+    /// Sends a JSON-RPC notification without awaiting a response.
+    pub(crate) async fn send_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(), CoreError> {
+        self.stdin.send_notification(method, params).await
+    }
+
+    /// Sends a JSON-RPC request and awaits the matching response within `timeout`,
+    /// forwarding any interleaved notifications to `on_notification`.
+    pub(crate) async fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        mut on_notification: impl FnMut(&str, &Value),
+    ) -> Result<Value, CoreError> {
+        let request_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let expected_id = json!(request_id);
+
+        let frame = build_request(request_id, method, params);
+        self.stdin.write_frame(&frame).await?;
+
+        let wait_fut = async {
+            loop {
+                let Some(line) = read_bounded_line(&mut self.stdout, self.limits).await? else {
+                    return Err(CoreError::Runtime(format!(
+                        "{} runtime closed stdout before responding to '{method}'",
+                        self.channel
+                    )));
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(trace_line) =
+                    self.tracer
+                        .format_frame(self.channel, WireDirection::Inbound, &line)
+                {
+                    eprintln!("{trace_line}");
+                }
+                let parsed = match parse_frame(&line) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel = self.channel,
+                            code = err.code,
+                            "ignoring non-JSON-RPC line from runtime"
+                        );
+                        continue;
+                    }
+                };
+                match parsed {
+                    InboundFrame::Notification {
+                        method: notif_method,
+                        params: notif_params,
+                    } => {
+                        on_notification(&notif_method, &notif_params);
+                    }
+                    InboundFrame::Request {
+                        id, method: req_m, ..
+                    } => {
+                        // Stage 1 PoC: politely decline unsolicited client callbacks until Stage 4
+                        // Workspace Permission Manager wires proxy-approver mediation.
+                        let err = JsonRpcError::new(
+                            ERR_METHOD_NOT_FOUND,
+                            format!("client callback '{req_m}' is not supported yet"),
+                        );
+                        let resp = build_response_err(id, &err);
+                        self.stdin.write_frame(&resp).await?;
+                    }
+                    InboundFrame::Response { id, result, error } => {
+                        if id != expected_id {
+                            continue;
+                        }
+                        if let Some(err) = error {
+                            return Err(CoreError::Runtime(format!(
+                                "{} RPC error {} on '{method}': {}",
+                                self.channel, err.code, err.message
+                            )));
+                        }
+                        return Ok(result.unwrap_or(Value::Null));
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(timeout, wait_fut).await.map_err(|_| {
+            CoreError::Runtime(format!(
+                "{} timed out waiting {}ms for '{method}'",
+                self.channel,
+                timeout.as_millis()
+            ))
+        })?
+    }
+
+    /// Reads notifications until `is_done` returns `Some(T)` or `timeout` elapses.
+    pub(crate) async fn read_notifications_until<T>(
+        &mut self,
+        timeout: Duration,
+        mut on_notification: impl FnMut(&str, &Value) -> Option<T>,
+    ) -> Result<T, CoreError> {
+        let wait_fut = async {
+            loop {
+                let Some(line) = read_bounded_line(&mut self.stdout, self.limits).await? else {
+                    return Err(CoreError::Runtime(format!(
+                        "{} runtime exited while streaming turn",
+                        self.channel
+                    )));
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(trace_line) =
+                    self.tracer
+                        .format_frame(self.channel, WireDirection::Inbound, &line)
+                {
+                    eprintln!("{trace_line}");
+                }
+                let Ok(parsed) = parse_frame(&line) else {
+                    continue;
+                };
+                match parsed {
+                    InboundFrame::Notification { method, params } => {
+                        if let Some(done) = on_notification(&method, &params) {
+                            return Ok(done);
+                        }
+                    }
+                    InboundFrame::Request { id, method, .. } => {
+                        let err = JsonRpcError::new(
+                            ERR_METHOD_NOT_FOUND,
+                            format!("client callback '{method}' is not supported yet"),
+                        );
+                        let resp = build_response_err(id, &err);
+                        self.stdin.write_frame(&resp).await?;
+                    }
+                    InboundFrame::Response { .. } => {}
+                }
+            }
+        };
+
+        tokio::time::timeout(timeout, wait_fut).await.map_err(|_| {
+            CoreError::Runtime(format!(
+                "{} timed out after {}ms while streaming turn",
+                self.channel,
+                timeout.as_millis()
+            ))
+        })?
+    }
+
+    /// Terminates the supervised child process group cleanly (`SIGTERM -> grace -> SIGKILL`).
+    pub(crate) async fn shutdown(&mut self, grace: Duration) -> ShutdownStage {
+        self.process.shutdown_gracefully(grace).await
+    }
+}

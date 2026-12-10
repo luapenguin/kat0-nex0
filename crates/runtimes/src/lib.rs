@@ -9,7 +9,13 @@
 
 #![forbid(unsafe_code)]
 
+mod antigravity;
+mod codex;
+pub mod jsonrpc;
+mod registry;
 mod supervisor;
+
+pub use registry::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, UnifiedCatalog};
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -292,6 +298,406 @@ mod tests {
             )
             .await;
         assert!(matches!(res, Err(ProcessRunError::TimedOut { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_frame_limit_and_handles_eof()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::config::PayloadLimits;
+        use kat0_nex0_core::error::CoreError;
+        use tokio::io::BufReader;
+
+        let limits = PayloadLimits {
+            max_message_bytes: 16,
+            max_tool_output_bytes: 128,
+            max_trace_line_bytes: 64,
+        };
+        let input = b"short-line\r\nthis-line-exceeds-sixteen-bytes\nok\n";
+        let mut reader = BufReader::new(&input[..]);
+
+        assert_eq!(
+            crate::jsonrpc::read_bounded_line(&mut reader, limits).await?,
+            Some("short-line".to_owned())
+        );
+        assert!(matches!(
+            crate::jsonrpc::read_bounded_line(&mut reader, limits).await,
+            Err(CoreError::BudgetExceeded { .. })
+        ));
+        assert_eq!(
+            crate::jsonrpc::read_bounded_line(&mut reader, limits).await?,
+            Some("ok".to_owned())
+        );
+        assert_eq!(
+            crate::jsonrpc::read_bounded_line(&mut reader, limits).await?,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_discovers_in_parallel_caches_by_version_and_degrades_on_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use kat0_nex0_core::error::CoreError;
+        use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nex0_core::runtime::{
+            BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
+            RuntimeCapabilities, RuntimeCatalog, TurnEventSink, TurnOutcome,
+        };
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+        use kat0_nex0_store::AsyncSqliteStore;
+        use tokio::sync::Mutex;
+
+        struct StubAdapter {
+            id: RuntimeId,
+            version: Mutex<String>,
+            fail_discovery: bool,
+            discover_calls: AtomicUsize,
+            shutdown_calls: AtomicUsize,
+        }
+
+        impl RuntimeAdapter for StubAdapter {
+            fn runtime_id(&self) -> &RuntimeId {
+                &self.id
+            }
+
+            fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+                Box::pin(async move { Ok(self.version.lock().await.clone()) })
+            }
+
+            fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+                Box::pin(async move {
+                    self.discover_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_discovery {
+                        return Err(CoreError::Runtime("simulated offline runtime".to_owned()));
+                    }
+                    let ver = self.version.lock().await.clone();
+                    Ok(RuntimeCatalog {
+                        runtime_id: self.id.clone(),
+                        binary_version: ver,
+                        capabilities: RuntimeCapabilities::default(),
+                        models: vec![ModelDescriptor {
+                            runtime_id: self.id.clone(),
+                            provider: "OpenAI".to_owned(),
+                            model_id: "gpt-mock".to_owned(),
+                            display_name: "GPT Mock".to_owned(),
+                            reasoning_options: vec![],
+                            default_reasoning: None,
+                        }],
+                        discovered_at_ms: 1_700_000_000_000,
+                    })
+                })
+            }
+
+            fn start_session(
+                &self,
+                _logical_session_id: &SessionId,
+                _cwd: &CanonicalWorkspaceRoot,
+                _model_id: &str,
+                _reasoning_effort: Option<&str>,
+            ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+                Box::pin(async move {
+                    Ok(NativeSessionHandle {
+                        runtime_id: self.id.clone(),
+                        native_session_id: "mock-sess".to_owned(),
+                    })
+                })
+            }
+
+            fn run_turn(
+                &self,
+                _input: PromptInput,
+                _sink: TurnEventSink,
+            ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+                Box::pin(async move {
+                    Ok(TurnOutcome {
+                        state: TurnState::Completed,
+                        final_text: "ok".to_owned(),
+                        real_input_tokens: None,
+                        real_output_tokens: None,
+                    })
+                })
+            }
+
+            fn cancel_turn(
+                &self,
+                _native_session: &NativeSessionHandle,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async move { Ok(()) })
+            }
+
+            fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async move {
+                    self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        let healthy = Arc::new(StubAdapter {
+            id: RuntimeId::new("codex")?,
+            version: Mutex::new("1.0.0".to_owned()),
+            fail_discovery: false,
+            discover_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
+        });
+        let broken = Arc::new(StubAdapter {
+            id: RuntimeId::new("broken")?,
+            version: Mutex::new("0.1.0".to_owned()),
+            fail_discovery: true,
+            discover_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
+        });
+
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let registry = AgentRegistry::with_adapters(
+            vec![
+                Arc::clone(&healthy) as Arc<dyn RuntimeAdapter>,
+                Arc::clone(&broken) as Arc<dyn RuntimeAdapter>,
+            ],
+            300,
+            Some(store),
+        );
+
+        let first = registry.discover_all(false).await;
+        assert_eq!(first.runtimes.len(), 1);
+        assert!(!first.runtimes[0].from_cache);
+        assert_eq!(first.failures.len(), 1);
+        assert_eq!(healthy.discover_calls.load(Ordering::SeqCst), 1);
+
+        let second = registry.discover_all(false).await;
+        assert_eq!(second.runtimes.len(), 1);
+        assert!(second.runtimes[0].from_cache);
+        assert_eq!(healthy.discover_calls.load(Ordering::SeqCst), 1);
+
+        *healthy.version.lock().await = "1.0.1".to_owned();
+        let third = registry.discover_all(false).await;
+        assert!(!third.runtimes[0].from_cache);
+        assert_eq!(healthy.discover_calls.load(Ordering::SeqCst), 2);
+
+        let fourth = registry.discover_all(true).await;
+        assert!(!fourth.runtimes[0].from_cache);
+        assert_eq!(healthy.discover_calls.load(Ordering::SeqCst), 3);
+
+        registry.shutdown_all().await;
+        assert_eq!(healthy.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(broken.shutdown_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_and_antigravity_adapters_execute_real_stdio_mock_scripts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::PayloadLimits;
+        use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter, TurnEvent};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let write_executable_script =
+            |path: &std::path::Path, body: &str| -> Result<(), Box<dyn std::error::Error>> {
+                std::fs::write(path, body)?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+                // Guard against Linux ETXTBSY when a concurrent test thread forks during write.
+                for _ in 0..10 {
+                    match std::process::Command::new(path).arg("--version").output() {
+                        Ok(_) => return Ok(()),
+                        Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(err) => return Err(Box::new(err)),
+                    }
+                }
+                Ok(())
+            };
+
+        let dir = TempDir::new()?;
+        let codex_script = dir.path().join("mock-codex.sh");
+        write_executable_script(
+            &codex_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.99.0"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-codex"}}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"gpt-5.3-codex","displayName":"GPT-5.3 Codex","supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"high"}]}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-mock-1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-mock-1"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Hello from Codex"}}\n'
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed","usage":{"inputTokens":42,"outputTokens":11}}}\n'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let agy_script = dir.path().join("mock-agy.sh");
+        write_executable_script(
+            &agy_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.27"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-3-pro","options":[{"value":"gemini-3-pro","name":"Gemini 3 Pro"},{"value":"claude-sonnet","name":"Claude Sonnet"}]},{"id":"thought_level","name":"Reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello from Antigravity"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: codex_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+
+        let codex_cat = codex.discover_models().await?;
+        assert_eq!(codex_cat.binary_version, "codex-cli 0.99.0");
+        assert_eq!(codex_cat.models.len(), 1);
+        assert_eq!(codex_cat.models[0].qualified_id(), "codex:gpt-5.3-codex");
+        assert_eq!(codex_cat.models[0].reasoning_options.len(), 2);
+
+        let codex_sess = codex
+            .start_session(&SessionId::new("s1")?, &cwd, "gpt-5.3-codex", Some("high"))
+            .await?;
+        assert_eq!(codex_sess.native_session_id, "thread-mock-1");
+
+        let mut codex_chunks = Vec::new();
+        let codex_outcome = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s1")?,
+                    turn_id: TurnId::new("t1")?,
+                    native_session: codex_sess,
+                    model_id: "gpt-5.3-codex".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    prompt: "ping".to_owned(),
+                },
+                Box::new(move |ev| {
+                    if let TurnEvent::TextDelta(t) = ev {
+                        codex_chunks.push(t);
+                    }
+                }),
+            )
+            .await?;
+        assert_eq!(codex_outcome.state, TurnState::Completed);
+        assert_eq!(codex_outcome.final_text, "Hello from Codex");
+        assert_eq!(codex_outcome.real_input_tokens, Some(42));
+        assert_eq!(codex_outcome.real_output_tokens, Some(11));
+        codex.shutdown().await?;
+
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: agy_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+
+        let agy_cat = agy.discover_models().await?;
+        assert_eq!(agy_cat.binary_version, "1.5.27");
+        assert!(agy_cat.capabilities.load_session);
+        assert_eq!(agy_cat.models.len(), 2);
+        assert_eq!(agy_cat.models[0].provider, "Google");
+        assert_eq!(agy_cat.models[1].provider, "Anthropic");
+        assert_eq!(agy_cat.models[0].reasoning_options.len(), 2);
+
+        let agy_sess = agy
+            .start_session(&SessionId::new("s1")?, &cwd, "gemini-3-pro", Some("medium"))
+            .await?;
+        assert_eq!(agy_sess.native_session_id, "agy-sess-1");
+
+        let agy_outcome = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s1")?,
+                    turn_id: TurnId::new("t2")?,
+                    native_session: agy_sess,
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: Some("medium".to_owned()),
+                    prompt: "ping".to_owned(),
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(agy_outcome.state, TurnState::Completed);
+        assert_eq!(agy_outcome.final_text, "Hello from Antigravity");
+        agy.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real local codex/agy binaries and active user authentication"]
+    async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+
+        let cfg = Nex0Config::default();
+        let tracer = WireTracer::new(
+            false,
+            cfg.limits.max_trace_line_bytes,
+            SecretRedactor::new(),
+        )?;
+        let registry = AgentRegistry::from_config(&cfg, tracer, None)?;
+        let catalog = registry.discover_all(true).await;
+        registry.shutdown_all().await;
+        assert!(
+            !catalog.runtimes.is_empty(),
+            "expected at least one local runtime to respond; failures: {:?}",
+            catalog.failures
+        );
         Ok(())
     }
 }

@@ -89,8 +89,12 @@ impl ManagedProcess {
         self.pgid
     }
 
-    /// Takes ownership of the child's piped stdout handle (used in tests and streaming adapters).
-    #[cfg(test)]
+    /// Takes ownership of the child's piped stdin handle for streaming adapters.
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Takes ownership of the child's piped stdout handle for streaming adapters and tests.
     pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
         self.child.stdout.take()
     }

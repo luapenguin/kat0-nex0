@@ -6,6 +6,7 @@ use secrecy::SecretString;
 
 use crate::error::CoreError;
 use crate::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{Checkpoint, EventId, RuntimeId, SessionEvent, SessionId, TokenBudget};
 
 /// Input payload used to append a new event into a logical session.
@@ -91,6 +92,31 @@ pub trait SessionStore {
         workspace_root: &CanonicalWorkspaceRoot,
         revoked_at_ms: i64,
     ) -> Result<bool, CoreError>;
+
+    /// Fetches a cached model catalog entry for `runtime_id`, if present.
+    fn get_cached_catalog(
+        &self,
+        runtime_id: &RuntimeId,
+    ) -> Result<Option<CachedCatalogRecord>, CoreError>;
+
+    /// Upserts a cached model catalog entry for a runtime.
+    fn put_cached_catalog(&self, record: &CachedCatalogRecord) -> Result<(), CoreError>;
+
+    /// Persists or updates the mapping from a logical session to a native runtime session.
+    fn upsert_runtime_session(
+        &self,
+        session_id: &SessionId,
+        handle: &NativeSessionHandle,
+        status: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError>;
+
+    /// Fetches the mapped native session handle for `(session_id, runtime_id)`.
+    fn get_runtime_session(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &RuntimeId,
+    ) -> Result<Option<NativeSessionHandle>, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure domain contracts for native runtime adapters, unified model catalogs,
+//! catalog caching, and conversational turns (Layer 0/1, zero I/O).
+
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::permissions::CanonicalWorkspaceRoot;
+use crate::session::{RuntimeId, SessionId, TurnId, TurnState};
+
+/// Boxed `Send` future alias keeping [`RuntimeAdapter`] dyn-compatible without
+/// requiring `async-trait` or Tokio inside `kat0-nex0-core`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Streaming callback receiving observable [`TurnEvent`] updates during a turn.
+pub type TurnEventSink = Box<dyn FnMut(TurnEvent) + Send>;
+
+/// Capabilities negotiated or supported by an external runtime adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeCapabilities {
+    /// Supports `session/load` with history replay.
+    pub load_session: bool,
+    /// Supports `session/resume` without replaying history.
+    pub resume_session: bool,
+    /// Exposes selectable reasoning/thinking effort options.
+    pub reasoning_options: bool,
+    /// Supports per-session MCP server injection.
+    pub mcp_injection: bool,
+}
+
+/// Selectable reasoning or thinking-effort option advertised for a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningOption {
+    /// Wire identifier expected by the runtime (for example `"low"`, `"medium"`, `"high"`).
+    pub id: String,
+    /// Human-readable label presented in Zed's config selector.
+    pub label: String,
+    /// Optional short description of the reasoning profile.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Single discovered model tied explicitly to its owning runtime and provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDescriptor {
+    /// Logical runtime adapter owning this model (for example `codex`, `antigravity`).
+    pub runtime_id: RuntimeId,
+    /// Provider display name (for example `"OpenAI"`, `"Google"`).
+    pub provider: String,
+    /// Native model identifier sent to the runtime.
+    pub model_id: String,
+    /// Human-readable display label presented to the user.
+    pub display_name: String,
+    /// Reasoning effort options supported by this model, if any.
+    #[serde(default)]
+    pub reasoning_options: Vec<ReasoningOption>,
+    /// Default reasoning option identifier, when supported.
+    #[serde(default)]
+    pub default_reasoning: Option<String>,
+}
+
+impl ModelDescriptor {
+    /// Returns the unambiguous `<runtime_id>:<model_id>` identifier used in
+    /// unified ACP `configOptions`.
+    #[must_use]
+    pub fn qualified_id(&self) -> String {
+        format!("{}:{}", self.runtime_id.as_str(), self.model_id)
+    }
+
+    /// Parses a `<runtime_id>:<model_id>` qualified model identifier.
+    pub fn parse_qualified_id(value: &str) -> Result<(RuntimeId, String), CoreError> {
+        let Some((raw_runtime, raw_model)) = value.split_once(':') else {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "QualifiedModelId",
+                reason: "expected '<runtime_id>:<model_id>' format",
+            });
+        };
+        if raw_model.trim().is_empty() {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "QualifiedModelId",
+                reason: "model id segment must not be empty",
+            });
+        }
+        let runtime_id = RuntimeId::new(raw_runtime)?;
+        Ok((runtime_id, raw_model.to_owned()))
+    }
+}
+
+/// Catalog of models and capabilities discovered from a single runtime adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCatalog {
+    /// Owning runtime adapter identifier.
+    pub runtime_id: RuntimeId,
+    /// Binary version string observed during discovery (cache invalidation key).
+    pub binary_version: String,
+    /// Negotiated runtime capabilities.
+    pub capabilities: RuntimeCapabilities,
+    /// Discovered models available on this runtime.
+    pub models: Vec<ModelDescriptor>,
+    /// Discovery timestamp in Unix epoch milliseconds.
+    pub discovered_at_ms: i64,
+}
+
+/// Persisted cache record stored in SQLite `model_cache`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedCatalogRecord {
+    /// Owning runtime identifier.
+    pub runtime_id: RuntimeId,
+    /// Binary version string recorded when the cache entry was written.
+    pub binary_version: String,
+    /// Serialized JSON representation of [`RuntimeCatalog`].
+    pub models_json: String,
+    /// Write timestamp in Unix epoch milliseconds.
+    pub cached_at_ms: i64,
+    /// Time-to-live in seconds.
+    pub ttl_secs: u64,
+}
+
+impl CachedCatalogRecord {
+    /// Returns `true` when the cached entry matches `current_binary_version`
+    /// and has not exceeded its configured TTL at `now_ms`.
+    #[must_use]
+    pub fn is_fresh(&self, current_binary_version: &str, now_ms: i64) -> bool {
+        if self.binary_version != current_binary_version || self.ttl_secs == 0 {
+            return false;
+        }
+        let Some(elapsed_ms) = now_ms.checked_sub(self.cached_at_ms) else {
+            return false;
+        };
+        if elapsed_ms < 0 {
+            return false;
+        }
+        let Ok(elapsed_u64) = u64::try_from(elapsed_ms) else {
+            return false;
+        };
+        let ttl_ms = self.ttl_secs.saturating_mul(1_000);
+        elapsed_u64 < ttl_ms
+    }
+}
+
+/// Mapping from a logical session to an external runtime's native session/thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionHandle {
+    /// Owning runtime identifier.
+    pub runtime_id: RuntimeId,
+    /// Native thread or session identifier assigned by the external runtime.
+    pub native_session_id: String,
+}
+
+/// Request payload passed to [`RuntimeAdapter::run_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptInput {
+    /// Logical session identifier owned by `kat0-nex0`.
+    pub session_id: SessionId,
+    /// Turn identifier assigned by `kat0-nex0`.
+    pub turn_id: TurnId,
+    /// Native session/thread handle on the target runtime.
+    pub native_session: NativeSessionHandle,
+    /// Native model identifier selected for this turn.
+    pub model_id: String,
+    /// Optional reasoning effort identifier selected for this turn.
+    pub reasoning_effort: Option<String>,
+    /// User prompt text to send to the runtime.
+    pub prompt: String,
+}
+
+/// Incremental observable update emitted while a turn is executing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEvent {
+    /// Assistant message chunk to forward via ACP `session/update`.
+    TextDelta(String),
+    /// Informational progress or status note.
+    Status(String),
+}
+
+/// Final observable result of a runtime turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// Conservative lifecycle outcome (`Completed`, `Cancelled`, `Failed`, `Uncertain`).
+    pub state: TurnState,
+    /// Accumulated observable assistant text for the turn.
+    pub final_text: String,
+    /// Real input token count reported by the runtime (never estimated).
+    pub real_input_tokens: Option<u64>,
+    /// Real output token count reported by the runtime (never estimated).
+    pub real_output_tokens: Option<u64>,
+}
+
+/// Dependency-inversion boundary implemented by every native runtime adapter
+/// (`codex app-server`, `agy acp`, future `opencode acp`, and test mocks).
+pub trait RuntimeAdapter: Send + Sync {
+    /// Logical runtime identifier (for example `codex`, `antigravity`).
+    fn runtime_id(&self) -> &RuntimeId;
+
+    /// Returns the observed binary version used to validate catalog cache entries.
+    fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>>;
+
+    /// Discovers models and capabilities dynamically from the runtime.
+    fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>>;
+
+    /// Starts or resumes a native runtime session bound to `cwd`.
+    fn start_session(
+        &self,
+        logical_session_id: &SessionId,
+        cwd: &CanonicalWorkspaceRoot,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>>;
+
+    /// Executes a single turn, forwarding incremental chunks to `sink`.
+    fn run_turn(
+        &self,
+        input: PromptInput,
+        sink: TurnEventSink,
+    ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>>;
+
+    /// Propagates turn cancellation to the underlying native runtime session.
+    fn cancel_turn(
+        &self,
+        native_session: &NativeSessionHandle,
+    ) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// Cleanly terminates all child processes owned by this adapter.
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualified_model_id_roundtrips_and_rejects_malformed_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let desc = ModelDescriptor {
+            runtime_id: RuntimeId::new("codex")?,
+            provider: "OpenAI".to_owned(),
+            model_id: "gpt-5.3-codex".to_owned(),
+            display_name: "GPT-5.3 Codex".to_owned(),
+            reasoning_options: vec![ReasoningOption {
+                id: "high".to_owned(),
+                label: "High".to_owned(),
+                description: None,
+            }],
+            default_reasoning: Some("high".to_owned()),
+        };
+
+        let qid = desc.qualified_id();
+        assert_eq!(qid, "codex:gpt-5.3-codex");
+
+        let (rt, model) = ModelDescriptor::parse_qualified_id(&qid)?;
+        assert_eq!(rt.as_str(), "codex");
+        assert_eq!(model, "gpt-5.3-codex");
+
+        assert!(ModelDescriptor::parse_qualified_id("no-colon").is_err());
+        assert!(ModelDescriptor::parse_qualified_id("codex:").is_err());
+        assert!(ModelDescriptor::parse_qualified_id("bad/rt:model").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_catalog_freshness_checks_version_ttl_and_clock_skew()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let record = CachedCatalogRecord {
+            runtime_id: RuntimeId::new("antigravity")?,
+            binary_version: "1.5.27".to_owned(),
+            models_json: "{}".to_owned(),
+            cached_at_ms: 10_000,
+            ttl_secs: 60,
+        };
+
+        assert!(record.is_fresh("1.5.27", 69_999));
+        assert!(!record.is_fresh("1.5.27", 70_000));
+        assert!(!record.is_fresh("1.5.28", 11_000));
+        assert!(!record.is_fresh("1.5.27", 9_999));
+        Ok(())
+    }
+}

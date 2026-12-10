@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope, WorkspaceTrustRecord};
+use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, RuntimeId, SessionEvent, SessionId,
     TurnId,
@@ -565,5 +566,111 @@ impl SessionStore for SqliteStore {
         tx.commit()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         Ok(deleted > 0)
+    }
+
+    fn get_cached_catalog(
+        &self,
+        runtime_id: &RuntimeId,
+    ) -> Result<Option<CachedCatalogRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT binary_version, models_json, cached_at_ms, ttl_secs
+                 FROM model_cache
+                 WHERE runtime_id = ?1",
+                params![runtime_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        match row {
+            None => Ok(None),
+            Some((binary_version, models_json, cached_at_ms, raw_ttl)) => {
+                let ttl_secs = u64::try_from(raw_ttl)
+                    .map_err(|_| CoreError::Storage("negative ttl_secs in model_cache".into()))?;
+                Ok(Some(CachedCatalogRecord {
+                    runtime_id: runtime_id.clone(),
+                    binary_version,
+                    models_json,
+                    cached_at_ms,
+                    ttl_secs,
+                }))
+            }
+        }
+    }
+
+    fn put_cached_catalog(&self, record: &CachedCatalogRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let ttl_i64 = i64::try_from(record.ttl_secs)
+            .map_err(|_| CoreError::Storage("ttl_secs overflow".to_owned()))?;
+        conn.execute(
+            "INSERT INTO model_cache (runtime_id, binary_version, models_json, cached_at_ms, ttl_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(runtime_id) DO UPDATE SET
+                 binary_version = excluded.binary_version,
+                 models_json = excluded.models_json,
+                 cached_at_ms = excluded.cached_at_ms,
+                 ttl_secs = excluded.ttl_secs",
+            params![
+                record.runtime_id.as_str(),
+                &record.binary_version,
+                &record.models_json,
+                record.cached_at_ms,
+                ttl_i64
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to persist model_cache: {err}")))?;
+        Ok(())
+    }
+
+    fn upsert_runtime_session(
+        &self,
+        session_id: &SessionId,
+        handle: &NativeSessionHandle,
+        status: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO runtime_sessions (session_id, runtime_id, native_session_id, status, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, runtime_id) DO UPDATE SET
+                 native_session_id = excluded.native_session_id,
+                 status = excluded.status,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                session_id.as_str(),
+                handle.runtime_id.as_str(),
+                &handle.native_session_id,
+                status,
+                updated_at_ms
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to upsert runtime_session: {err}")))?;
+        Ok(())
+    }
+
+    fn get_runtime_session(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &RuntimeId,
+    ) -> Result<Option<NativeSessionHandle>, CoreError> {
+        let conn = self.lock_conn()?;
+        let native_id: Option<String> = conn
+            .query_row(
+                "SELECT native_session_id
+                 FROM runtime_sessions
+                 WHERE session_id = ?1 AND runtime_id = ?2",
+                params![session_id.as_str(), runtime_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+
+        Ok(native_id.map(|native_session_id| NativeSessionHandle {
+            runtime_id: runtime_id.clone(),
+            native_session_id,
+        }))
     }
 }

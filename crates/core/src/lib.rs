@@ -12,5 +12,6 @@ pub mod config;
 pub mod error;
 pub mod permissions;
 pub mod redaction;
+pub mod runtime;
 pub mod session;
 pub mod traits;

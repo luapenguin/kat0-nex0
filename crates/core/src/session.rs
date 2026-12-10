@@ -35,7 +35,7 @@ fn validate_identifier(kind: &'static str, value: &str) -> Result<String, CoreEr
 }
 
 /// Stable logical session identifier owned by `kat0-nex0`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(String);
 
 impl SessionId {
@@ -58,7 +58,7 @@ impl fmt::Display for SessionId {
 }
 
 /// Identifier for an external runtime adapter (for example `codex`, `antigravity`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RuntimeId(String);
 
 impl RuntimeId {
@@ -81,7 +81,7 @@ impl fmt::Display for RuntimeId {
 }
 
 /// Identifier for a single conversational turn within a logical session.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TurnId(String);
 
 impl TurnId {
