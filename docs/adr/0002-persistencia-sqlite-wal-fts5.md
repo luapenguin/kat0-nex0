@@ -1,0 +1,26 @@
+# ADR-0002: Persistencia local en SQLite WAL + FTS5 con fachada asíncrona
+
+- **Estado:** Aceptada
+- **Fecha:** 2026-12-09
+
+## Contexto
+
+`kat0-nex0` necesita persistir localmente historial *append-only*, checkpoints conservadores, estado de tareas, snapshots de *workspace drift*, salidas extensas referenciables, caché de catálogo de modelos, métricas de tokens y políticas/auditoría de permisos, soportando múltiples ventanas concurrentes de Zed sin requerir servicios de base de datos externos ni dependencias fuera del binario nativo.
+
+## Decisión
+
+1. Usar **SQLite** embebido mediante `rusqlite` (`default-features = false`, `features = ["bundled"]`, que incluye **FTS5** de forma autocontenida).
+2. Configurar siempre `PRAGMA foreign_keys = ON`, `busy_timeout = 5000ms` y, en bases en disco, `journal_mode = WAL` + `synchronous = NORMAL` para concurrencia segura entre múltiples instancias locales.
+3. Aplicar permisos restrictivos en Unix al directorio de datos (`0700`) y al archivo de base de datos (`0600`).
+4. Aislar estrictamente las tablas de políticas y auditoría (`workspace_policies`, `mcp_tool_grants`, `permission_audit`) de las tablas de contexto entregadas a los modelos (`session_events`, `session_events_fts`, `payload_blobs`).
+5. Versionar el esquema mediante migraciones deterministas y transaccionales (`schema_migrations`: v1 núcleo de sesiones/checkpoints/trust; v2 `runtime_sessions`, `task_state`, `workspace_snapshots`, `payload_blobs`, `mcp_tool_grants`, `token_metrics`, `model_cache`).
+6. Exponer `AsyncSqliteStore` respaldado por un hilo dedicado con canal acotado (`tokio::sync::mpsc::channel`) para nunca bloquear los hilos del reactor Tokio ni sostener bloqueos a través de `.await`.
+
+## Consecuencias
+
+- **Positivas:** cero dependencias externas en tiempo de ejecución; compilación offline reproducible; búsqueda FTS5 nativa; backpressure explícito y apagado ordenado al descartar el handle asíncrono.
+- **Costes:** una única cola escritora local no ofrece replicación distribuida (decisión deliberada para el MVP; DeltaDB o CRDT solo se evaluarán si surge necesidad concreta en etapas posteriores).
+
+## Verificación
+
+- Tests unitarios y de migración v1→v2, persistencia tras reapertura, concurrencia multi-conexión en modo WAL sobre `tempfile` y permisos Unix `0700`/`0600` en `kat0-nex0-store`.

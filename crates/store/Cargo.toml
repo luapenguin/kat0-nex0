@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 kat0-nex0-core.workspace = true
 rusqlite.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
