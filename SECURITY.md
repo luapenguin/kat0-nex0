@@ -1,44 +1,44 @@
-# Política de Seguridad — `kat0-nex0`
+# Security Policy — `kat0-nex0`
 
-## Alcance y estado
+## Scope and status
 
-`kat0-nex0` se encuentra en desarrollo activo hacia su MVP (`v0.1.0`). Este documento define los invariantes de seguridad obligatorios de la arquitectura y el canal para reportar vulnerabilidades de forma responsable.
+`kat0-nex0` is under active development toward its MVP (`v0.1.0`). This document defines the architecture's mandatory security invariants and explains how to report vulnerabilities responsibly.
 
-## Invariantes de seguridad (no negociables)
+## Non-negotiable security invariants
 
-1. **Seguridad de memoria y errores explícitos:**
-   - `#![forbid(unsafe_code)]` activo en todo el workspace núcleo.
-   - Sin `unwrap()`, `expect()`, `panic!()`, `dbg!()`, `todo!()` ni `unimplemented!()` en rutas de producción.
-2. **Integridad de autenticación nativa:**
-   - `kat0-nex0` invoca directamente los binarios oficiales instalados (`codex`, `agy`, futuro `opencode`).
-   - **Nunca** extrae tokens OAuth, proxia tráfico privado de inferencia ni fusiona binarios oficiales.
-3. **Aislamiento del broker MCPHub:**
-   - Las credenciales y URL upstream de MCPHub residen exclusivamente en el proceso broker local (`CredentialProvider`, envueltas con `secrecy`).
-   - **Nunca** se filtran credenciales a variables de entorno de procesos hijos, prompts, historial, logs ni trazas `--trace-wire`.
-   - El broker local escucha únicamente en *loopback* (`127.0.0.1` en puerto efímero) con autenticación por sesión o mediante STDIO aislado.
-   - `kat0-nex0` **nunca** modifica automáticamente `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` ni `context_servers` de Zed.
-4. **Autorización de workspace y defensa en profundidad:**
-   - El directorio `cwd` recibido por ACP indica contexto, **nunca** otorga confianza ni equivale a un sandbox.
-   - El permiso efectivo es siempre la intersección `kat0-nex0 ∩ runtime ∩ SO ∩ MCPHub`; ninguna capa ni adaptador puede debilitar un `Deny` o un `Ask`.
-   - Las tablas de políticas (`workspace_policies`, `mcp_tool_grants`) y auditoría (`permission_audit`) se almacenan separadas de las tablas de contexto entregadas a los modelos y son inmutables frente a *prompt injection*.
-   - El directorio de datos locales (`~/.local/share/nex0/`) y la base SQLite (`nex0.db`) se protegen con permisos restrictivos de propietario en Unix (`0700` / `0600`).
-5. **Validación en bordes y aislamiento de subprocesos:**
-   - `#[serde(deny_unknown_fields)]` en `~/.config/nex0/nex0.toml` y cuotas acotadas para mensajes, salidas de herramientas y presupuestos de handoff.
-   - Subprocesos lanzados con `tokio::process::Command` y argumentos separados (sin shell), aislados en grupos de procesos Unix (`process_group(0)`) con terminación ordenada `SIGTERM → gracia → SIGKILL` vía `rustix::process`.
+1. **Memory safety and explicit error handling:**
+   - `#![forbid(unsafe_code)]` is enforced throughout the core workspace.
+   - No `unwrap()`, `expect()`, `panic!()`, `dbg!()`, `todo!()`, or `unimplemented!()` in production code paths.
+2. **Native authentication integrity:**
+   - `kat0-nex0` invokes the installed official binaries directly (`codex`, `agy`, and eventually `opencode`).
+   - It **never** extracts OAuth tokens, proxies private inference traffic, or merges official binaries.
+3. **MCPHub broker isolation:**
+   - MCPHub's upstream URL and credentials are kept exclusively in the local broker process. Credentials are handled by `CredentialProvider` and wrapped with `secrecy`.
+   - Credentials are **never** exposed in child process environment variables, prompts, history, logs, or `--trace-wire` traces.
+   - The local broker runs either over *loopback* only (`127.0.0.1` on an ephemeral port) with per-session authentication or over isolated STDIO.
+   - `kat0-nex0` **never** automatically modifies `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or Zed's `context_servers` settings.
+4. **Workspace authorization and defense in depth:**
+   - The `cwd` received over ACP provides context only. It **never** grants trust or acts as a sandbox.
+   - Effective permissions are always the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCPHub`. No layer or adapter can weaken a `Deny` or an `Ask` decision.
+   - Policy tables (`workspace_policies`, `mcp_tool_grants`) and the audit table (`permission_audit`) are stored separately from the tables that provide context to models. Prompt injection cannot modify them.
+   - On Unix, the local data directory (`~/.local/share/nex0/`) and SQLite database (`nex0.db`) are protected by restrictive owner-only permissions (`0700` and `0600`, respectively).
+5. **Boundary validation and subprocess isolation:**
+   - The configuration file (`~/.config/nex0/nex0.toml`) is validated with `#[serde(deny_unknown_fields)]`. Message sizes, tool output sizes, and handoff budgets are bounded.
+   - Subprocesses are launched with `tokio::process::Command` and separate arguments (no shell). On Unix, they are isolated in process groups (`process_group(0)`) and shut down using `rustix::process`: `SIGTERM`, then a grace period, then `SIGKILL` if needed.
 
-## Límites explícitos
+## Explicit limits
 
-- `kat0-nex0` no sustituye los sandboxes del sistema operativo ni las restricciones nativas de los runtimes externos.
-- No se reintentan automáticamente turnos en estado `uncertain` cuyos efectos externos no estén confirmados.
-- Las salidas de herramientas MCP y el historial de agentes previos se delimitan explícitamente como datos no confiables frente a *prompt injection*.
+- `kat0-nex0` does not replace operating system sandboxes or the native restrictions of external runtimes.
+- Turns in the `uncertain` state whose external effects have not been confirmed are not retried automatically.
+- MCP tool output and prior agent history are explicitly marked as untrusted data to guard against prompt injection.
 
-## Reporte responsable de vulnerabilidades
+## Responsible vulnerability reporting
 
-Si encuentras una vulnerabilidad de seguridad:
+If you find a security vulnerability:
 
-1. **No** abras un *issue* público con detalles explotables ni incluyas tokens, credenciales o rutas privadas.
-2. Usa **GitHub Security Advisories** (reporte privado del repositorio) describiendo:
-   - Componente/crate afectado y versión o commit.
-   - Pasos reproducibles mínimos e impacto esperado.
-   - Mitigación sugerida si la conoces.
-3. Mantendremos confidencialidad durante el análisis, la corrección y las pruebas de regresión antes de publicar el aviso.
+1. Do **not** open a public issue with exploitable details or include tokens, credentials, or private paths.
+2. Use **GitHub Security Advisories** to submit a private report to the repository. Include:
+   - The affected component or crate and its version or commit.
+   - Minimal steps to reproduce the issue and the expected impact.
+   - A suggested mitigation, if you know one.
+3. We will keep the report confidential while we investigate, fix the issue, and run regression tests before publishing the advisory.
