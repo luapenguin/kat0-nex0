@@ -1,6 +1,8 @@
-# kat0-pipeline declarative workflow for kat0-nex0 (local verification runner)
+# kat0-pipeline declarative workflow for kat0-nex0 (local verification & regression runner)
 # Validate:      kat0-pipeline check --strict-portable kat0-pipeline.toml
-# Run locally:   kat0-pipeline exec kat0-pipeline.toml
+# Run + record:  kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
+# History diff:  kat0-pipeline history list && kat0-pipeline history diff <RUN_A> <RUN_B>
+# Flaky check:   kat0-pipeline stats --flaky
 # Watch mode:    kat0-pipeline watch kat0-pipeline.toml
 schema_version = 1
 title = "kat0-nex0 Verification Pipeline"
