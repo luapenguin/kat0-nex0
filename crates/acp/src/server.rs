@@ -401,7 +401,9 @@ impl AcpServer {
         }
 
         let seq = self.state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-        let session_id = SessionId::new(format!("nex0-s{seq}-{}", now_epoch_ms()))
+        let nonce = random_session_nonce()
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        let session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
         self.state
@@ -1480,6 +1482,17 @@ fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError>
         .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "ACP cwd is not valid UTF-8"))?;
     CanonicalWorkspaceRoot::new(as_str)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))
+}
+
+fn random_session_nonce() -> Result<String, CoreError> {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| CoreError::Runtime(format!("CSPRNG failed for session id: {err}")))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 fn now_epoch_ms() -> i64 {

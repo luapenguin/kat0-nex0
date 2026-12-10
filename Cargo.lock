@@ -1483,6 +1483,7 @@ name = "kat0-nex0-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "getrandom 0.4.4",
  "kat0-nex0-context",
  "kat0-nex0-core",
  "kat0-nex0-mcp",

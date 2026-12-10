@@ -12,9 +12,12 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::redaction::{WireDirection, WireTracer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::supervisor::{ManagedProcess, ShutdownStage};
 
@@ -318,6 +321,9 @@ impl ChildStdinHandle {
     }
 }
 
+/// Upper bound on captured child `stderr` bytes retained for startup/crash diagnostics.
+const MAX_STDERR_TAIL_BYTES: usize = 2_048;
+
 /// Supervised child-process JSON-RPC 2.0 client over STDIO pipes.
 #[derive(Debug)]
 pub(crate) struct ChildJsonRpcClient {
@@ -325,6 +331,8 @@ pub(crate) struct ChildJsonRpcClient {
     process: ManagedProcess,
     stdin: ChildStdinHandle,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: Option<JoinHandle<()>>,
     limits: PayloadLimits,
     tracer: WireTracer,
     next_id: u64,
@@ -360,7 +368,7 @@ impl ChildJsonRpcClient {
             extra_env,
             Stdio::piped(),
             Stdio::piped(),
-            Stdio::null(),
+            Stdio::piped(),
         )
         .map_err(|err| CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}")))?;
 
@@ -370,6 +378,26 @@ impl ChildJsonRpcClient {
         let stdout = process
             .take_stdout()
             .ok_or_else(|| CoreError::Runtime("child process missing piped stdout".to_owned()))?;
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_task = process.take_stderr().map(|mut stderr_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0_u8; 512];
+                loop {
+                    match stderr_pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = tail.lock().await;
+                            guard.extend_from_slice(&chunk[..n]);
+                            if guard.len() > MAX_STDERR_TAIL_BYTES {
+                                let excess = guard.len() - MAX_STDERR_TAIL_BYTES;
+                                guard.drain(..excess);
+                            }
+                        }
+                    }
+                }
+            })
+        });
 
         let stdin = ChildStdinHandle {
             channel,
@@ -383,6 +411,8 @@ impl ChildJsonRpcClient {
             process,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_task,
             limits,
             tracer,
             next_id: 1,
@@ -448,10 +478,17 @@ impl ChildJsonRpcClient {
         let wait_fut = async {
             loop {
                 let Some(line) = read_bounded_line(&mut self.stdout, self.limits).await? else {
-                    return Err(CoreError::Runtime(format!(
-                        "{} runtime closed stdout before responding to '{method}'",
-                        self.channel
-                    )));
+                    let detail = self.redacted_stderr_summary().await;
+                    return Err(CoreError::Runtime(match detail {
+                        Some(stderr_msg) => format!(
+                            "{} runtime closed stdout before responding to '{method}': {stderr_msg}",
+                            self.channel
+                        ),
+                        None => format!(
+                            "{} runtime closed stdout before responding to '{method}'",
+                            self.channel
+                        ),
+                    }));
                 };
                 if line.trim().is_empty() {
                     continue;
@@ -534,10 +571,14 @@ impl ChildJsonRpcClient {
         let wait_fut = async {
             loop {
                 let Some(line) = read_bounded_line(&mut self.stdout, self.limits).await? else {
-                    return Err(CoreError::Runtime(format!(
-                        "{} runtime exited while streaming turn",
-                        self.channel
-                    )));
+                    let detail = self.redacted_stderr_summary().await;
+                    return Err(CoreError::Runtime(match detail {
+                        Some(stderr_msg) => format!(
+                            "{} runtime exited while streaming turn: {stderr_msg}",
+                            self.channel
+                        ),
+                        None => format!("{} runtime exited while streaming turn", self.channel),
+                    }));
                 };
                 if line.trim().is_empty() {
                     continue;
@@ -578,8 +619,37 @@ impl ChildJsonRpcClient {
         })?
     }
 
+    async fn redacted_stderr_summary(&mut self) -> Option<String> {
+        if let Some(handle) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(50), handle).await;
+        }
+        let guard = self.stderr_tail.lock().await;
+        if guard.is_empty() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&guard);
+        let redacted = self.tracer.redact(raw.trim());
+        if redacted.is_empty() {
+            None
+        } else {
+            Some(redacted.replace('\r', " ").replace('\n', " | "))
+        }
+    }
+
     /// Terminates the supervised child process group cleanly (`SIGTERM -> grace -> SIGKILL`).
     pub(crate) async fn shutdown(&mut self, grace: Duration) -> ShutdownStage {
-        self.process.shutdown_gracefully(grace).await
+        let stage = self.process.shutdown_gracefully(grace).await;
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+        stage
+    }
+}
+
+impl Drop for ChildJsonRpcClient {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
     }
 }
