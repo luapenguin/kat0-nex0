@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Centralized Workspace Permission Manager (`proxy-approver`) for `kat0-nex0-acp`.
 //!

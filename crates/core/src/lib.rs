@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pure domain model, validated configuration, policies, redaction, and traits
 //! for `kat0-nex0`.

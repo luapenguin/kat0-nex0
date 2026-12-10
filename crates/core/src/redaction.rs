@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Centralized secret redaction with longest-first masking, opaque `Debug`,
 //! and bounded protocol wire tracing (`--trace-wire`).

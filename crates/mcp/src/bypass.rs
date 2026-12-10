@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Read-only detector for duplicate global MCP server registrations across
 //! `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, and Zed

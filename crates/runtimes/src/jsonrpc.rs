@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Bounded, secret-redacting NDJSON JSON-RPC 2.0 framing and child-process
 //! client shared across ACP and App Server adapters.

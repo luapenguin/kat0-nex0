@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Contract tests for the frontend ACP v1 server (`kat0-nex0-acp`):
 //! unified multi-runtime catalog, `session/set_config_option`, streaming

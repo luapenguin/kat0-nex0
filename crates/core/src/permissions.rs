@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Workspace Permission Manager domain types, intersection algebra, and
 //! deterministic operation classifier (Layer 0/1, zero I/O).

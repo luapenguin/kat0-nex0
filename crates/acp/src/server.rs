@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Frontend ACP v1 server over STDIO (and generic `AsyncBufRead`/`AsyncWrite`
 //! transports for deterministic contract tests).

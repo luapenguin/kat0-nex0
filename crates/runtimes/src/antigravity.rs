@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! ACP runtime adapter (initially Google Antigravity CLI: `agy acp --process-per-session`,
 //! and future ACP runtimes such as `opencode acp`).

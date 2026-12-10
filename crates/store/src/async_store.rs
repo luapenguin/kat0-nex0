@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Non-blocking async facade over [`SqliteStore`] using a dedicated OS worker
 //! thread and a bounded `tokio::sync::mpsc` channel for backpressure.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Unix process-group supervisor with graceful `SIGTERM -> grace -> SIGKILL`
 //! shutdown and bounded stdout/stderr capture without `unsafe`.
