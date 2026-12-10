@@ -283,6 +283,7 @@ dependencies = [
  "kat0-nex0-mcp",
  "kat0-nex0-runtimes",
  "kat0-nex0-store",
+ "secrecy",
  "tempfile",
  "tokio",
  "tracing",
@@ -331,6 +332,7 @@ dependencies = [
  "kat0-nex0-core",
  "rusqlite",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

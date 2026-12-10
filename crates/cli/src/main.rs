@@ -11,14 +11,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use kat0_nex0_context::{HandoffBuilder, NoopCompressor};
-use kat0_nex0_core::config::Nex0Config;
+use kat0_nex0_core::config::{McpServerConfig, Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
+use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::session::TokenBudget;
-use kat0_nex0_core::traits::{CredentialProvider, SessionStore};
-use kat0_nex0_mcp::{BrokerBindTarget, EnvCredentialProvider};
-use kat0_nex0_runtimes::probe_configured_runtimes;
-use kat0_nex0_store::SqliteStore;
+use kat0_nex0_core::traits::CredentialProvider;
+use kat0_nex0_mcp::{
+    BrokerBindTarget, EnvCredentialProvider, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL,
+    PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
+};
+use kat0_nex0_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
+use kat0_nex0_store::{AsyncSqliteStore, StoreHealth};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -35,6 +39,10 @@ struct Cli {
     /// Optional explicit path to the local SQLite database (defaults to ~/.local/share/nex0/nex0.db).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
+
+    /// Emit secret-redacted protocol wire traces to stderr for ACP/App Server/MCP debugging.
+    #[arg(long, global = true)]
+    trace_wire: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -141,6 +149,55 @@ fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
     Ok((cfg, true))
 }
 
+fn build_wire_tracer(
+    config: &Nex0Config,
+    enabled: bool,
+    creds: &dyn CredentialProvider,
+) -> Result<WireTracer, CoreError> {
+    let mut redactor = SecretRedactor::new();
+    for server in config.mcp.servers.values() {
+        if let Some(env_key) = &server.token_env
+            && let Ok(secret) = creds.resolve(env_key)
+        {
+            redactor.register(secret);
+        }
+    }
+    WireTracer::new(enabled, config.limits.max_trace_line_bytes, redactor)
+}
+
+fn describe_server_credentials(server: &McpServerConfig, creds: &dyn CredentialProvider) -> String {
+    let mut sources = Vec::new();
+    if let Some(env_key) = &server.token_env {
+        let status = if creds.is_available(env_key) {
+            "present"
+        } else {
+            "missing"
+        };
+        sources.push(format!("env:{env_key}={status}"));
+    }
+    if let Some(file_path) = &server.token_file {
+        let status = if Path::new(file_path).exists() {
+            "present"
+        } else {
+            "missing"
+        };
+        sources.push(format!("token_file={status}"));
+    }
+    if let (Some(service), Some(account)) = (&server.keyring_service, &server.keyring_account) {
+        sources.push(format!("keyring:{service}/{account}=configured"));
+    }
+    if let Some(cmd) = &server.token_command
+        && let Some(program) = cmd.first()
+    {
+        sources.push(format!("token_command:{program}=configured"));
+    }
+    if sources.is_empty() {
+        "no-token-configured".to_owned()
+    } else {
+        sources.join(", ")
+    }
+}
+
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,80 +225,25 @@ fn canonicalize_workspace(path: &Path) -> Result<CanonicalWorkspaceRoot, CoreErr
     CanonicalWorkspaceRoot::new(as_str)
 }
 
-async fn run_doctor(paths: &AppPaths) -> Result<bool, CoreError> {
-    println!("kat0-nex0 doctor");
-    println!("----------------");
-
-    let (config, from_file) = load_config(&paths.config_path)?;
-    if from_file {
-        println!(
-            "[ok]   config: {} (schema v{})",
-            paths.config_path.display(),
-            config.schema_version
-        );
+fn print_store_health(db_path: &Path, health: &StoreHealth) {
+    let perms = if health.permissions_restricted {
+        "owner-only"
     } else {
-        println!(
-            "[info] config: {} not found; using validated defaults (schema v{})",
-            paths.config_path.display(),
-            config.schema_version
-        );
-    }
-
-    let store = SqliteStore::open(&paths.db_path)?;
-    let health = store.health_check()?;
+        "unrestricted-warn"
+    };
     println!(
-        "[ok]   store:  {} (journal={}, fts5={}, schema=v{})",
-        paths.db_path.display(),
+        "[ok]   store:  {} (journal={}, fts5={}, schema=v{}, perms={perms})",
+        db_path.display(),
         health.journal_mode,
         health.fts5_ready,
-        health.schema_version
+        health.schema_version,
     );
+}
 
-    let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
-    let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
-    let _baseline = NoopCompressor;
-    println!(
-        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({})",
-        config.context.strategy,
-        budget.max_tokens(),
-        config.context.compression.engine,
-        config.context.compression.backend
-    );
-
-    let broker_bind = BrokerBindTarget::ephemeral_loopback();
-    let creds = EnvCredentialProvider;
-    println!(
-        "[ok]   mcp:    mode=broker-only, broker={broker_bind:?}, discovery={}",
-        config.mcp.tool_discovery
-    );
-    for (name, server) in &config.mcp.servers {
-        let cred_status = match (&server.token_env, &server.token_file) {
-            (Some(env_key), _) => {
-                if creds.is_available(env_key) {
-                    format!("env:{env_key}=present")
-                } else {
-                    format!("env:{env_key}=missing")
-                }
-            }
-            (None, Some(file_path)) => {
-                if Path::new(file_path).exists() {
-                    "token_file=present".to_owned()
-                } else {
-                    "token_file=missing".to_owned()
-                }
-            }
-            (None, None) => "no-token-configured".to_owned(),
-        };
-        println!(
-            "       server '{name}': {} ({}, {cred_status})",
-            server.url, server.transport
-        );
-    }
-
-    let reports = probe_configured_runtimes(&config).await;
+fn print_runtime_reports(reports: &[RuntimeProbeReport]) -> bool {
     let mut any_enabled_available = false;
     println!("[info] runtimes:");
-    for report in &reports {
+    for report in reports {
         if report.available {
             any_enabled_available = true;
             println!(
@@ -266,15 +268,93 @@ async fn run_doctor(paths: &AppPaths) -> Result<bool, CoreError> {
             );
         }
     }
+    any_enabled_available
+}
 
-    Ok(health.fts5_ready && any_enabled_available)
+async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreError> {
+    println!("kat0-nex0 doctor");
+    println!("----------------");
+
+    let (config, from_file) = load_config(&paths.config_path)?;
+    if from_file {
+        println!(
+            "[ok]   config: {} (schema v{}/{SUPPORTED_SCHEMA_VERSION})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    } else {
+        println!(
+            "[info] config: {} not found; using validated defaults (schema v{}/{SUPPORTED_SCHEMA_VERSION})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    }
+    println!(
+        "[ok]   limits: max_message_bytes={}, max_tool_output_bytes={}, max_trace_line_bytes={}",
+        config.limits.max_message_bytes,
+        config.limits.max_tool_output_bytes,
+        config.limits.max_trace_line_bytes,
+    );
+
+    let creds = EnvCredentialProvider;
+    let tracer = build_wire_tracer(&config, trace_wire, &creds)?;
+    println!(
+        "[ok]   trace:  wire={}",
+        if tracer.is_enabled() {
+            "enabled (redacted)"
+        } else {
+            "disabled"
+        }
+    );
+
+    let store = AsyncSqliteStore::open(&paths.db_path).await?;
+    let health = store.health_check().await?;
+    print_store_health(&paths.db_path, &health);
+
+    let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
+    let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
+    let _baseline = NoopCompressor;
+    println!(
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({})",
+        config.context.strategy,
+        budget.max_tokens(),
+        config.context.compression.engine,
+        config.context.compression.backend
+    );
+
+    let broker_bind = BrokerBindTarget::ephemeral_loopback();
+    let policy_eval = McpPolicyEvaluator::new(config.permissions.mcp.clone());
+    let default_unknown =
+        policy_eval.evaluate_call("unknown", false, false, PermissionDecision::Allow);
+    println!(
+        "[ok]   mcp:    mode={}, broker={broker_bind:?}, discovery={}, unknown_tool={default_unknown:?}",
+        config.mcp.access_mode.as_str(),
+        config.mcp.tool_discovery,
+    );
+    if config.mcp.tool_discovery == "progressive" {
+        println!(
+            "       progressive tools: {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}"
+        );
+    }
+    for (name, server) in &config.mcp.servers {
+        let cred_status = describe_server_credentials(server, &creds);
+        println!(
+            "       server '{name}': {} ({}, {cred_status})",
+            server.url, server.transport
+        );
+    }
+
+    let reports = probe_configured_runtimes(&config).await;
+    let any_enabled_available = print_runtime_reports(&reports);
+
+    Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
     let paths = resolve_paths(&cli)?;
     match cli.command {
         Commands::Doctor => {
-            let healthy = run_doctor(&paths).await?;
+            let healthy = run_doctor(&paths, cli.trace_wire).await?;
             if healthy {
                 Ok(ExitCode::SUCCESS)
             } else {
@@ -282,9 +362,22 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             }
         }
         Commands::Acp => {
-            tracing::info!("ACP stdio server bootstrap requested");
+            let (config, _) = load_config(&paths.config_path)?;
+            let creds = EnvCredentialProvider;
+            let tracer = build_wire_tracer(&config, cli.trace_wire, &creds)?;
+            tracing::info!(
+                trace_wire = tracer.is_enabled(),
+                "ACP stdio server bootstrap requested"
+            );
+            if let Some(frame) = tracer.format_frame(
+                "acp",
+                WireDirection::Outbound,
+                "{\"status\":\"bootstrap_ready\"}",
+            ) {
+                eprintln!("{frame}");
+            }
             eprintln!(
-                "kat0-nex0 acp: workspace scaffold is ready; ACP protocol bridge will be wired in the PoC phase."
+                "kat0-nex0 acp: Stage 0 foundation is ready; ACP protocol bridge will be wired in Stage 1."
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -332,7 +425,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
         } => {
             let (config, _) = load_config(&paths.config_path)?;
             println!(
-                "Dynamic model discovery will query {} configured agent(s) once PoC adapters are connected.",
+                "Dynamic model discovery will query {} configured agent(s) once Stage 1 adapters are connected.",
                 config.agents.values().filter(|a| a.enabled).count()
             );
             Ok(ExitCode::SUCCESS)
@@ -340,8 +433,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
         Commands::Session {
             action: SessionAction::List,
         } => {
-            let store = SqliteStore::open(&paths.db_path)?;
-            let sessions = store.list_sessions()?;
+            let store = AsyncSqliteStore::open(&paths.db_path).await?;
+            let sessions = store.list_sessions().await?;
             if sessions.is_empty() {
                 println!("No logical sessions stored yet.");
             } else {
@@ -352,10 +445,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Workspace { action } => {
-            let store = SqliteStore::open(&paths.db_path)?;
+            let store = AsyncSqliteStore::open(&paths.db_path).await?;
             match action {
                 WorkspaceAction::List => {
-                    let records = store.list_workspace_trusts()?;
+                    let records = store.list_workspace_trusts().await?;
                     if records.is_empty() {
                         println!("No trusted workspaces registered.");
                     } else {
@@ -370,12 +463,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                 }
                 WorkspaceAction::Trust { path } => {
                     let root = canonicalize_workspace(&path)?;
-                    store.set_workspace_trust(&root, TrustScope::Persistent, now_epoch_ms())?;
+                    store
+                        .set_workspace_trust(root.clone(), TrustScope::Persistent, now_epoch_ms())
+                        .await?;
                     println!("Trusted workspace (persistent): {}", root.as_str());
                 }
                 WorkspaceAction::Revoke { path } => {
                     let root = canonicalize_workspace(&path)?;
-                    let revoked = store.revoke_workspace_trust(&root, now_epoch_ms())?;
+                    let revoked = store
+                        .revoke_workspace_trust(root.clone(), now_epoch_ms())
+                        .await?;
                     if revoked {
                         println!("Revoked workspace trust: {}", root.as_str());
                     } else {
@@ -408,9 +505,29 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use secrecy::SecretString;
     use tempfile::TempDir;
 
     use super::*;
+
+    struct StaticCredentialProvider {
+        expected_key: &'static str,
+        secret: &'static str,
+    }
+
+    impl CredentialProvider for StaticCredentialProvider {
+        fn resolve(&self, key: &str) -> Result<SecretString, CoreError> {
+            if key == self.expected_key {
+                Ok(SecretString::from(self.secret))
+            } else {
+                Err(CoreError::Credential("missing".to_owned()))
+            }
+        }
+
+        fn is_available(&self, key: &str) -> bool {
+            key == self.expected_key
+        }
+    }
 
     #[test]
     fn canonicalize_workspace_accepts_existing_dir_and_rejects_file()
@@ -423,5 +540,47 @@ mod tests {
         std::fs::write(&file, b"hello")?;
         assert!(canonicalize_workspace(&file).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn wire_tracer_redacts_configured_mcp_secret() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = Nex0Config::default();
+        let creds = StaticCredentialProvider {
+            expected_key: "MCPHUB_TOKEN",
+            secret: "tok_live_mcphub_secret_999",
+        };
+        let tracer = build_wire_tracer(&cfg, true, &creds)?;
+        let line = tracer
+            .format_frame(
+                "mcp",
+                WireDirection::Inbound,
+                "Bearer tok_live_mcphub_secret_999",
+            )
+            .ok_or("expected formatted wire trace")?;
+        assert!(!line.contains("tok_live_mcphub_secret_999"));
+        assert!(line.contains("[REDACTED]"));
+        Ok(())
+    }
+
+    #[test]
+    fn describe_server_credentials_lists_gui_sources_without_leaking_values() {
+        let server = McpServerConfig {
+            transport: "streamable-http".to_owned(),
+            url: "http://127.0.0.1:3000/mcp".to_owned(),
+            token_env: Some("MCPHUB_TOKEN".to_owned()),
+            token_file: None,
+            keyring_service: Some("kat0-nex0".to_owned()),
+            keyring_account: Some("mcphub".to_owned()),
+            token_command: Some(vec!["pass".to_owned(), "show".to_owned()]),
+        };
+        let creds = StaticCredentialProvider {
+            expected_key: "MCPHUB_TOKEN",
+            secret: "never-printed-secret",
+        };
+        let summary = describe_server_credentials(&server, &creds);
+        assert!(summary.contains("env:MCPHUB_TOKEN=present"));
+        assert!(summary.contains("keyring:kat0-nex0/mcphub=configured"));
+        assert!(summary.contains("token_command:pass=configured"));
+        assert!(!summary.contains("never-printed-secret"));
     }
 }

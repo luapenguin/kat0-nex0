@@ -29,7 +29,7 @@ impl PromptCompressor for NoopCompressor {
 
 /// Conservative token estimator (~4 UTF-8 bytes per token, minimum 1 for non-empty text).
 #[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
+pub(crate) fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         0
     } else {

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unix process-group supervisor with graceful `SIGTERM -> grace -> SIGKILL`
+//! shutdown and bounded stdout/stderr capture without `unsafe`.
+
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+
+/// Default grace period between `SIGTERM` and `SIGKILL` escalation.
+pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// How a supervised child process group terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownStage {
+    /// Process had already exited before shutdown was requested.
+    ExitedCleanly,
+    /// Process exited within the grace period after `SIGTERM`.
+    TerminatedGracefully,
+    /// Process ignored or outlived `SIGTERM` and required `SIGKILL`.
+    ForceKilled,
+}
+
+/// Bounded output captured from a supervised subprocess.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Error returned while running a supervised subprocess with timeout.
+#[derive(Debug)]
+pub(crate) enum ProcessRunError {
+    /// Execution exceeded the configured timeout and was terminated.
+    TimedOut { shutdown: ShutdownStage },
+    /// Underlying OS I/O error while waiting or reading pipes.
+    Io(std::io::Error),
+}
+
+/// Child process isolated in its own Unix process group (`process_group(0)`).
+///
+/// Guarantees that neither timeouts nor dropped futures leave orphaned
+/// descendant processes behind.
+#[derive(Debug)]
+pub(crate) struct ManagedProcess {
+    child: Child,
+    pgid: Option<u32>,
+    reaped: bool,
+}
+
+impl ManagedProcess {
+    /// Spawns `program` with separated `args` (never via a shell) inside its
+    /// own Unix process group.
+    pub(crate) fn spawn(
+        program: &str,
+        args: &[String],
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Result<Self, std::io::Error> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let child = cmd.spawn()?;
+        let pgid = child.id();
+        Ok(Self {
+            child,
+            pgid,
+            reaped: false,
+        })
+    }
+
+    /// Returns the OS process/group identifier captured at spawn time.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn pgid(&self) -> Option<u32> {
+        self.pgid
+    }
+
+    /// Takes ownership of the child's piped stdout handle (used in tests and streaming adapters).
+    #[cfg(test)]
+    pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Awaits process completion with bounded stdout/stderr reads and a hard
+    /// timeout. On timeout, executes `SIGTERM -> grace -> SIGKILL` on the whole
+    /// process group.
+    pub(crate) async fn wait_with_output_timeout(
+        mut self,
+        timeout: Duration,
+        grace: Duration,
+        max_output_bytes: usize,
+    ) -> Result<CapturedOutput, ProcessRunError> {
+        let stdout_pipe = self.child.stdout.take();
+        let stderr_pipe = self.child.stderr.take();
+
+        let run_future = async {
+            let (status, stdout, stderr) = tokio::try_join!(
+                self.child.wait(),
+                read_bounded(stdout_pipe, max_output_bytes),
+                read_bounded(stderr_pipe, max_output_bytes),
+            )?;
+            Ok::<CapturedOutput, std::io::Error>(CapturedOutput {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+
+        match tokio::time::timeout(timeout, run_future).await {
+            Ok(Ok(output)) => {
+                self.reaped = true;
+                #[cfg(unix)]
+                if let Some(pgid) = self.pgid {
+                    ensure_group_cleaned(pgid);
+                }
+                Ok(output)
+            }
+            Ok(Err(err)) => {
+                let _ = self.shutdown_gracefully(grace).await;
+                Err(ProcessRunError::Io(err))
+            }
+            Err(_) => {
+                let shutdown = self.shutdown_gracefully(grace).await;
+                Err(ProcessRunError::TimedOut { shutdown })
+            }
+        }
+    }
+
+    /// Terminates the process group cleanly (`SIGTERM -> grace -> SIGKILL`) and
+    /// reaps the direct child to prevent zombie or orphan processes.
+    pub(crate) async fn shutdown_gracefully(&mut self, grace: Duration) -> ShutdownStage {
+        if self.reaped {
+            return ShutdownStage::ExitedCleanly;
+        }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            self.reaped = true;
+            #[cfg(unix)]
+            if let Some(pgid) = self.pgid {
+                ensure_group_cleaned(pgid);
+            }
+            return ShutdownStage::ExitedCleanly;
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            signal_process_group(pgid, rustix::process::Signal::TERM);
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.start_kill();
+        }
+
+        match tokio::time::timeout(grace, self.child.wait()).await {
+            Ok(_) => {
+                self.reaped = true;
+                #[cfg(unix)]
+                if let Some(pgid) = self.pgid {
+                    ensure_group_cleaned(pgid);
+                }
+                ShutdownStage::TerminatedGracefully
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pgid) = self.pgid {
+                    signal_process_group(pgid, rustix::process::Signal::KILL);
+                }
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                self.reaped = true;
+                ShutdownStage::ForceKilled
+            }
+        }
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        if !self.reaped {
+            #[cfg(unix)]
+            if let Some(pgid) = self.pgid {
+                signal_process_group(pgid, rustix::process::Signal::KILL);
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+async fn read_bounded<R>(reader: Option<R>, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(reader) = reader else {
+        return Ok(Vec::new());
+    };
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut limited = reader.take(cap);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn valid_group_pid(raw_pid: u32) -> Option<rustix::process::Pid> {
+    // Guard against signaling Pid 0 or Pid::INIT (1), which would target
+    // unintended processes under POSIX kill(-pid, sig).
+    if raw_pid <= 1 {
+        return None;
+    }
+    let pid_i32 = i32::try_from(raw_pid).ok()?;
+    rustix::process::Pid::from_raw(pid_i32)
+}
+
+#[cfg(unix)]
+fn signal_process_group(raw_pid: u32, signal: rustix::process::Signal) {
+    if let Some(pid) = valid_group_pid(raw_pid) {
+        let _ = rustix::process::kill_process_group(pid, signal);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn process_group_alive(raw_pid: u32) -> bool {
+    let Some(pid) = valid_group_pid(raw_pid) else {
+        return false;
+    };
+    match rustix::process::test_kill_process_group(pid) {
+        Ok(()) => true,
+        Err(err) => err != rustix::io::Errno::SRCH,
+    }
+}
+
+#[cfg(unix)]
+fn ensure_group_cleaned(raw_pid: u32) {
+    if process_group_alive(raw_pid) {
+        signal_process_group(raw_pid, rustix::process::Signal::KILL);
+    }
+}

@@ -46,6 +46,9 @@ pub struct Nex0Config {
     /// Token and savings telemetry settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Bounded byte quotas for protocol frames, tool outputs, and wire traces.
+    #[serde(default)]
+    pub limits: PayloadLimits,
 }
 
 impl Default for Nex0Config {
@@ -60,6 +63,7 @@ impl Default for Nex0Config {
             workspace: WorkspaceConfig::default(),
             permissions: PermissionsConfig::default(),
             telemetry: TelemetryConfig::default(),
+            limits: PayloadLimits::default(),
         }
     }
 }
@@ -115,6 +119,10 @@ impl Nex0Config {
                 "mcp.access_mode must be 'broker-only'".to_owned(),
             ));
         }
+        for (name, server) in &self.mcp.servers {
+            server.validate(name)?;
+        }
+        self.limits.validate()?;
         Ok(())
     }
 }
@@ -270,6 +278,16 @@ pub enum McpAccessMode {
     BrokerOnly,
 }
 
+impl McpAccessMode {
+    /// Stable display and configuration string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BrokerOnly => "broker-only",
+        }
+    }
+}
+
 /// Centralized MCP manager configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +350,9 @@ fn default_mcp_servers() -> BTreeMap<String, McpServerConfig> {
             url: "http://127.0.0.1:3000/mcp".to_owned(),
             token_env: Some("MCPHUB_TOKEN".to_owned()),
             token_file: None,
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
         },
     );
     map
@@ -376,6 +397,68 @@ pub struct McpServerConfig {
     /// Optional path to a restricted-permission token file for GUI sessions.
     #[serde(default)]
     pub token_file: Option<String>,
+    /// Optional OS keyring service name for desktop GUI sessions.
+    #[serde(default)]
+    pub keyring_service: Option<String>,
+    /// Optional OS keyring account/username paired with `keyring_service`.
+    #[serde(default)]
+    pub keyring_account: Option<String>,
+    /// Optional external command argv (no shell interpolation) printing the bearer token on stdout.
+    #[serde(default)]
+    pub token_command: Option<Vec<String>>,
+}
+
+impl McpServerConfig {
+    /// Validates non-empty transport/URL and well-formed credential references.
+    pub fn validate(&self, server_name: &str) -> Result<(), CoreError> {
+        if self.transport.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.servers.{server_name}.transport must not be empty"
+            )));
+        }
+        if self.url.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.servers.{server_name}.url must not be empty"
+            )));
+        }
+        if let Some(env_name) = &self.token_env
+            && env_name.trim().is_empty()
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.servers.{server_name}.token_env must not be empty"
+            )));
+        }
+        if let Some(file_path) = &self.token_file
+            && file_path.trim().is_empty()
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.servers.{server_name}.token_file must not be empty"
+            )));
+        }
+        match (&self.keyring_service, &self.keyring_account) {
+            (Some(service), Some(account)) => {
+                if service.trim().is_empty() || account.trim().is_empty() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.keyring_service and keyring_account must not be empty"
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name} must configure both keyring_service and keyring_account together"
+                )));
+            }
+            (None, None) => {}
+        }
+        if let Some(cmd) = &self.token_command
+            && cmd.first().is_none_or(|program| program.trim().is_empty())
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp.servers.{server_name}.token_command must include a non-empty program name"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Context Optimization Engine settings.
@@ -753,6 +836,87 @@ impl Default for TokenTelemetryConfig {
     }
 }
 
+/// Upper bounds for protocol frames, inline tool outputs, and wire traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayloadLimits {
+    /// Maximum accepted byte size for a single ACP/App Server/MCP frame.
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
+    /// Maximum inline byte size for tool outputs before spilling to `payload_ref`.
+    #[serde(default = "default_max_tool_output_bytes")]
+    pub max_tool_output_bytes: usize,
+    /// Maximum byte length emitted per `--trace-wire` diagnostic line.
+    #[serde(default = "default_max_trace_line_bytes")]
+    pub max_trace_line_bytes: usize,
+}
+
+impl Default for PayloadLimits {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: default_max_message_bytes(),
+            max_tool_output_bytes: default_max_tool_output_bytes(),
+            max_trace_line_bytes: default_max_trace_line_bytes(),
+        }
+    }
+}
+
+impl PayloadLimits {
+    /// Validates that every configured quota is strictly positive.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.max_message_bytes == 0 {
+            return Err(CoreError::InvalidConfig(
+                "limits.max_message_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.max_tool_output_bytes == 0 {
+            return Err(CoreError::InvalidConfig(
+                "limits.max_tool_output_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.max_trace_line_bytes == 0 {
+            return Err(CoreError::InvalidConfig(
+                "limits.max_trace_line_bytes must be > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rejects protocol frames exceeding `max_message_bytes`.
+    pub fn check_message_bytes(&self, bytes: usize) -> Result<(), CoreError> {
+        if bytes > self.max_message_bytes {
+            return Err(CoreError::BudgetExceeded {
+                requested: bytes,
+                limit: self.max_message_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rejects inline tool outputs exceeding `max_tool_output_bytes`.
+    pub fn check_tool_output_bytes(&self, bytes: usize) -> Result<(), CoreError> {
+        if bytes > self.max_tool_output_bytes {
+            return Err(CoreError::BudgetExceeded {
+                requested: bytes,
+                limit: self.max_tool_output_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+const fn default_max_message_bytes() -> usize {
+    1_048_576
+}
+
+const fn default_max_tool_output_bytes() -> usize {
+    524_288
+}
+
+const fn default_max_trace_line_bytes() -> usize {
+    4_096
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +949,59 @@ schema_version = 1
 allow_manual_runtime_config = true
 "#;
         assert!(Nex0Config::from_toml_str(bad).is_err());
+    }
+
+    #[test]
+    fn validates_gui_credential_sources_and_payload_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ok_cfg = r#"
+schema_version = 1
+
+[mcp.servers.mcphub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+keyring_service = "kat0-nex0"
+keyring_account = "mcphub"
+token_command = ["pass", "show", "mcphub/token"]
+
+[limits]
+max_message_bytes = 65536
+max_tool_output_bytes = 32768
+max_trace_line_bytes = 1024
+"#;
+        let parsed = Nex0Config::from_toml_str(ok_cfg)?;
+        assert_eq!(parsed.limits.max_message_bytes, 65_536);
+        assert!(parsed.limits.check_message_bytes(65_536).is_ok());
+        assert!(parsed.limits.check_message_bytes(65_537).is_err());
+        assert!(parsed.limits.check_tool_output_bytes(32_769).is_err());
+
+        let unpaired_keyring = r#"
+schema_version = 1
+
+[mcp.servers.mcphub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+keyring_service = "kat0-nex0"
+"#;
+        assert!(Nex0Config::from_toml_str(unpaired_keyring).is_err());
+
+        let empty_cmd = r#"
+schema_version = 1
+
+[mcp.servers.mcphub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_command = []
+"#;
+        assert!(Nex0Config::from_toml_str(empty_cmd).is_err());
+
+        let zero_limit = r#"
+schema_version = 1
+
+[limits]
+max_message_bytes = 0
+"#;
+        assert!(Nex0Config::from_toml_str(zero_limit).is_err());
+        Ok(())
     }
 }

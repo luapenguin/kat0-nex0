@@ -4,18 +4,23 @@
 //!
 //! Invokes official installed runtime binaries (`codex`, `agy`, future `opencode`)
 //! directly via `tokio::process::Command` with separated arguments (never a shell)
-//! and Unix process-group isolation without `unsafe`.
+//! and Unix process-group isolation with graceful `SIGTERM -> grace -> SIGKILL`
+//! cleanup without `unsafe`.
 
 #![forbid(unsafe_code)]
+
+mod supervisor;
 
 use std::process::Stdio;
 use std::time::Duration;
 
 use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
-use tokio::process::Command;
 use tokio::task::JoinSet;
 
+use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Result of probing a configured native runtime executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +44,12 @@ pub struct RuntimeProbeReport {
 }
 
 /// Probes a single configured runtime binary using `--version` without a shell.
-pub async fn probe_runtime(name: String, cfg: AgentConfig) -> RuntimeProbeReport {
+pub(crate) async fn probe_runtime_with_timeout(
+    name: String,
+    cfg: AgentConfig,
+    timeout: Duration,
+    grace: Duration,
+) -> RuntimeProbeReport {
     if !cfg.enabled {
         return RuntimeProbeReport {
             name,
@@ -53,20 +63,15 @@ pub async fn probe_runtime(name: String, cfg: AgentConfig) -> RuntimeProbeReport
         };
     }
 
-    let mut cmd = Command::new(&cfg.command);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-
-    let child = match cmd.spawn() {
-        Ok(child) => child,
+    let version_arg = vec!["--version".to_owned()];
+    let process = match ManagedProcess::spawn(
+        &cfg.command,
+        &version_arg,
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    ) {
+        Ok(proc_handle) => proc_handle,
         Err(err) => {
             return RuntimeProbeReport {
                 name,
@@ -81,11 +86,11 @@ pub async fn probe_runtime(name: String, cfg: AgentConfig) -> RuntimeProbeReport
         }
     };
 
-    #[cfg(unix)]
-    let child_pid = child.id();
-
-    match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
+    match process
+        .wait_with_output_timeout(timeout, grace, PROBE_MAX_OUTPUT_BYTES)
+        .await
+    {
+        Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first_line = stdout
@@ -119,7 +124,7 @@ pub async fn probe_runtime(name: String, cfg: AgentConfig) -> RuntimeProbeReport
                 }
             }
         }
-        Ok(Err(err)) => RuntimeProbeReport {
+        Err(ProcessRunError::Io(err)) => RuntimeProbeReport {
             name,
             runtime_type: cfg.runtime_type,
             command: cfg.command,
@@ -129,31 +134,19 @@ pub async fn probe_runtime(name: String, cfg: AgentConfig) -> RuntimeProbeReport
             version: None,
             detail: Some(format!("I/O error waiting for binary: {err}")),
         },
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                terminate_process_group(pid);
-            }
-            RuntimeProbeReport {
-                name,
-                runtime_type: cfg.runtime_type,
-                command: cfg.command,
-                args: cfg.args,
-                enabled: true,
-                available: false,
-                version: None,
-                detail: Some(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())),
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn terminate_process_group(raw_pid: u32) {
-    if let Ok(pid_i32) = i32::try_from(raw_pid)
-        && let Some(pid) = rustix::process::Pid::from_raw(pid_i32)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+        Err(ProcessRunError::TimedOut { shutdown }) => RuntimeProbeReport {
+            name,
+            runtime_type: cfg.runtime_type,
+            command: cfg.command,
+            args: cfg.args,
+            enabled: true,
+            available: false,
+            version: None,
+            detail: Some(format!(
+                "timed out after {}ms (cleanup: {shutdown:?})",
+                timeout.as_millis()
+            )),
+        },
     }
 }
 
@@ -161,7 +154,12 @@ fn terminate_process_group(raw_pid: u32) {
 pub async fn probe_configured_runtimes(config: &Nex0Config) -> Vec<RuntimeProbeReport> {
     let mut set = JoinSet::new();
     for (name, cfg) in &config.agents {
-        set.spawn(probe_runtime(name.clone(), cfg.clone()));
+        set.spawn(probe_runtime_with_timeout(
+            name.clone(),
+            cfg.clone(),
+            PROBE_TIMEOUT,
+            DEFAULT_SHUTDOWN_GRACE,
+        ));
     }
 
     let mut reports = Vec::with_capacity(config.agents.len());
@@ -187,7 +185,13 @@ mod tests {
             args: vec!["acp".to_owned()],
             discover_models: true,
         };
-        let report = probe_runtime("missing".to_owned(), cfg).await;
+        let report = probe_runtime_with_timeout(
+            "missing".to_owned(),
+            cfg,
+            PROBE_TIMEOUT,
+            DEFAULT_SHUTDOWN_GRACE,
+        )
+        .await;
         assert!(!report.available);
         assert!(report.detail.is_some());
     }
@@ -201,8 +205,93 @@ mod tests {
             args: vec!["acp".to_owned()],
             discover_models: true,
         };
-        let report = probe_runtime("opencode".to_owned(), cfg).await;
+        let report = probe_runtime_with_timeout(
+            "opencode".to_owned(),
+            cfg,
+            PROBE_TIMEOUT,
+            DEFAULT_SHUTDOWN_GRACE,
+        )
+        .await;
         assert!(!report.enabled);
         assert!(!report.available);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_shutdown_terminates_process_on_sigterm()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::supervisor::{ShutdownStage, process_group_alive};
+
+        let args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        let mut proc_handle =
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::null(), Stdio::null())?;
+        let pgid = proc_handle.pgid().ok_or("expected child pgid")?;
+
+        let stage = proc_handle
+            .shutdown_gracefully(Duration::from_secs(2))
+            .await;
+        assert_eq!(stage, ShutdownStage::TerminatedGracefully);
+        assert!(!process_group_alive(pgid));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_to_sigkill_and_leaves_no_orphans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+
+        use crate::supervisor::ShutdownStage;
+
+        // Ignore SIGTERM and spawn a background grandchild inheriting stdout inside the same
+        // process group. If the grandchild survived SIGKILL, it would keep stdout open.
+        let args = vec![
+            "-c".to_owned(),
+            "trap '' TERM; sleep 30 & echo ready; wait".to_owned(),
+        ];
+        let mut proc_handle =
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::piped(), Stdio::null())?;
+        let mut stdout = proc_handle.take_stdout().ok_or("expected piped stdout")?;
+
+        // Wait until the shell prints "ready", proving the trap is installed and grandchild spawned.
+        let mut ready_buf = [0_u8; 6];
+        stdout.read_exact(&mut ready_buf).await?;
+        assert_eq!(&ready_buf, b"ready\n");
+
+        let stage = proc_handle
+            .shutdown_gracefully(Duration::from_millis(120))
+            .await;
+        assert_eq!(stage, ShutdownStage::ForceKilled);
+
+        // Once both leader and grandchild are killed by the kernel, all inherited write ends of
+        // stdout close immediately and EOF arrives without waiting for sleep 30.
+        let mut tail = Vec::new();
+        let eof_read =
+            tokio::time::timeout(Duration::from_secs(1), stdout.read_to_end(&mut tail)).await?;
+        assert_eq!(eof_read?, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_managed_process_terminates_cleanly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let args = vec!["10".to_owned()];
+        let handle = ManagedProcess::spawn(
+            "sleep",
+            &args,
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )?;
+        let res = handle
+            .wait_with_output_timeout(
+                Duration::from_millis(60),
+                Duration::from_millis(200),
+                PROBE_MAX_OUTPUT_BYTES,
+            )
+            .await;
+        assert!(matches!(res, Err(ProcessRunError::TimedOut { .. })));
+        Ok(())
     }
 }
