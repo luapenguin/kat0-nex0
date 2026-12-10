@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! ACP runtime adapter (initially Google Antigravity CLI: `agy acp --process-per-session`,
+//! and future ACP runtimes such as `opencode acp`).
+//!
+//! Uses official `agent-client-protocol` v1 schema types over bounded,
+//! secret-redacted STDIO framing without modifying `~/.gemini/config/mcp_config.json`
+//! or extracting Google OAuth credentials.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, Implementation, InitializeRequest, InitializeResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
+    SessionNotification, SessionUpdate, StopReason, TextContent,
+};
+use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::redaction::WireTracer;
+use kat0_nex0_core::runtime::{
+    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
+    RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
+};
+use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::jsonrpc::{ChildJsonRpcClient, ChildStdinHandle};
+use crate::probe_runtime_with_timeout;
+use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
+
+const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+struct ActiveAcpState {
+    client: ChildJsonRpcClient,
+    capabilities: RuntimeCapabilities,
+    reasoning_config_id: Option<String>,
+}
+
+/// Generic ACP v1 client adapter (used for `agy acp --process-per-session`
+/// and future ACP runtimes like `opencode acp`).
+#[derive(Debug)]
+pub(crate) struct AntigravityAcpAdapter {
+    runtime_id: RuntimeId,
+    config: AgentConfig,
+    limits: PayloadLimits,
+    tracer: WireTracer,
+    state: Arc<Mutex<Option<ActiveAcpState>>>,
+    cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
+}
+
+impl AntigravityAcpAdapter {
+    /// Creates a new ACP client adapter bound to `config`.
+    #[must_use]
+    pub fn new(
+        runtime_id: RuntimeId,
+        config: AgentConfig,
+        limits: PayloadLimits,
+        tracer: WireTracer,
+    ) -> Self {
+        Self {
+            runtime_id,
+            config,
+            limits,
+            tracer,
+            state: Arc::new(Mutex::new(None)),
+            cancel_stdin: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn spawn_and_initialize(&self) -> Result<ActiveAcpState, CoreError> {
+        let mut client = ChildJsonRpcClient::spawn(
+            "acp-child",
+            &self.config.command,
+            &self.config.args,
+            self.limits,
+            self.tracer.clone(),
+        )?;
+
+        let init_req = InitializeRequest::new(ProtocolVersion::V1)
+            .client_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")));
+        let init_params = serde_json::to_value(&init_req).map_err(|err| {
+            CoreError::Runtime(format!("failed to serialize ACP initialize request: {err}"))
+        })?;
+
+        let raw_resp = client
+            .send_request("initialize", init_params, ACP_RPC_TIMEOUT, |_, _| {})
+            .await?;
+
+        let capabilities = parse_init_capabilities(&raw_resp);
+        Ok(ActiveAcpState {
+            client,
+            capabilities,
+            reasoning_config_id: None,
+        })
+    }
+
+    async fn ensure_state<'a>(
+        &'a self,
+        guard: &'a mut Option<ActiveAcpState>,
+    ) -> Result<&'a mut ActiveAcpState, CoreError> {
+        if guard.is_none() {
+            let initialized = self.spawn_and_initialize().await?;
+            let cancel_handle = initialized.client.stdin_handle();
+            {
+                let mut writer_slot = self.cancel_stdin.lock().await;
+                *writer_slot = Some(cancel_handle);
+            }
+            *guard = Some(initialized);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| CoreError::Runtime("ACP child failed to initialize".to_owned()))
+    }
+}
+
+impl RuntimeAdapter for AntigravityAcpAdapter {
+    fn runtime_id(&self) -> &RuntimeId {
+        &self.runtime_id
+    }
+
+    fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+        Box::pin(async move {
+            let report = probe_runtime_with_timeout(
+                self.runtime_id.as_str().to_owned(),
+                self.config.clone(),
+                Duration::from_secs(5),
+                DEFAULT_SHUTDOWN_GRACE,
+            )
+            .await;
+            if !report.available {
+                return Err(CoreError::Runtime(format!(
+                    "runtime '{}' unavailable: {}",
+                    self.runtime_id,
+                    report.detail.unwrap_or_else(|| "unknown error".to_owned())
+                )));
+            }
+            Ok(report.version.unwrap_or_else(|| "unknown".to_owned()))
+        })
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+        Box::pin(async move {
+            let version = self.binary_version().await?;
+            let mut active = self.spawn_and_initialize().await?;
+
+            let probe_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
+            let new_req = NewSessionRequest::new(probe_cwd);
+            let params = serde_json::to_value(&new_req).map_err(|err| {
+                CoreError::Runtime(format!(
+                    "failed to serialize ACP session/new request: {err}"
+                ))
+            })?;
+
+            let raw_session = active
+                .client
+                .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
+                .await;
+
+            // Always tear down the ephemeral discovery subprocess cleanly.
+            let _ = active.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+            let raw_session = raw_session?;
+
+            let (models, reasoning_config_id) =
+                parse_acp_session_models(&self.runtime_id, &raw_session);
+            let mut caps = active.capabilities;
+            caps.reasoning_options = reasoning_config_id.is_some()
+                || models.iter().any(|m| !m.reasoning_options.is_empty());
+
+            Ok(RuntimeCatalog {
+                runtime_id: self.runtime_id.clone(),
+                binary_version: version,
+                capabilities: caps,
+                models,
+                discovered_at_ms: now_epoch_ms(),
+            })
+        })
+    }
+
+    fn start_session(
+        &self,
+        _logical_session_id: &SessionId,
+        cwd: &CanonicalWorkspaceRoot,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+        let cwd_path = PathBuf::from(cwd.as_str());
+        let model_id = model_id.to_owned();
+        let reasoning_effort = reasoning_effort.map(str::to_owned);
+
+        Box::pin(async move {
+            let mut guard = self.state.lock().await;
+            let active = self.ensure_state(&mut guard).await?;
+
+            let new_req = NewSessionRequest::new(cwd_path);
+            let params = serde_json::to_value(&new_req).map_err(|err| {
+                CoreError::Runtime(format!("failed to serialize ACP session/new: {err}"))
+            })?;
+            let raw = active
+                .client
+                .send_request("session/new", params, ACP_RPC_TIMEOUT, |_, _| {})
+                .await?;
+
+            let (_, detected_reasoning_id) = parse_acp_session_models(&self.runtime_id, &raw);
+            if detected_reasoning_id.is_some() {
+                active.reasoning_config_id = detected_reasoning_id;
+            }
+
+            let session_id = serde_json::from_value::<NewSessionResponse>(raw.clone())
+                .map(|r| r.session_id.0.to_string())
+                .or_else(|_| {
+                    raw.get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            CoreError::Runtime("ACP session/new missing sessionId".to_owned())
+                        })
+                })?;
+
+            if !model_id.is_empty() {
+                let set_model = json!({
+                    "sessionId": session_id,
+                    "configId": "model",
+                    "value": model_id,
+                });
+                let _ = active
+                    .client
+                    .send_request(
+                        "session/set_config_option",
+                        set_model,
+                        ACP_RPC_TIMEOUT,
+                        |_, _| {},
+                    )
+                    .await;
+            }
+
+            if let Some(effort) = reasoning_effort {
+                let config_id = active
+                    .reasoning_config_id
+                    .as_deref()
+                    .unwrap_or("thought_level");
+                let set_effort = json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": effort,
+                });
+                let _ = active
+                    .client
+                    .send_request(
+                        "session/set_config_option",
+                        set_effort,
+                        ACP_RPC_TIMEOUT,
+                        |_, _| {},
+                    )
+                    .await;
+            }
+
+            Ok(NativeSessionHandle {
+                runtime_id: self.runtime_id.clone(),
+                native_session_id: session_id,
+            })
+        })
+    }
+
+    fn run_turn(
+        &self,
+        input: PromptInput,
+        mut sink: TurnEventSink,
+    ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().await;
+            let active = self.ensure_state(&mut guard).await?;
+
+            let prompt_req = PromptRequest::new(
+                input.native_session.native_session_id.clone(),
+                vec![ContentBlock::Text(TextContent::new(input.prompt))],
+            );
+            let params = serde_json::to_value(&prompt_req).map_err(|err| {
+                CoreError::Runtime(format!("failed to serialize ACP session/prompt: {err}"))
+            })?;
+
+            let mut accumulated = String::new();
+            let raw_resp = active
+                .client
+                .send_request(
+                    "session/prompt",
+                    params,
+                    ACP_TURN_TIMEOUT,
+                    |method, notif| {
+                        if method == "session/update" {
+                            handle_acp_session_update(notif, &mut accumulated, sink.as_mut());
+                        }
+                    },
+                )
+                .await?;
+
+            let state = match serde_json::from_value::<PromptResponse>(raw_resp.clone()) {
+                Ok(parsed) => map_stop_reason(parsed.stop_reason),
+                Err(_) => match raw_resp.get("stopReason").and_then(Value::as_str) {
+                    Some("end_turn" | "max_tokens" | "max_turn_requests") => TurnState::Completed,
+                    Some("cancelled") => TurnState::Cancelled,
+                    Some("refusal") => TurnState::Failed,
+                    _ => TurnState::Uncertain,
+                },
+            };
+
+            Ok(TurnOutcome {
+                state,
+                final_text: accumulated,
+                real_input_tokens: None,
+                real_output_tokens: None,
+            })
+        })
+    }
+
+    fn cancel_turn(
+        &self,
+        native_session: &NativeSessionHandle,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        let session_id = native_session.native_session_id.clone();
+        Box::pin(async move {
+            let writer = self.cancel_stdin.lock().await.clone();
+            if let Some(stdin) = writer {
+                let notif = CancelNotification::new(session_id);
+                if let Ok(params) = serde_json::to_value(&notif) {
+                    let _ = stdin.send_notification("session/cancel", params).await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            {
+                let mut writer_slot = self.cancel_stdin.lock().await;
+                *writer_slot = None;
+            }
+            let mut guard = self.state.lock().await;
+            if let Some(mut active) = guard.take() {
+                let _ = active.client.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn parse_init_capabilities(raw: &Value) -> RuntimeCapabilities {
+    if let Ok(parsed) = serde_json::from_value::<InitializeResponse>(raw.clone()) {
+        return RuntimeCapabilities {
+            load_session: parsed.agent_capabilities.load_session,
+            resume_session: false,
+            reasoning_options: false,
+            mcp_injection: parsed.agent_capabilities.mcp_capabilities.http,
+        };
+    }
+
+    let caps = raw.get("agentCapabilities");
+    let load_session = caps
+        .and_then(|c| c.get("loadSession"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resume_session = caps
+        .and_then(|c| c.get("sessionCapabilities"))
+        .and_then(|s| s.get("resume"))
+        .is_some();
+    let mcp_http = caps
+        .and_then(|c| c.get("mcpCapabilities"))
+        .and_then(|m| m.get("http"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    RuntimeCapabilities {
+        load_session,
+        resume_session,
+        reasoning_options: false,
+        mcp_injection: mcp_http,
+    }
+}
+
+fn parse_acp_session_models(
+    runtime_id: &RuntimeId,
+    raw: &Value,
+) -> (Vec<ModelDescriptor>, Option<String>) {
+    let mut models = Vec::new();
+    let mut reasoning_options = Vec::new();
+    let mut default_reasoning = None;
+    let mut reasoning_config_id = None;
+
+    if let Ok(parsed) = serde_json::from_value::<NewSessionResponse>(raw.clone())
+        && let Some(options) = parsed.config_options
+    {
+        for opt in &options {
+            if is_reasoning_option(opt) {
+                reasoning_config_id = Some(opt.id.0.to_string());
+                extract_reasoning_from_config_option(
+                    opt,
+                    &mut reasoning_options,
+                    &mut default_reasoning,
+                );
+            }
+        }
+        for opt in &options {
+            if is_model_option(opt) {
+                extract_models_from_config_option(
+                    runtime_id,
+                    opt,
+                    &reasoning_options,
+                    default_reasoning.as_deref(),
+                    &mut models,
+                );
+            }
+        }
+    }
+
+    // Fallback: some ACP servers expose a top-level `models.availableModels` array.
+    if models.is_empty()
+        && let Some(avail) = raw
+            .get("models")
+            .and_then(|m| m.get("availableModels"))
+            .and_then(Value::as_array)
+    {
+        for item in avail {
+            let Some(model_id) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let display_name = item
+                .get("name")
+                .or_else(|| item.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or(model_id)
+                .to_owned();
+            models.push(ModelDescriptor {
+                runtime_id: runtime_id.clone(),
+                provider: infer_provider(runtime_id.as_str(), model_id, None),
+                model_id: model_id.to_owned(),
+                display_name,
+                reasoning_options: reasoning_options.clone(),
+                default_reasoning: default_reasoning.clone(),
+            });
+        }
+    }
+
+    (models, reasoning_config_id)
+}
+
+fn is_model_option(opt: &SessionConfigOption) -> bool {
+    matches!(opt.category, Some(SessionConfigOptionCategory::Model))
+        || opt.id.0.eq_ignore_ascii_case("model")
+}
+
+fn is_reasoning_option(opt: &SessionConfigOption) -> bool {
+    if matches!(
+        opt.category,
+        Some(SessionConfigOptionCategory::ThoughtLevel)
+    ) {
+        return true;
+    }
+    let lower = opt.id.0.to_ascii_lowercase();
+    lower.contains("reason") || lower.contains("thought") || lower.contains("effort")
+}
+
+fn extract_reasoning_from_config_option(
+    opt: &SessionConfigOption,
+    out: &mut Vec<ReasoningOption>,
+    default_value: &mut Option<String>,
+) {
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return;
+    };
+    *default_value = Some(select.current_value.0.to_string());
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            for item in items {
+                out.push(ReasoningOption {
+                    id: item.value.0.to_string(),
+                    label: item.name.clone(),
+                    description: item.description.clone(),
+                });
+            }
+        }
+        SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                for item in &group.options {
+                    out.push(ReasoningOption {
+                        id: item.value.0.to_string(),
+                        label: item.name.clone(),
+                        description: item.description.clone(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_models_from_config_option(
+    runtime_id: &RuntimeId,
+    opt: &SessionConfigOption,
+    reasoning_options: &[ReasoningOption],
+    default_reasoning: Option<&str>,
+    out: &mut Vec<ModelDescriptor>,
+) {
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return;
+    };
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            for item in items {
+                let model_id = item.value.0.to_string();
+                out.push(ModelDescriptor {
+                    runtime_id: runtime_id.clone(),
+                    provider: infer_provider(runtime_id.as_str(), &model_id, None),
+                    model_id,
+                    display_name: item.name.clone(),
+                    reasoning_options: reasoning_options.to_vec(),
+                    default_reasoning: default_reasoning.map(str::to_owned),
+                });
+            }
+        }
+        SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                for item in &group.options {
+                    let model_id = item.value.0.to_string();
+                    out.push(ModelDescriptor {
+                        runtime_id: runtime_id.clone(),
+                        provider: infer_provider(
+                            runtime_id.as_str(),
+                            &model_id,
+                            Some(group.name.as_str()),
+                        ),
+                        model_id,
+                        display_name: item.name.clone(),
+                        reasoning_options: reasoning_options.to_vec(),
+                        default_reasoning: default_reasoning.map(str::to_owned),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn infer_provider(runtime_id: &str, model_id: &str, group_name: Option<&str>) -> String {
+    if let Some(group) = group_name
+        && !group.trim().is_empty()
+    {
+        return group.to_owned();
+    }
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude") {
+        "Anthropic".to_owned()
+    } else if lower.contains("gemini") {
+        "Google".to_owned()
+    } else if lower.contains("gpt") || lower.contains("codex") || lower.starts_with('o') {
+        "OpenAI".to_owned()
+    } else if runtime_id.eq_ignore_ascii_case("antigravity") {
+        "Google".to_owned()
+    } else {
+        runtime_id.to_owned()
+    }
+}
+
+fn handle_acp_session_update(
+    params: &Value,
+    accumulated: &mut String,
+    sink: &mut dyn FnMut(TurnEvent),
+) {
+    if let Ok(notif) = serde_json::from_value::<SessionNotification>(params.clone()) {
+        if let SessionUpdate::AgentMessageChunk(chunk) = notif.update
+            && let ContentBlock::Text(text) = chunk.content
+            && !text.text.is_empty()
+        {
+            accumulated.push_str(&text.text);
+            sink(TurnEvent::TextDelta(text.text));
+        }
+        return;
+    }
+
+    if let Some(update) = params.get("update")
+        && update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        && let Some(text) = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        accumulated.push_str(text);
+        sink(TurnEvent::TextDelta(text.to_owned()));
+    }
+}
+
+fn map_stop_reason(reason: StopReason) -> TurnState {
+    match reason {
+        StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
+            TurnState::Completed
+        }
+        StopReason::Cancelled => TurnState::Cancelled,
+        StopReason::Refusal => TurnState::Failed,
+        _ => TurnState::Uncertain,
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}

@@ -10,18 +10,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
+use kat0_nex0_acp::AcpServer;
 use kat0_nex0_context::{HandoffBuilder, NoopCompressor};
 use kat0_nex0_core::config::{McpServerConfig, Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
+use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nex0_core::session::TokenBudget;
 use kat0_nex0_core::traits::CredentialProvider;
 use kat0_nex0_mcp::{
     BrokerBindTarget, EnvCredentialProvider, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL,
     PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
 };
-use kat0_nex0_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
+use kat0_nex0_runtimes::{
+    AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, RuntimeProbeReport,
+    probe_configured_runtimes,
+};
 use kat0_nex0_store::{AsyncSqliteStore, StoreHealth};
 use tracing_subscriber::EnvFilter;
 
@@ -88,8 +92,12 @@ enum AgentsAction {
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// List discovered models (requires PoC ACP/App Server adapters).
-    List,
+    /// List dynamically discovered models across all enabled runtimes.
+    List {
+        /// Bypass SQLite model_cache and force live parallel discovery.
+        #[arg(long)]
+        refresh: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -149,11 +157,11 @@ fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
     Ok((cfg, true))
 }
 
-fn build_wire_tracer(
+fn build_redactor_and_tracer(
     config: &Nex0Config,
     enabled: bool,
     creds: &dyn CredentialProvider,
-) -> Result<WireTracer, CoreError> {
+) -> Result<(SecretRedactor, WireTracer), CoreError> {
     let mut redactor = SecretRedactor::new();
     for server in config.mcp.servers.values() {
         if let Some(env_key) = &server.token_env
@@ -162,7 +170,12 @@ fn build_wire_tracer(
             redactor.register(secret);
         }
     }
-    WireTracer::new(enabled, config.limits.max_trace_line_bytes, redactor)
+    let tracer = WireTracer::new(
+        enabled,
+        config.limits.max_trace_line_bytes,
+        redactor.clone(),
+    )?;
+    Ok((redactor, tracer))
 }
 
 fn describe_server_credentials(server: &McpServerConfig, creds: &dyn CredentialProvider) -> String {
@@ -271,6 +284,38 @@ fn print_runtime_reports(reports: &[RuntimeProbeReport]) -> bool {
     any_enabled_available
 }
 
+fn print_unified_catalog(entries: &[RuntimeCatalogEntry], failures: &[DiscoveryFailure]) {
+    let mut printed_any = false;
+    for entry in entries {
+        let source = if entry.from_cache { "cache" } else { "live" };
+        for model in &entry.catalog.models {
+            printed_any = true;
+            let reasoning = if model.reasoning_options.is_empty() {
+                "-".to_owned()
+            } else {
+                model
+                    .reasoning_options
+                    .iter()
+                    .map(|opt| opt.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            println!(
+                "{}\t{}\t{}\treasoning={reasoning}\tsource={source}",
+                model.qualified_id(),
+                model.provider,
+                model.display_name,
+            );
+        }
+    }
+    if !printed_any {
+        println!("No models discovered from enabled runtimes.");
+    }
+    for failure in failures {
+        eprintln!("[warn] {}: {}", failure.runtime_id, failure.reason);
+    }
+}
+
 async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreError> {
     println!("kat0-nex0 doctor");
     println!("----------------");
@@ -297,7 +342,7 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
     );
 
     let creds = EnvCredentialProvider;
-    let tracer = build_wire_tracer(&config, trace_wire, &creds)?;
+    let (_redactor, tracer) = build_redactor_and_tracer(&config, trace_wire, &creds)?;
     println!(
         "[ok]   trace:  wire={}",
         if tracer.is_enabled() {
@@ -364,21 +409,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
         Commands::Acp => {
             let (config, _) = load_config(&paths.config_path)?;
             let creds = EnvCredentialProvider;
-            let tracer = build_wire_tracer(&config, cli.trace_wire, &creds)?;
-            tracing::info!(
-                trace_wire = tracer.is_enabled(),
-                "ACP stdio server bootstrap requested"
-            );
-            if let Some(frame) = tracer.format_frame(
-                "acp",
-                WireDirection::Outbound,
-                "{\"status\":\"bootstrap_ready\"}",
-            ) {
-                eprintln!("{frame}");
-            }
-            eprintln!(
-                "kat0-nex0 acp: Stage 0 foundation is ready; ACP protocol bridge will be wired in Stage 1."
-            );
+            let (redactor, tracer) = build_redactor_and_tracer(&config, cli.trace_wire, &creds)?;
+            let store = AsyncSqliteStore::open(&paths.db_path).await?;
+            let registry =
+                AgentRegistry::from_config(&config, tracer.clone(), Some(store.clone()))?;
+            let server = AcpServer::new(config, store, registry, redactor, tracer);
+            server.serve_stdio().await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Agents { action } => {
@@ -421,13 +457,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Models {
-            action: ModelsAction::List,
+            action: ModelsAction::List { refresh },
         } => {
             let (config, _) = load_config(&paths.config_path)?;
-            println!(
-                "Dynamic model discovery will query {} configured agent(s) once Stage 1 adapters are connected.",
-                config.agents.values().filter(|a| a.enabled).count()
-            );
+            let creds = EnvCredentialProvider;
+            let (_redactor, tracer) = build_redactor_and_tracer(&config, cli.trace_wire, &creds)?;
+            let store = AsyncSqliteStore::open(&paths.db_path).await?;
+            let registry = AgentRegistry::from_config(&config, tracer, Some(store))?;
+            let catalog = registry.discover_all(refresh).await;
+            print_unified_catalog(&catalog.runtimes, &catalog.failures);
+            registry.shutdown_all().await;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Session {
@@ -544,12 +583,14 @@ mod tests {
 
     #[test]
     fn wire_tracer_redacts_configured_mcp_secret() -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::redaction::WireDirection;
+
         let cfg = Nex0Config::default();
         let creds = StaticCredentialProvider {
             expected_key: "MCPHUB_TOKEN",
             secret: "tok_live_mcphub_secret_999",
         };
-        let tracer = build_wire_tracer(&cfg, true, &creds)?;
+        let (_redactor, tracer) = build_redactor_and_tracer(&cfg, true, &creds)?;
         let line = tracer
             .format_frame(
                 "mcp",

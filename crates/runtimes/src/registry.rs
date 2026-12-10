@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Parallel Agent Registry and SQLite-backed model catalog cache.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kat0_nex0_core::config::{Nex0Config, RuntimeType};
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::redaction::WireTracer;
+use kat0_nex0_core::runtime::{
+    CachedCatalogRecord, ModelDescriptor, RuntimeAdapter, RuntimeCatalog,
+};
+use kat0_nex0_core::session::RuntimeId;
+use kat0_nex0_store::AsyncSqliteStore;
+use tokio::task::JoinSet;
+
+use crate::antigravity::AntigravityAcpAdapter;
+use crate::codex::CodexAppServerAdapter;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Discovery outcome for a single configured runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeCatalogEntry {
+    /// Discovered or cached runtime catalog.
+    pub catalog: RuntimeCatalog,
+    /// `true` when served from SQLite `model_cache` without spawning the runtime.
+    pub from_cache: bool,
+}
+
+/// Non-fatal discovery diagnostic recorded when an individual runtime is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryFailure {
+    /// Runtime that failed discovery.
+    pub runtime_id: RuntimeId,
+    /// Redacted diagnostic reason.
+    pub reason: String,
+}
+
+/// Aggregated catalog discovered in parallel across all enabled runtimes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnifiedCatalog {
+    /// Per-runtime catalogs sorted deterministically by `runtime_id`.
+    pub runtimes: Vec<RuntimeCatalogEntry>,
+    /// Non-fatal per-runtime errors so one missing runtime never blocks others.
+    pub failures: Vec<DiscoveryFailure>,
+}
+
+impl UnifiedCatalog {
+    /// Returns a flat, deterministically ordered view of all discovered models.
+    #[must_use]
+    pub fn all_models(&self) -> Vec<ModelDescriptor> {
+        let mut out = Vec::new();
+        for entry in &self.runtimes {
+            out.extend(entry.catalog.models.iter().cloned());
+        }
+        out
+    }
+
+    /// Finds a model descriptor by its qualified `<runtime_id>:<model_id>` identifier.
+    #[must_use]
+    pub fn find_qualified(&self, qualified_id: &str) -> Option<ModelDescriptor> {
+        self.all_models()
+            .into_iter()
+            .find(|m| m.qualified_id() == qualified_id)
+    }
+}
+
+/// Registry coordinating native runtime adapters, parallel model discovery,
+/// local catalog caching, and coordinated process-group shutdown.
+#[derive(Clone)]
+pub struct AgentRegistry {
+    adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>>,
+    cache_ttl_secs: u64,
+    store: Option<AsyncSqliteStore>,
+}
+
+impl std::fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.adapters.keys().map(RuntimeId::as_str).collect();
+        f.debug_struct("AgentRegistry")
+            .field("adapters", &keys)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("has_store", &self.store.is_some())
+            .finish()
+    }
+}
+
+impl AgentRegistry {
+    /// Builds an [`AgentRegistry`] from validated `nex0.toml` configuration.
+    pub fn from_config(
+        config: &Nex0Config,
+        tracer: WireTracer,
+        store: Option<AsyncSqliteStore>,
+    ) -> Result<Self, CoreError> {
+        let mut adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>> = BTreeMap::new();
+        for (name, agent_cfg) in &config.agents {
+            if !agent_cfg.enabled {
+                continue;
+            }
+            let runtime_id = RuntimeId::new(name)?;
+            let adapter: Arc<dyn RuntimeAdapter> = match agent_cfg.runtime_type {
+                RuntimeType::CodexAppServer => Arc::new(CodexAppServerAdapter::new(
+                    runtime_id.clone(),
+                    agent_cfg.clone(),
+                    config.limits,
+                    tracer.clone(),
+                )),
+                RuntimeType::Acp => Arc::new(AntigravityAcpAdapter::new(
+                    runtime_id.clone(),
+                    agent_cfg.clone(),
+                    config.limits,
+                    tracer.clone(),
+                )),
+            };
+            adapters.insert(runtime_id, adapter);
+        }
+
+        Ok(Self {
+            adapters,
+            cache_ttl_secs: config.orchestrator.model_cache_ttl_secs,
+            store,
+        })
+    }
+
+    /// Builds an [`AgentRegistry`] from explicit adapter instances (used by
+    /// contract tests with simulated runtimes).
+    #[must_use]
+    pub fn with_adapters(
+        adapters: Vec<Arc<dyn RuntimeAdapter>>,
+        cache_ttl_secs: u64,
+        store: Option<AsyncSqliteStore>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for adapter in adapters {
+            map.insert(adapter.runtime_id().clone(), adapter);
+        }
+        Self {
+            adapters: map,
+            cache_ttl_secs,
+            store,
+        }
+    }
+
+    /// Looks up a registered runtime adapter by identifier.
+    #[must_use]
+    pub fn adapter(&self, runtime_id: &RuntimeId) -> Option<Arc<dyn RuntimeAdapter>> {
+        self.adapters.get(runtime_id).cloned()
+    }
+
+    /// Discovers models across all registered runtimes in parallel, using SQLite
+    /// `model_cache` (validated by binary version and TTL) unless `force_refresh` is set.
+    pub async fn discover_all(&self, force_refresh: bool) -> UnifiedCatalog {
+        let mut set = JoinSet::new();
+        let ttl_secs = self.cache_ttl_secs;
+
+        for (runtime_id, adapter) in &self.adapters {
+            let runtime_id = runtime_id.clone();
+            let adapter = Arc::clone(adapter);
+            let store = self.store.clone();
+
+            set.spawn(async move {
+                discover_single_runtime(runtime_id, adapter, store, ttl_secs, force_refresh).await
+            });
+        }
+
+        let mut catalog = UnifiedCatalog::default();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(entry)) => catalog.runtimes.push(entry),
+                Ok(Err(failure)) => catalog.failures.push(failure),
+                Err(err) => {
+                    tracing::warn!("model discovery task panicked or was cancelled: {err}");
+                }
+            }
+        }
+
+        catalog.runtimes.sort_by(|a, b| {
+            a.catalog
+                .runtime_id
+                .as_str()
+                .cmp(b.catalog.runtime_id.as_str())
+        });
+        catalog
+            .failures
+            .sort_by(|a, b| a.runtime_id.as_str().cmp(b.runtime_id.as_str()));
+        catalog
+    }
+
+    /// Cleanly terminates child process groups owned by every registered runtime.
+    pub async fn shutdown_all(&self) {
+        let mut set = JoinSet::new();
+        for adapter in self.adapters.values() {
+            let adapter = Arc::clone(adapter);
+            set.spawn(async move {
+                let _ = adapter.shutdown().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+}
+
+async fn discover_single_runtime(
+    runtime_id: RuntimeId,
+    adapter: Arc<dyn RuntimeAdapter>,
+    store: Option<AsyncSqliteStore>,
+    ttl_secs: u64,
+    force_refresh: bool,
+) -> Result<RuntimeCatalogEntry, DiscoveryFailure> {
+    let now_ms = now_epoch_ms();
+
+    if !force_refresh
+        && let Some(store_handle) = &store
+        && let Ok(current_version) = adapter.binary_version().await
+        && let Ok(Some(cached)) = store_handle.get_cached_catalog(runtime_id.clone()).await
+        && cached.is_fresh(&current_version, now_ms)
+        && let Ok(parsed) = serde_json::from_str::<RuntimeCatalog>(&cached.models_json)
+    {
+        return Ok(RuntimeCatalogEntry {
+            catalog: parsed,
+            from_cache: true,
+        });
+    }
+
+    let discovered = match tokio::time::timeout(DISCOVERY_TIMEOUT, adapter.discover_models()).await
+    {
+        Ok(Ok(catalog)) => catalog,
+        Ok(Err(err)) => {
+            return Err(DiscoveryFailure {
+                runtime_id,
+                reason: err.to_string(),
+            });
+        }
+        Err(_) => {
+            return Err(DiscoveryFailure {
+                runtime_id,
+                reason: format!(
+                    "model discovery timed out after {}s",
+                    DISCOVERY_TIMEOUT.as_secs()
+                ),
+            });
+        }
+    };
+
+    if let Some(store_handle) = &store
+        && let Ok(models_json) = serde_json::to_string(&discovered)
+    {
+        let record = CachedCatalogRecord {
+            runtime_id: discovered.runtime_id.clone(),
+            binary_version: discovered.binary_version.clone(),
+            models_json,
+            cached_at_ms: now_ms,
+            ttl_secs,
+        };
+        let _ = store_handle.put_cached_catalog(record).await;
+    }
+
+    Ok(RuntimeCatalogEntry {
+        catalog: discovered,
+        from_cache: false,
+    })
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}

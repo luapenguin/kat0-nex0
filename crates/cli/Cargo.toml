@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 directories.workspace = true
+kat0-nex0-acp.workspace = true
 kat0-nex0-context.workspace = true
 kat0-nex0-core.workspace = true
 kat0-nex0-mcp.workspace = true

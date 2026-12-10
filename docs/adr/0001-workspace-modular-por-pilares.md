@@ -18,7 +18,7 @@ Estructurar el repositorio como un **Cargo Workspace** (`Edition 2024`, `resolve
   - `kat0-nex0-store`: persistencia SQLite WAL + FTS5 y fachada asíncrona.
   - `kat0-nex0-mcp`: broker MCP local, credenciales y política de herramientas.
   - `kat0-nex0-runtimes`: adaptadores y supervisor de procesos nativos.
-  - *(Previsto en Etapa 1)* `kat0-nex0-acp`: servidor ACP frontal desacoplado del binario CLI.
+  - `kat0-nex0-acp`: servidor ACP frontal desacoplado del binario CLI.
 - **Capa 3 (Adaptador de entrada, *sink*):**
   - `kat0-nex0` (`crates/cli`): binario CLI/ACP que compone los crates inferiores sin ser dependido por ninguno.
 

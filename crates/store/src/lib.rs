@@ -23,6 +23,7 @@ use sqlite::SqliteStore;
 #[cfg(test)]
 mod tests {
     use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, TrustScope};
+    use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
     use kat0_nex0_core::session::{
         Checkpoint, Criticality, EventId, EventKind, RuntimeId, SessionId, TurnId,
     };
@@ -267,6 +268,38 @@ mod tests {
         let health = in_mem.health_check().await?;
         assert!(health.fts5_ready);
         assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_cache_and_runtime_sessions_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let session_id = SessionId::new("sess-rt-1")?;
+        let codex = RuntimeId::new("codex")?;
+        store.ensure_session(session_id.clone(), None, 1000).await?;
+
+        let record = CachedCatalogRecord {
+            runtime_id: codex.clone(),
+            binary_version: "0.42.0".to_owned(),
+            models_json: "{\"models\":[]}".to_owned(),
+            cached_at_ms: 5000,
+            ttl_secs: 300,
+        };
+        store.put_cached_catalog(record.clone()).await?;
+        assert_eq!(store.get_cached_catalog(codex.clone()).await?, Some(record));
+
+        let handle = NativeSessionHandle {
+            runtime_id: codex.clone(),
+            native_session_id: "thread-abc".to_owned(),
+        };
+        store
+            .upsert_runtime_session(session_id.clone(), handle.clone(), "active", 6000)
+            .await?;
+        assert_eq!(
+            store.get_runtime_session(session_id, codex).await?,
+            Some(handle)
+        );
         Ok(())
     }
 }
