@@ -455,7 +455,12 @@ mod tests {
             })
             .await?;
         assert_eq!(store.revoke_all_mcp_tool_grants(ws.clone(), 2300).await?, 2);
-        assert!(store.list_mcp_tool_grants(ws).await?.is_empty());
+        assert!(store.list_mcp_tool_grants(ws.clone()).await?.is_empty());
+
+        // Verify permission_audit records every grant/revoke independently of session_events.
+        let audits = store.list_permission_audit(Some(ws), 20).await?;
+        assert!(audits.len() >= 5);
+        assert_eq!(audits[0].action, "mcp_revoke_all");
         Ok(())
     }
 }

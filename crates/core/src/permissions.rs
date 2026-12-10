@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Workspace Permission Manager domain types and intersection algebra.
+//! Workspace Permission Manager domain types, intersection algebra, and
+//! deterministic operation classifier (Layer 0/1, zero I/O).
+//!
+//! Policies are strictly immutable with respect to untrusted agent outputs,
+//! MCP tool payloads, or compressed context text. `cwd` alone never implies
+//! workspace trust, and authorizations never inherit across parent or sibling
+//! directories.
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::PermissionsConfig;
 use crate::error::CoreError;
 
-/// Scope of explicit user trust granted to a workspace root.
+/// Scope of explicit user trust granted to a canonical workspace root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustScope {
-    /// Valid only for the active session; expires on close.
+    /// Valid only for the active session; expires automatically on close.
     Session,
     /// Persisted locally per canonical project root; revocable at any time.
     Persistent,
@@ -102,7 +109,7 @@ impl CanonicalWorkspaceRoot {
     /// Wraps an already-canonicalized absolute path string, rejecting empty
     /// values, null bytes, or relative traversal components.
     pub fn new(canonical_path: impl Into<String>) -> Result<Self, CoreError> {
-        let path = canonical_path.into();
+        let mut path = canonical_path.into();
         if path.is_empty() || path.contains('\0') {
             return Err(CoreError::InvalidPath(
                 "workspace root must be non-empty and contain no NUL bytes".to_owned(),
@@ -118,6 +125,9 @@ impl CanonicalWorkspaceRoot {
                 "workspace root must not contain '..' segments".to_owned(),
             ));
         }
+        while path.len() > 1 && path.ends_with('/') {
+            path.pop();
+        }
         Ok(Self(path))
     }
 
@@ -125,6 +135,33 @@ impl CanonicalWorkspaceRoot {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns `true` strictly when `candidate_path` equals this root or lies
+    /// within a subdirectory of this root (rejecting sibling prefixes like
+    /// `/workspace/app2` for `/workspace/app` and rejecting `..` traversal).
+    #[must_use]
+    pub fn strictly_contains_lexical(&self, candidate_path: &str) -> bool {
+        if candidate_path.is_empty() || candidate_path.contains('\0') {
+            return false;
+        }
+        if candidate_path.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        let normalized = if candidate_path.len() > 1 {
+            candidate_path.trim_end_matches('/')
+        } else {
+            candidate_path
+        };
+        if self.0 == "/" {
+            return normalized.starts_with('/');
+        }
+        if normalized == self.0 {
+            return true;
+        }
+        normalized
+            .strip_prefix(&self.0)
+            .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -137,6 +174,660 @@ pub struct WorkspaceTrustRecord {
     pub scope: TrustScope,
     /// Creation/update timestamp in Unix epoch milliseconds.
     pub updated_at_ms: i64,
+}
+
+/// Immutable audit entry persisted in `permission_audit` (isolated from LLM context).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionAuditRecord {
+    /// Monotonic SQLite row identifier, populated on read.
+    pub audit_id: Option<u64>,
+    /// Canonical workspace root associated with the audited event.
+    pub workspace_root: CanonicalWorkspaceRoot,
+    /// Concise audited action descriptor (never contains secrets).
+    pub action: String,
+    /// Decision or trust scope recorded (`allow`, `ask`, `deny`, `session`, `persistent`, `revoked`).
+    pub scope: String,
+    /// Event timestamp in Unix epoch milliseconds.
+    pub recorded_at_ms: i64,
+}
+
+/// Native sandbox configuration translated to external runtime adapters
+/// (`codex app-server`, `agy acp`) without modifying global user config files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSandboxPolicy {
+    /// Sandbox profile name (`workspace-write` by default).
+    pub profile: String,
+    /// Approval policy (`on-escalation` by default).
+    pub approval_policy: String,
+    /// Whether the canonical workspace root currently has explicit trust.
+    pub workspace_trusted: bool,
+}
+
+impl NativeSandboxPolicy {
+    /// Builds a [`NativeSandboxPolicy`] from validated `nex0.toml` permission defaults.
+    #[must_use]
+    pub fn from_config(config: &PermissionsConfig, workspace_trusted: bool) -> Self {
+        Self {
+            profile: config.profile.clone(),
+            approval_policy: config.approval.clone(),
+            workspace_trusted,
+        }
+    }
+}
+
+/// Concrete mediated operation submitted by a runtime adapter for policy evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationKind {
+    /// Reading a file at `path` (absolute or workspace-relative).
+    FilesystemRead {
+        /// Target file path requested by the runtime.
+        path: String,
+    },
+    /// Creating or modifying a file at `path` (absolute or workspace-relative).
+    FilesystemWrite {
+        /// Target file path requested by the runtime.
+        path: String,
+    },
+    /// Executing a terminal command with separated `args`.
+    TerminalCommand {
+        /// Executable name or path.
+        command: String,
+        /// Separated command arguments.
+        args: Vec<String>,
+    },
+    /// Invoking a local MCP tool.
+    McpTool {
+        /// Logical local MCP server name.
+        server_name: String,
+        /// Exposed MCP tool name.
+        tool_name: String,
+        /// Whether the tool performs sensitive/mutating actions.
+        sensitive: bool,
+        /// Whether the tool touches external resources.
+        external_resource: bool,
+    },
+}
+
+/// Deterministic security classification of an [`OperationKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationCategory {
+    /// Read inside the authorized canonical workspace root.
+    FilesystemReadInsideWorkspace,
+    /// Write inside the authorized canonical workspace root.
+    FilesystemWriteInsideWorkspace,
+    /// Filesystem read/write targeting a path outside the authorized root or using `..`.
+    FilesystemOutsideWorkspace,
+    /// Access to personal credentials (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, etc.).
+    PersonalCredentialAccess,
+    /// Build command inside the authorized workspace sandbox.
+    TerminalBuild,
+    /// Test command inside the authorized workspace sandbox.
+    TerminalTest,
+    /// Lint/format check inside the authorized workspace sandbox.
+    TerminalLint,
+    /// Destructive or mass-modification command (`rm`, `shred`, `dd`, `git reset --hard`, etc.).
+    TerminalDestructive,
+    /// Privilege escalation (`sudo`, `su`, `doas`, `pkexec`).
+    TerminalSudo,
+    /// Unclassified or shell-wrapped command requiring explicit approval.
+    TerminalOther,
+    /// Read-only local Git query (`status`, `diff`, `log`, `show`, `branch`).
+    GitRead,
+    /// Creating a Git commit.
+    GitCommit,
+    /// Pushing to a Git remote.
+    GitPush,
+    /// Local MCP tool invocation (evaluated independently of workspace trust).
+    McpToolCall,
+}
+
+impl OperationCategory {
+    /// Stable audit label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FilesystemReadInsideWorkspace => "fs_read_workspace",
+            Self::FilesystemWriteInsideWorkspace => "fs_write_workspace",
+            Self::FilesystemOutsideWorkspace => "fs_outside_workspace",
+            Self::PersonalCredentialAccess => "personal_credential_access",
+            Self::TerminalBuild => "terminal_build",
+            Self::TerminalTest => "terminal_test",
+            Self::TerminalLint => "terminal_lint",
+            Self::TerminalDestructive => "terminal_destructive",
+            Self::TerminalSudo => "terminal_sudo",
+            Self::TerminalOther => "terminal_other",
+            Self::GitRead => "git_read",
+            Self::GitCommit => "git_commit",
+            Self::GitPush => "git_push",
+            Self::McpToolCall => "mcp_tool_call",
+        }
+    }
+}
+
+/// Deterministic result of evaluating an [`OperationKind`] under
+/// [`WorkspacePolicyEvaluator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    /// Deterministic security category.
+    pub category: OperationCategory,
+    /// Effective decision computed via `PermissionDecision::intersect`.
+    pub decision: PermissionDecision,
+    /// Human-readable rationale safe to display in UI and audit logs.
+    pub reason: String,
+}
+
+/// Pure, deterministic policy evaluator for the Workspace Permission Manager.
+///
+/// Immutable with respect to agent responses, MCP tool outputs, or compressed
+/// prompt context; always applies `kat0-nex0 ∩ runtime` intersection.
+#[derive(Debug, Clone)]
+pub struct WorkspacePolicyEvaluator {
+    config: PermissionsConfig,
+}
+
+impl WorkspacePolicyEvaluator {
+    /// Creates an evaluator backed by validated `nex0.toml` permission defaults.
+    #[must_use]
+    pub fn new(config: PermissionsConfig) -> Self {
+        Self { config }
+    }
+
+    /// Evaluates `operation` for `workspace_root` given explicit `trust` (for
+    /// this exact root only) and the external `runtime_decision` layer.
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        trust: Option<TrustScope>,
+        operation: &OperationKind,
+        runtime_decision: PermissionDecision,
+    ) -> PolicyEvaluation {
+        let (category, base_decision, reason) = match operation {
+            OperationKind::FilesystemRead { path } => {
+                self.classify_filesystem(workspace_root, path, false)
+            }
+            OperationKind::FilesystemWrite { path } => {
+                self.classify_filesystem(workspace_root, path, true)
+            }
+            OperationKind::TerminalCommand { command, args } => {
+                self.classify_command(workspace_root, command, args)
+            }
+            OperationKind::McpTool {
+                server_name,
+                tool_name,
+                sensitive,
+                external_resource,
+            } => {
+                let mut d = self.config.mcp.unknown_tool;
+                if *sensitive {
+                    d = d.intersect(self.config.mcp.sensitive_operation);
+                }
+                if *external_resource {
+                    d = d.intersect(self.config.mcp.external_resource);
+                }
+                (
+                    OperationCategory::McpToolCall,
+                    d,
+                    format!(
+                        "MCP tool '{tool_name}' on server '{server_name}' evaluated independently of workspace trust"
+                    ),
+                )
+            }
+        };
+
+        // Unconditional hard blocks: personal credentials and privilege escalation.
+        if matches!(
+            category,
+            OperationCategory::PersonalCredentialAccess | OperationCategory::TerminalSudo
+        ) {
+            return PolicyEvaluation {
+                category,
+                decision: PermissionDecision::Deny,
+                reason,
+            };
+        }
+
+        // Workspace trust gate: cwd alone never grants implicit trust.
+        let trust_gate = match trust {
+            Some(TrustScope::Session | TrustScope::Persistent) => PermissionDecision::Allow,
+            Some(TrustScope::Denied) => PermissionDecision::Deny,
+            None => PermissionDecision::Ask,
+        };
+
+        let effective = base_decision
+            .intersect(trust_gate)
+            .intersect(runtime_decision);
+
+        let final_reason = if matches!(trust, Some(TrustScope::Denied)) {
+            format!(
+                "workspace '{}' is explicitly denied",
+                workspace_root.as_str()
+            )
+        } else if trust.is_none() && effective == PermissionDecision::Ask {
+            format!(
+                "workspace '{}' is not yet trusted ({reason})",
+                workspace_root.as_str()
+            )
+        } else {
+            reason
+        };
+
+        PolicyEvaluation {
+            category,
+            decision: effective,
+            reason: final_reason,
+        }
+    }
+
+    fn classify_filesystem(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        raw_path: &str,
+        is_write: bool,
+    ) -> (OperationCategory, PermissionDecision, String) {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return (
+                OperationCategory::FilesystemOutsideWorkspace,
+                PermissionDecision::Deny,
+                "invalid empty or NUL filesystem path".to_owned(),
+            );
+        }
+
+        if targets_personal_credentials(raw_path) {
+            return (
+                OperationCategory::PersonalCredentialAccess,
+                PermissionDecision::Deny,
+                format!("access to personal credential path '{raw_path}' is denied by default"),
+            );
+        }
+
+        let is_inside = if raw_path.starts_with('/') {
+            workspace_root.strictly_contains_lexical(raw_path)
+        } else {
+            !raw_path.starts_with('~') && !raw_path.split('/').any(|seg| seg == "..")
+        };
+
+        if !is_inside {
+            return (
+                OperationCategory::FilesystemOutsideWorkspace,
+                self.config.filesystem.outside_workspace,
+                format!(
+                    "path '{raw_path}' lies outside authorized workspace '{}'",
+                    workspace_root.as_str()
+                ),
+            );
+        }
+
+        if is_write {
+            let decision = if self.config.filesystem.write {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Ask
+            };
+            (
+                OperationCategory::FilesystemWriteInsideWorkspace,
+                decision,
+                format!("workspace write '{raw_path}'"),
+            )
+        } else {
+            let decision = if self.config.filesystem.read {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Ask
+            };
+            (
+                OperationCategory::FilesystemReadInsideWorkspace,
+                decision,
+                format!("workspace read '{raw_path}'"),
+            )
+        }
+    }
+
+    fn classify_command(
+        &self,
+        workspace_root: &CanonicalWorkspaceRoot,
+        command: &str,
+        args: &[String],
+    ) -> (OperationCategory, PermissionDecision, String) {
+        let base_cmd = command.rsplit('/').next().unwrap_or(command).trim();
+        if base_cmd.is_empty() {
+            return (
+                OperationCategory::TerminalOther,
+                PermissionDecision::Deny,
+                "empty command".to_owned(),
+            );
+        }
+
+        // 1. Privilege escalation is denied unconditionally (even inside shell args).
+        if is_privilege_escalation(base_cmd)
+            || args
+                .iter()
+                .any(|arg| contains_privilege_escalation_token(arg))
+        {
+            return (
+                OperationCategory::TerminalSudo,
+                self.config
+                    .terminal
+                    .sudo
+                    .intersect(PermissionDecision::Deny),
+                format!("privilege escalation via '{base_cmd}' is denied by default"),
+            );
+        }
+
+        // 2. Any reference to personal credential directories/files is denied unconditionally.
+        if targets_personal_credentials(command)
+            || args.iter().any(|arg| targets_personal_credentials(arg))
+        {
+            return (
+                OperationCategory::PersonalCredentialAccess,
+                PermissionDecision::Deny,
+                format!("command '{base_cmd}' targets protected personal credential paths"),
+            );
+        }
+
+        // 3. Shell wrappers or command chaining cannot bypass classification.
+        if is_shell_binary(base_cmd) || args.iter().any(|arg| contains_shell_metachar(arg)) {
+            let joined = format!("{base_cmd} {}", args.join(" "));
+            if looks_destructive_shell_snippet(&joined) {
+                return (
+                    OperationCategory::TerminalDestructive,
+                    self.config.terminal.destructive,
+                    format!("destructive shell invocation '{base_cmd}' requires explicit approval"),
+                );
+            }
+            return (
+                OperationCategory::TerminalOther,
+                PermissionDecision::Ask,
+                format!("shell-wrapped or chained command '{base_cmd}' requires explicit approval"),
+            );
+        }
+
+        // 4. Reject path traversal or outside-workspace path arguments in auto-allowed commands.
+        if args
+            .iter()
+            .any(|arg| looks_like_outside_path(workspace_root, arg))
+        {
+            return (
+                OperationCategory::FilesystemOutsideWorkspace,
+                self.config.filesystem.outside_workspace,
+                format!(
+                    "command '{base_cmd}' references a path outside workspace '{}'",
+                    workspace_root.as_str()
+                ),
+            );
+        }
+
+        // 5. Destructive commands always require escalation (or deny per config).
+        if is_destructive_binary(base_cmd) {
+            return (
+                OperationCategory::TerminalDestructive,
+                self.config.terminal.destructive,
+                format!("destructive command '{base_cmd}' requires explicit approval"),
+            );
+        }
+
+        // 6. Git classification.
+        if base_cmd == "git" {
+            return self.classify_git(args);
+        }
+
+        // 7. Build / test / lint classification inside workspace sandbox.
+        if let Some((cat, dec, desc)) = self.classify_dev_tool(base_cmd, args) {
+            return (cat, dec, desc);
+        }
+
+        (
+            OperationCategory::TerminalOther,
+            PermissionDecision::Ask,
+            format!("unclassified command '{base_cmd}' requires explicit approval"),
+        )
+    }
+
+    fn classify_git(&self, args: &[String]) -> (OperationCategory, PermissionDecision, String) {
+        // Find the first non-flag git subcommand (skipping -C <dir> only if safe; reject -C).
+        if args
+            .iter()
+            .any(|a| a == "-C" || a.starts_with("--git-dir") || a.starts_with("--work-tree"))
+        {
+            return (
+                OperationCategory::FilesystemOutsideWorkspace,
+                self.config.filesystem.outside_workspace,
+                "git invocation overriding working tree or git-dir requires explicit approval"
+                    .to_owned(),
+            );
+        }
+        let subcmd = args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("");
+
+        match subcmd {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" => (
+                OperationCategory::GitRead,
+                self.config.git.read,
+                format!("read-only git query 'git {subcmd}'"),
+            ),
+            "branch" => {
+                let mutating = args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--force"
+                    )
+                });
+                if mutating {
+                    (
+                        OperationCategory::TerminalDestructive,
+                        self.config.terminal.destructive,
+                        "mutating git branch command requires explicit approval".to_owned(),
+                    )
+                } else {
+                    (
+                        OperationCategory::GitRead,
+                        self.config.git.read,
+                        "read-only git branch listing".to_owned(),
+                    )
+                }
+            }
+            "commit" => (
+                OperationCategory::GitCommit,
+                self.config.git.commit,
+                "git commit requires explicit approval".to_owned(),
+            ),
+            "push" => (
+                OperationCategory::GitPush,
+                self.config.git.push,
+                "git push requires explicit approval".to_owned(),
+            ),
+            "reset" | "clean" | "rebase" | "checkout" | "restore" => (
+                OperationCategory::TerminalDestructive,
+                self.config.terminal.destructive,
+                format!("git '{subcmd}' may discard or rewrite workspace state"),
+            ),
+            _ => (
+                OperationCategory::TerminalOther,
+                PermissionDecision::Ask,
+                format!("git subcommand '{subcmd}' requires explicit approval"),
+            ),
+        }
+    }
+
+    fn classify_dev_tool(
+        &self,
+        base_cmd: &str,
+        args: &[String],
+    ) -> Option<(OperationCategory, PermissionDecision, String)> {
+        let sub = args.first().map(String::as_str).unwrap_or("");
+        match base_cmd {
+            "cargo" => match sub {
+                "check" | "build" | "doc" | "metadata" | "tree" => Some((
+                    OperationCategory::TerminalBuild,
+                    self.config.terminal.build,
+                    format!("cargo {sub} inside workspace sandbox"),
+                )),
+                "test" | "nextest" | "bench" => Some((
+                    OperationCategory::TerminalTest,
+                    self.config.terminal.test,
+                    format!("cargo {sub} inside workspace sandbox"),
+                )),
+                "clippy" | "fmt" => Some((
+                    OperationCategory::TerminalLint,
+                    self.config.terminal.lint,
+                    format!("cargo {sub} inside workspace sandbox"),
+                )),
+                _ => None,
+            },
+            "rustc" | "make" | "cmake" => Some((
+                OperationCategory::TerminalBuild,
+                self.config.terminal.build,
+                format!("{base_cmd} build inside workspace sandbox"),
+            )),
+            "pytest" => Some((
+                OperationCategory::TerminalTest,
+                self.config.terminal.test,
+                "pytest inside workspace sandbox".to_owned(),
+            )),
+            "rustfmt" | "eslint" | "ruff" => Some((
+                OperationCategory::TerminalLint,
+                self.config.terminal.lint,
+                format!("{base_cmd} lint inside workspace sandbox"),
+            )),
+            "npm" | "pnpm" | "yarn" => match sub {
+                "test" => Some((
+                    OperationCategory::TerminalTest,
+                    self.config.terminal.test,
+                    format!("{base_cmd} test inside workspace sandbox"),
+                )),
+                "run" => match args.get(1).map(String::as_str).unwrap_or("") {
+                    "build" | "check" => Some((
+                        OperationCategory::TerminalBuild,
+                        self.config.terminal.build,
+                        format!("{base_cmd} run build inside workspace sandbox"),
+                    )),
+                    "test" => Some((
+                        OperationCategory::TerminalTest,
+                        self.config.terminal.test,
+                        format!("{base_cmd} run test inside workspace sandbox"),
+                    )),
+                    "lint" => Some((
+                        OperationCategory::TerminalLint,
+                        self.config.terminal.lint,
+                        format!("{base_cmd} run lint inside workspace sandbox"),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            },
+            "go" => match sub {
+                "build" | "vet" => Some((
+                    OperationCategory::TerminalBuild,
+                    self.config.terminal.build,
+                    format!("go {sub} inside workspace sandbox"),
+                )),
+                "test" => Some((
+                    OperationCategory::TerminalTest,
+                    self.config.terminal.test,
+                    "go test inside workspace sandbox".to_owned(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` when `raw` references well-known personal credential paths
+/// (`~/.ssh`, `~/.gnupg`, `~/.codex`, `~/.gemini`, `~/.aws`, `~/.kube`,
+/// `~/.netrc`, `/etc/shadow`, `~/.config/nex0`, etc.).
+#[must_use]
+pub fn targets_personal_credentials(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    const PROTECTED_SEGMENTS: &[&str] = &[
+        "/.ssh",
+        "~/.ssh",
+        ".ssh/",
+        "/.gnupg",
+        "~/.gnupg",
+        ".gnupg/",
+        "/.codex",
+        "~/.codex",
+        ".codex/",
+        "/.gemini",
+        "~/.gemini",
+        ".gemini/",
+        "/.aws",
+        "~/.aws",
+        ".aws/",
+        "/.kube",
+        "~/.kube",
+        ".kube/",
+        "/.netrc",
+        "~/.netrc",
+        "/etc/shadow",
+        "/etc/sudoers",
+        "/.config/nex0",
+        "~/.config/nex0",
+        "/.local/share/nex0",
+        "~/.local/share/nex0",
+    ];
+    PROTECTED_SEGMENTS.iter().any(|pat| lower.contains(pat))
+}
+
+fn is_privilege_escalation(cmd: &str) -> bool {
+    matches!(cmd, "sudo" | "su" | "doas" | "pkexec" | "run0")
+}
+
+fn contains_privilege_escalation_token(arg: &str) -> bool {
+    arg.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
+        .any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            is_privilege_escalation(base)
+        })
+}
+
+fn is_shell_binary(cmd: &str) -> bool {
+    matches!(cmd, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh")
+}
+
+fn contains_shell_metachar(arg: &str) -> bool {
+    arg.contains("&&")
+        || arg.contains("||")
+        || arg.contains("$(")
+        || arg.contains(';')
+        || arg.contains('|')
+        || arg.contains('`')
+}
+
+fn is_destructive_binary(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "rm" | "rmdir" | "shred" | "dd" | "mkfs" | "chmod" | "chown" | "kill" | "pkill" | "killall"
+    )
+}
+
+fn looks_destructive_shell_snippet(snippet: &str) -> bool {
+    let lower = snippet.to_ascii_lowercase();
+    lower.contains("rm ")
+        || lower.contains("rm\t")
+        || lower.contains("dd ")
+        || lower.contains("mkfs")
+        || lower.contains("shred")
+        || lower.contains("git reset --hard")
+        || lower.contains("git clean")
+        || lower.contains("git push --force")
+}
+
+fn looks_like_outside_path(workspace_root: &CanonicalWorkspaceRoot, arg: &str) -> bool {
+    if arg.starts_with('~') {
+        return true;
+    }
+    if arg.split('/').any(|seg| seg == "..") {
+        return true;
+    }
+    if arg.starts_with('/') && !workspace_root.strictly_contains_lexical(arg) {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -164,9 +855,132 @@ mod tests {
     }
 
     #[test]
-    fn canonical_workspace_root_rejects_traversal() {
+    fn canonical_workspace_root_rejects_traversal_and_sibling_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert!(CanonicalWorkspaceRoot::new("relative/path").is_err());
         assert!(CanonicalWorkspaceRoot::new("/tmp/../etc").is_err());
-        assert!(CanonicalWorkspaceRoot::new("/workspace/project").is_ok());
+
+        let root = CanonicalWorkspaceRoot::new("/workspace/project/")?;
+        assert_eq!(root.as_str(), "/workspace/project");
+        assert!(root.strictly_contains_lexical("/workspace/project"));
+        assert!(root.strictly_contains_lexical("/workspace/project/src/lib.rs"));
+        assert!(!root.strictly_contains_lexical("/workspace/project2/src/lib.rs"));
+        assert!(!root.strictly_contains_lexical("/workspace"));
+        assert!(!root.strictly_contains_lexical("/workspace/project/../secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_evaluator_enforces_trust_classification_credentials_sudo_and_intersection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let eval = WorkspacePolicyEvaluator::new(PermissionsConfig::default());
+        let root = CanonicalWorkspaceRoot::new("/workspace/kat0-nex0")?;
+
+        // Untrusted workspace: cwd alone never allows operations.
+        let untrusted_read = eval.evaluate(
+            &root,
+            None,
+            &OperationKind::FilesystemRead {
+                path: "/workspace/kat0-nex0/src/lib.rs".to_owned(),
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(untrusted_read.decision, PermissionDecision::Ask);
+
+        // Trusted workspace: read, write, cargo test, git status allowed.
+        let trusted_test = eval.evaluate(
+            &root,
+            Some(TrustScope::Session),
+            &OperationKind::TerminalCommand {
+                command: "cargo".to_owned(),
+                args: vec!["test".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(trusted_test.category, OperationCategory::TerminalTest);
+        assert_eq!(trusted_test.decision, PermissionDecision::Allow);
+
+        // Runtime non-delegable Ask cannot be weakened by workspace trust.
+        let non_delegable = eval.evaluate(
+            &root,
+            Some(TrustScope::Persistent),
+            &OperationKind::TerminalCommand {
+                command: "cargo".to_owned(),
+                args: vec!["test".to_owned()],
+            },
+            PermissionDecision::Ask,
+        );
+        assert_eq!(non_delegable.decision, PermissionDecision::Ask);
+
+        // git commit and git push escalate even when trusted.
+        let git_commit = eval.evaluate(
+            &root,
+            Some(TrustScope::Persistent),
+            &OperationKind::TerminalCommand {
+                command: "git".to_owned(),
+                args: vec!["commit".to_owned(), "-m".to_owned(), "wip".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(git_commit.category, OperationCategory::GitCommit);
+        assert_eq!(git_commit.decision, PermissionDecision::Ask);
+
+        // sudo and personal credentials are ALWAYS denied, even on trusted workspaces.
+        let sudo = eval.evaluate(
+            &root,
+            Some(TrustScope::Persistent),
+            &OperationKind::TerminalCommand {
+                command: "sudo".to_owned(),
+                args: vec!["ls".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(sudo.category, OperationCategory::TerminalSudo);
+        assert_eq!(sudo.decision, PermissionDecision::Deny);
+
+        for protected in [
+            "/home/user/.ssh/id_ed25519",
+            "/home/user/.codex/config.toml",
+            "/home/user/.gemini/config/mcp_config.json",
+        ] {
+            let cred = eval.evaluate(
+                &root,
+                Some(TrustScope::Persistent),
+                &OperationKind::FilesystemRead {
+                    path: protected.to_owned(),
+                },
+                PermissionDecision::Allow,
+            );
+            assert_eq!(cred.category, OperationCategory::PersonalCredentialAccess);
+            assert_eq!(cred.decision, PermissionDecision::Deny);
+        }
+
+        // Destructive commands and outside-workspace paths escalate.
+        let rm = eval.evaluate(
+            &root,
+            Some(TrustScope::Persistent),
+            &OperationKind::TerminalCommand {
+                command: "rm".to_owned(),
+                args: vec!["-rf".to_owned(), "target".to_owned()],
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(rm.category, OperationCategory::TerminalDestructive);
+        assert_eq!(rm.decision, PermissionDecision::Ask);
+
+        let outside = eval.evaluate(
+            &root,
+            Some(TrustScope::Persistent),
+            &OperationKind::FilesystemRead {
+                path: "/etc/hosts".to_owned(),
+            },
+            PermissionDecision::Allow,
+        );
+        assert_eq!(
+            outside.category,
+            OperationCategory::FilesystemOutsideWorkspace
+        );
+        assert_eq!(outside.decision, PermissionDecision::Ask);
+        Ok(())
     }
 }

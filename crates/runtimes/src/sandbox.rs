@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Descriptor-confined workspace filesystem & command sandbox (`cap-std`).
+//!
+//! Opens the authorized canonical workspace root via [`cap_std::fs::Dir`] so
+//! every mediated read/write operation is resolved relative to the root file
+//! descriptor, blocking `..` traversal, symlink escapes, and TOCTOU races
+//! without `unsafe` code.
+
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use cap_std::fs::Dir;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, targets_personal_credentials};
+use kat0_nex0_core::runtime::MediatedCommandOutput;
+
+use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+
+/// Default timeout for sandboxed workspace terminal commands.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Capability-confined workspace handle backed by `cap-std::fs::Dir`.
+///
+/// Guarantees zero inheritance to parent directories or sibling workspaces and
+/// enforces kernel/descriptor-level containment against symlinks and TOCTOU.
+pub struct WorkspaceSandbox {
+    root: CanonicalWorkspaceRoot,
+    dir: Dir,
+}
+
+impl std::fmt::Debug for WorkspaceSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceSandbox")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl WorkspaceSandbox {
+    /// Opens an already-canonicalized workspace directory as a capability root.
+    pub fn open(root: CanonicalWorkspaceRoot) -> Result<Self, CoreError> {
+        let dir =
+            Dir::open_ambient_dir(root.as_str(), cap_std::ambient_authority()).map_err(|err| {
+                CoreError::PermissionDenied(format!(
+                    "failed to open capability root '{}': {err}",
+                    root.as_str()
+                ))
+            })?;
+        Ok(Self { root, dir })
+    }
+
+    /// Returns the canonical workspace root bound to this sandbox.
+    #[must_use]
+    pub fn root(&self) -> &CanonicalWorkspaceRoot {
+        &self.root
+    }
+
+    /// Resolves `raw_path` (absolute or workspace-relative) into a strictly
+    /// relative path inside `self.root`, rejecting traversal (`..`), sibling
+    /// prefixes, home expansion (`~`), NUL bytes, and personal credential paths.
+    pub fn normalize_relative_path(&self, raw_path: &str) -> Result<PathBuf, CoreError> {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Err(CoreError::PermissionDenied(
+                "filesystem path must be non-empty and contain no NUL bytes".to_owned(),
+            ));
+        }
+        if targets_personal_credentials(raw_path) {
+            return Err(CoreError::PermissionDenied(format!(
+                "refusing access to protected credential path '{raw_path}'"
+            )));
+        }
+        if raw_path.starts_with('~') {
+            return Err(CoreError::PermissionDenied(format!(
+                "path '{raw_path}' escapes workspace '{}'",
+                self.root.as_str()
+            )));
+        }
+
+        let candidate = Path::new(raw_path);
+        let rel_path = if candidate.is_absolute() {
+            if !self.root.strictly_contains_lexical(raw_path) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "path '{raw_path}' is outside authorized workspace '{}'",
+                    self.root.as_str()
+                )));
+            }
+            candidate
+                .strip_prefix(self.root.as_str())
+                .map_err(|_| {
+                    CoreError::PermissionDenied(format!(
+                        "path '{raw_path}' is outside authorized workspace '{}'",
+                        self.root.as_str()
+                    ))
+                })?
+                .to_path_buf()
+        } else {
+            candidate.to_path_buf()
+        };
+
+        let mut clean = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(seg) => clean.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "path '{raw_path}' contains forbidden traversal component"
+                    )));
+                }
+            }
+        }
+
+        if clean.as_os_str().is_empty() {
+            return Err(CoreError::PermissionDenied(
+                "file operation must target a file inside workspace, not the root directory"
+                    .to_owned(),
+            ));
+        }
+        Ok(clean)
+    }
+
+    /// Reads a UTF-8 text file strictly inside the capability root via `cap-std`,
+    /// blocking symlink escapes, traversal, TOCTOU, and files larger than `max_bytes`.
+    pub fn read_text_file(&self, raw_path: &str, max_bytes: usize) -> Result<String, CoreError> {
+        let rel = self.normalize_relative_path(raw_path)?;
+        let file = self.dir.open(&rel).map_err(|err| {
+            CoreError::PermissionDenied(format!(
+                "sandbox refused reading '{}': {err}",
+                rel.display()
+            ))
+        })?;
+
+        let mut buf = Vec::new();
+        let mut limited = file.take((max_bytes.saturating_add(1)) as u64);
+        limited.read_to_end(&mut buf).map_err(|err| {
+            CoreError::Runtime(format!("failed reading '{}': {err}", rel.display()))
+        })?;
+        if buf.len() > max_bytes {
+            return Err(CoreError::BudgetExceeded {
+                requested: buf.len(),
+                limit: max_bytes,
+            });
+        }
+        String::from_utf8(buf).map_err(|err| {
+            CoreError::Runtime(format!(
+                "file '{}' is not valid UTF-8: {err}",
+                rel.display()
+            ))
+        })
+    }
+
+    /// Writes a UTF-8 text file strictly inside the capability root via `cap-std`,
+    /// creating missing parent directories inside the root while blocking
+    /// symlink escapes, traversal, and TOCTOU.
+    pub fn write_text_file(
+        &self,
+        raw_path: &str,
+        content: &str,
+        max_bytes: usize,
+    ) -> Result<(), CoreError> {
+        if content.len() > max_bytes {
+            return Err(CoreError::BudgetExceeded {
+                requested: content.len(),
+                limit: max_bytes,
+            });
+        }
+        let rel = self.normalize_relative_path(raw_path)?;
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.dir.create_dir_all(parent).map_err(|err| {
+                CoreError::PermissionDenied(format!(
+                    "sandbox refused creating directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        self.dir.write(&rel, content.as_bytes()).map_err(|err| {
+            CoreError::PermissionDenied(format!(
+                "sandbox refused writing '{}': {err}",
+                rel.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Executes `command` with separated `args` (never through a shell), pinned
+    /// to `self.root` inside an isolated Unix process group with bounded output
+    /// and graceful timeout termination (`SIGTERM -> grace -> SIGKILL`).
+    pub async fn run_command(
+        root: &CanonicalWorkspaceRoot,
+        command: &str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<MediatedCommandOutput, CoreError> {
+        let proc = ManagedProcess::spawn_in_dir(
+            command,
+            args,
+            Some(Path::new(root.as_str())),
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+        .map_err(|err| {
+            CoreError::Runtime(format!(
+                "failed to spawn sandboxed command '{command}': {err}"
+            ))
+        })?;
+
+        match proc
+            .wait_with_output_timeout(timeout, DEFAULT_SHUTDOWN_GRACE, max_output_bytes)
+            .await
+        {
+            Ok(captured) => {
+                let mut combined = String::from_utf8_lossy(&captured.stdout).into_owned();
+                let stderr_text = String::from_utf8_lossy(&captured.stderr);
+                if !stderr_text.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr_text);
+                }
+                let truncated = captured.stdout.len() >= max_output_bytes
+                    || captured.stderr.len() >= max_output_bytes
+                    || combined.len() > max_output_bytes;
+                if combined.len() > max_output_bytes {
+                    let mut end = max_output_bytes;
+                    while end > 0 && !combined.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    combined.truncate(end);
+                }
+                Ok(MediatedCommandOutput {
+                    exit_code: captured.status.code(),
+                    output: combined,
+                    truncated,
+                })
+            }
+            Err(ProcessRunError::TimedOut { .. }) => Err(CoreError::Runtime(format!(
+                "command '{command}' timed out after {}s and was terminated",
+                timeout.as_secs()
+            ))),
+            Err(ProcessRunError::Io(err)) => Err(CoreError::Runtime(format!(
+                "I/O error while executing '{command}': {err}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn canonical_root(dir: &TempDir) -> Result<CanonicalWorkspaceRoot, Box<dyn std::error::Error>> {
+        let canon = dir.path().canonicalize()?;
+        let text = canon.to_str().ok_or("non-utf8 tempdir")?;
+        Ok(CanonicalWorkspaceRoot::new(text)?)
+    }
+
+    #[test]
+    fn cap_std_sandbox_allows_in_root_and_blocks_traversal_and_malicious_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace_dir = TempDir::new()?;
+        let outside_dir = TempDir::new()?;
+
+        let outside_secret = outside_dir.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE")?;
+
+        let root = canonical_root(&workspace_dir)?;
+        let sandbox = WorkspaceSandbox::open(root.clone())?;
+
+        // Normal in-workspace read/write works.
+        sandbox.write_text_file("src/demo.rs", "fn demo() {}\n", 65_536)?;
+        assert_eq!(
+            sandbox.read_text_file("src/demo.rs", 65_536)?,
+            "fn demo() {}\n"
+        );
+        let abs_inside = format!("{}/src/demo.rs", root.as_str());
+        assert_eq!(
+            sandbox.read_text_file(&abs_inside, 65_536)?,
+            "fn demo() {}\n"
+        );
+
+        // Traversal and outside paths are blocked.
+        assert!(
+            sandbox
+                .read_text_file("../outside-secret.txt", 65_536)
+                .is_err()
+        );
+        assert!(
+            sandbox
+                .read_text_file(outside_secret.to_str().ok_or("utf8")?, 65_536)
+                .is_err()
+        );
+        assert!(
+            sandbox
+                .write_text_file("../escape.txt", "pwn", 65_536)
+                .is_err()
+        );
+        assert!(sandbox.read_text_file("~/.ssh/id_rsa", 65_536).is_err());
+
+        // Malicious symlinks inside workspace pointing outside MUST be blocked by cap-std!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let file_link = workspace_dir.path().join("evil-file-link");
+            symlink(&outside_secret, &file_link)?;
+            assert!(
+                sandbox.read_text_file("evil-file-link", 65_536).is_err(),
+                "cap-std must block reading through a symlink escaping workspace"
+            );
+            assert!(
+                sandbox
+                    .write_text_file("evil-file-link", "OVERWRITTEN", 65_536)
+                    .is_err(),
+                "cap-std must block writing through a symlink escaping workspace"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_secret)?,
+                "TOP_SECRET_OUTSIDE"
+            );
+
+            let dir_link = workspace_dir.path().join("evil-dir-link");
+            symlink(outside_dir.path(), &dir_link)?;
+            assert!(
+                sandbox
+                    .read_text_file("evil-dir-link/outside-secret.txt", 65_536)
+                    .is_err(),
+                "cap-std must block reading through a directory symlink escaping workspace"
+            );
+            assert!(
+                sandbox
+                    .write_text_file("evil-dir-link/pwn.txt", "pwn", 65_536)
+                    .is_err(),
+                "cap-std must block writing through a directory symlink escaping workspace"
+            );
+            assert!(!outside_dir.path().join("pwn.txt").exists());
+        }
+        Ok(())
+    }
+}

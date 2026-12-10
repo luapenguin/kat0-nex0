@@ -13,10 +13,12 @@ mod antigravity;
 mod codex;
 pub mod jsonrpc;
 mod registry;
+mod sandbox;
 mod supervisor;
 mod workspace;
 
 pub use registry::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, UnifiedCatalog};
+pub use sandbox::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 pub use workspace::capture_workspace_snapshot;
 
 use std::process::Stdio;
@@ -401,6 +403,7 @@ mod tests {
                 _model_id: &str,
                 _reasoning_effort: Option<&str>,
                 _mcp_servers: &[kat0_nex0_core::mcp::McpServerInjection],
+                _sandbox: &kat0_nex0_core::permissions::NativeSandboxPolicy,
             ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
                 Box::pin(async move {
                     Ok(NativeSessionHandle {
@@ -608,6 +611,10 @@ done
         assert_eq!(codex_cat.models[0].qualified_id(), "codex:gpt-5.3-codex");
         assert_eq!(codex_cat.models[0].reasoning_options.len(), 2);
 
+        let sandbox_policy = kat0_nex0_core::permissions::NativeSandboxPolicy::from_config(
+            &kat0_nex0_core::config::PermissionsConfig::default(),
+            true,
+        );
         let codex_sess = codex
             .start_session(
                 &SessionId::new("s1")?,
@@ -615,6 +622,7 @@ done
                 "gpt-5.3-codex",
                 Some("high"),
                 &[],
+                &sandbox_policy,
             )
             .await?;
         assert_eq!(codex_sess.native_session_id, "thread-mock-1");
@@ -624,12 +632,14 @@ done
             .run_turn(
                 PromptInput {
                     session_id: SessionId::new("s1")?,
+                    workspace_root: cwd.clone(),
                     turn_id: TurnId::new("t1")?,
                     native_session: codex_sess,
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: Some("high".to_owned()),
                     handoff_context: None,
                     prompt: "ping".to_owned(),
+                    host_mediator: None,
                 },
                 Box::new(move |ev| {
                     if let TurnEvent::TextDelta(t) = ev {
@@ -672,6 +682,7 @@ done
                 "gemini-3-pro",
                 Some("medium"),
                 &[],
+                &sandbox_policy,
             )
             .await?;
         assert_eq!(agy_sess.native_session_id, "agy-sess-1");
@@ -680,12 +691,14 @@ done
             .run_turn(
                 PromptInput {
                     session_id: SessionId::new("s1")?,
+                    workspace_root: cwd.clone(),
                     turn_id: TurnId::new("t2")?,
                     native_session: agy_sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: Some("medium".to_owned()),
                     handoff_context: None,
                     prompt: "ping".to_owned(),
+                    host_mediator: None,
                 },
                 Box::new(|_| {}),
             )
@@ -839,6 +852,10 @@ done
             PayloadLimits::default(),
             tracer.clone(),
         );
+        let sandbox_policy = kat0_nex0_core::permissions::NativeSandboxPolicy::from_config(
+            &kat0_nex0_core::config::PermissionsConfig::default(),
+            true,
+        );
         let _ = codex
             .start_session(
                 &SessionId::new("s-mcp")?,
@@ -846,12 +863,15 @@ done
                 "gpt-5.3-codex",
                 None,
                 &injections,
+                &sandbox_policy,
             )
             .await?;
         codex.shutdown().await?;
 
         let recorded_codex_args = std::fs::read_to_string(&codex_args_log)?;
         let recorded_codex_env = std::fs::read_to_string(&codex_env_log)?;
+        assert!(recorded_codex_args.contains("sandbox_mode=\"workspace-write\""));
+        assert!(recorded_codex_args.contains("approval_policy=\"on-request\""));
         assert!(
             recorded_codex_args
                 .contains("mcp_servers.kat0-nex0.url=\"http://127.0.0.1:41234/mcp\"")
@@ -885,6 +905,7 @@ done
                 "gemini-3-pro",
                 None,
                 &injections,
+                &sandbox_policy,
             )
             .await?;
         agy.shutdown().await?;
@@ -893,6 +914,293 @@ done
         assert!(recorded_agy.contains("http://127.0.0.1:41234/mcp"));
         assert!(recorded_agy.contains("local-rust-mcp"));
         assert!(recorded_agy.contains("/usr/local/bin/local-mcp"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bidirectional_proxy_approver_mediates_codex_and_antigravity_callbacks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::error::CoreError;
+        use kat0_nex0_core::permissions::{
+            CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+            TrustScope, WorkspacePolicyEvaluator,
+        };
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{
+            BoxFuture, MediatedCommandOutput, PromptInput, RuntimeAdapter, RuntimeHostMediator,
+        };
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        struct PolicySandboxMediator {
+            evaluator: WorkspacePolicyEvaluator,
+        }
+
+        impl RuntimeHostMediator for PolicySandboxMediator {
+            fn authorize_operation(
+                &self,
+                _session_id: SessionId,
+                workspace_root: CanonicalWorkspaceRoot,
+                _runtime_id: RuntimeId,
+                operation: OperationKind,
+                runtime_decision: PermissionDecision,
+            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+                let eval = self.evaluator.evaluate(
+                    &workspace_root,
+                    Some(TrustScope::Session),
+                    &operation,
+                    runtime_decision,
+                );
+                Box::pin(async move { Ok(eval.decision) })
+            }
+
+            fn read_file(
+                &self,
+                _session_id: SessionId,
+                workspace_root: CanonicalWorkspaceRoot,
+                _runtime_id: RuntimeId,
+                path: String,
+            ) -> BoxFuture<'_, Result<String, CoreError>> {
+                Box::pin(async move {
+                    let sb = WorkspaceSandbox::open(workspace_root)?;
+                    sb.read_text_file(&path, 65_536)
+                })
+            }
+
+            fn write_file(
+                &self,
+                _session_id: SessionId,
+                workspace_root: CanonicalWorkspaceRoot,
+                _runtime_id: RuntimeId,
+                path: String,
+                content: String,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async move {
+                    let sb = WorkspaceSandbox::open(workspace_root)?;
+                    sb.write_text_file(&path, &content, 65_536)
+                })
+            }
+
+            fn run_command(
+                &self,
+                _session_id: SessionId,
+                workspace_root: CanonicalWorkspaceRoot,
+                _runtime_id: RuntimeId,
+                command: String,
+                args: Vec<String>,
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
+                let eval = self.evaluator.evaluate(
+                    &workspace_root,
+                    Some(TrustScope::Session),
+                    &OperationKind::TerminalCommand {
+                        command: command.clone(),
+                        args: args.clone(),
+                    },
+                    PermissionDecision::Allow,
+                );
+                Box::pin(async move {
+                    if eval.decision != PermissionDecision::Allow {
+                        return Err(CoreError::PermissionDenied(eval.reason));
+                    }
+                    WorkspaceSandbox::run_command(
+                        &workspace_root,
+                        &command,
+                        &args,
+                        DEFAULT_COMMAND_TIMEOUT,
+                        65_536,
+                    )
+                    .await
+                })
+            }
+        }
+
+        let dir = TempDir::new()?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let codex_decisions = dir.path().join("codex-decisions.txt");
+        let agy_decisions = dir.path().join("agy-decisions.txt");
+
+        // Mock Codex sends two requestApproval callbacks: cargo test (accept) and sudo ls (decline).
+        let codex_script = dir.path().join("mock-codex-approval.sh");
+        std::fs::write(
+            &codex_script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thread-appr-1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-appr-1"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":101,"method":"item/commandExecution/requestApproval","params":{{"command":["cargo","test"]}}}}\n'
+      IFS= read -r resp1
+      printf 'cargo_test=%s\n' "$resp1" >> "{0}"
+      printf '{{"jsonrpc":"2.0","id":102,"method":"item/commandExecution/requestApproval","params":{{"command":["sudo","ls"]}}}}\n'
+      IFS= read -r resp2
+      printf 'sudo_ls=%s\n' "$resp2" >> "{0}"
+      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"codex-mediated-ok"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                codex_decisions.display()
+            ),
+        )?;
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o700))?;
+
+        // Mock Antigravity invokes fs/write_text_file, fs/read_text_file, and session/request_permission (sudo).
+        let agy_script = dir.path().join("mock-agy-callbacks.sh");
+        std::fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-cb-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":201,"method":"fs/write_text_file","params":{{"path":"notes.txt","content":"hello-cap-std"}}}}\n'
+      IFS= read -r wresp
+      printf 'write=%s\n' "$wresp" >> "{0}"
+      printf '{{"jsonrpc":"2.0","id":202,"method":"fs/read_text_file","params":{{"path":"notes.txt"}}}}\n'
+      IFS= read -r rresp
+      printf 'read=%s\n' "$rresp" >> "{0}"
+      printf '{{"jsonrpc":"2.0","id":203,"method":"session/request_permission","params":{{"sessionId":"agy-cb-1","toolCall":{{"toolCallId":"tc-1","title":"sudo rm -rf /","kind":"execute","rawInput":{{"command":"sudo","args":["rm","-rf","/"]}}}},"options":[{{"optionId":"allow_once","name":"Allow","kind":"allow_once"}},{{"optionId":"reject_once","name":"Deny","kind":"reject_once"}}]}}}}\n'
+      IFS= read -r presp
+      printf 'sudo=%s\n' "$presp" >> "{0}"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-cb-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-mediated-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                agy_decisions.display()
+            ),
+        )?;
+        std::fs::set_permissions(&agy_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let mediator: Arc<dyn RuntimeHostMediator> = Arc::new(PolicySandboxMediator {
+            evaluator: WorkspacePolicyEvaluator::new(PermissionsConfig::default()),
+        });
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: codex_script.to_string_lossy().into_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+        let codex_sess = codex
+            .start_session(
+                &SessionId::new("s-med")?,
+                &cwd,
+                "gpt-5.3-codex",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let codex_out = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-med")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t1")?,
+                    native_session: codex_sess,
+                    model_id: "gpt-5.3-codex".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "run tests".to_owned(),
+                    host_mediator: Some(Arc::clone(&mediator)),
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(codex_out.state, TurnState::Completed);
+        codex.shutdown().await?;
+
+        let codex_log = std::fs::read_to_string(&codex_decisions)?;
+        assert!(codex_log.contains("cargo_test=") && codex_log.contains("\"accept\""));
+        assert!(codex_log.contains("sudo_ls=") && codex_log.contains("\"decline\""));
+
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: agy_script.to_string_lossy().into_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+        let agy_sess = agy
+            .start_session(
+                &SessionId::new("s-med")?,
+                &cwd,
+                "gemini-3-pro",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let agy_out = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-med")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t2")?,
+                    native_session: agy_sess,
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "edit notes".to_owned(),
+                    host_mediator: Some(mediator),
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(agy_out.state, TurnState::Completed);
+        agy.shutdown().await?;
+
+        let agy_log = std::fs::read_to_string(&agy_decisions)?;
+        assert!(agy_log.contains("hello-cap-std"));
+        assert!(agy_log.contains("reject_once"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt"))?,
+            "hello-cap-std"
+        );
         Ok(())
     }
 
