@@ -197,10 +197,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 .ensure_initialized(&mut guard, &injected, Some(&sandbox))
                 .await?;
 
+            let sandbox_mode = effective_codex_sandbox_mode(&sandbox);
             let mut params = json!({
                 "cwd": cwd_str,
                 "model": model,
-                "sandbox": sandbox.profile,
+                "sandbox": sandbox_mode,
                 "approvalPolicy": map_codex_approval_policy(&sandbox),
             });
             if let Some(eff) = effort
@@ -582,13 +583,19 @@ fn sanitize_codex_key(name: &str) -> String {
         .collect()
 }
 
-fn map_codex_approval_policy(sandbox: &NativeSandboxPolicy) -> &'static str {
-    if !sandbox.workspace_trusted || sandbox.approval_policy == "always" {
-        "untrusted"
+fn effective_codex_sandbox_mode(sandbox: &NativeSandboxPolicy) -> &str {
+    if !sandbox.workspace_trusted {
+        // Untrusted workspaces downgrade to read-only containment until explicit trust is granted.
+        "read-only"
     } else {
-        // Never emit "never": keep Codex's native escalation gate active.
-        "on-request"
+        sandbox.profile.as_str()
     }
+}
+
+fn map_codex_approval_policy(_sandbox: &NativeSandboxPolicy) -> &'static str {
+    // Codex CLI 0.175+ supports "on-request" and "never" ("untrusted" was removed).
+    // Never emit "never": keep Codex's native escalation gate active.
+    "on-request"
 }
 
 fn codex_launch_fingerprint(
@@ -631,8 +638,9 @@ fn build_codex_ephemeral_args(
     let mut extra_env = Vec::new();
 
     if let Some(sb) = sandbox {
+        let sandbox_mode = effective_codex_sandbox_mode(sb);
         let encoded_sandbox =
-            serde_json::to_string(&sb.profile).unwrap_or_else(|_| "\"workspace-write\"".to_owned());
+            serde_json::to_string(sandbox_mode).unwrap_or_else(|_| "\"read-only\"".to_owned());
         args.push("-c".to_owned());
         args.push(format!("sandbox_mode={encoded_sandbox}"));
 
@@ -826,4 +834,43 @@ fn extract_codex_file_operations(params: &Value) -> Vec<OperationKind> {
         }
     }
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use kat0_nex0_core::config::PermissionsConfig;
+
+    use super::*;
+
+    #[test]
+    fn untrusted_workspace_downgrades_sandbox_to_read_only_with_on_request_approval() {
+        let cfg = PermissionsConfig::default();
+        let untrusted = NativeSandboxPolicy::from_config(&cfg, false);
+        let (args_untrusted, _) = build_codex_ephemeral_args(&[], Some(&untrusted));
+        assert!(
+            args_untrusted
+                .iter()
+                .any(|a| a == "sandbox_mode=\"read-only\"")
+        );
+        assert!(
+            args_untrusted
+                .iter()
+                .any(|a| a == "approval_policy=\"on-request\"")
+        );
+        assert!(!args_untrusted.iter().any(|a| a.contains("untrusted")));
+        assert!(!args_untrusted.iter().any(|a| a.contains("\"never\"")));
+
+        let trusted = NativeSandboxPolicy::from_config(&cfg, true);
+        let (args_trusted, _) = build_codex_ephemeral_args(&[], Some(&trusted));
+        assert!(
+            args_trusted
+                .iter()
+                .any(|a| a == "sandbox_mode=\"workspace-write\"")
+        );
+        assert!(
+            args_trusted
+                .iter()
+                .any(|a| a == "approval_policy=\"on-request\"")
+        );
+    }
 }

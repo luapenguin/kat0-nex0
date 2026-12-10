@@ -113,6 +113,12 @@ impl WireTracer {
         self.enabled
     }
 
+    /// Redacts registered secrets from diagnostic text (for example child `stderr`).
+    #[must_use]
+    pub fn redact(&self, input: &str) -> String {
+        self.redactor.redact(input)
+    }
+
     /// Formats a single redacted, single-line diagnostic wire trace entry.
     ///
     /// Returns `None` when tracing is disabled.

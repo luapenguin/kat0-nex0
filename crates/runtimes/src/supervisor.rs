@@ -135,6 +135,11 @@ impl ManagedProcess {
         self.child.stdout.take()
     }
 
+    /// Takes ownership of the child's piped stderr handle for bounded diagnostic capture.
+    pub(crate) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
     /// Awaits process completion with bounded stdout/stderr reads and a hard
     /// timeout. On timeout, executes `SIGTERM -> grace -> SIGKILL` on the whole
     /// process group.

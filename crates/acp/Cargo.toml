@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 agent-client-protocol.workspace = true
+getrandom.workspace = true
 kat0-nex0-context.workspace = true
 kat0-nex0-core.workspace = true
 kat0-nex0-mcp.workspace = true
