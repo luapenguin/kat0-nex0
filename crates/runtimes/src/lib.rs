@@ -14,8 +14,10 @@ mod codex;
 pub mod jsonrpc;
 mod registry;
 mod supervisor;
+mod workspace;
 
 pub use registry::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, UnifiedCatalog};
+pub use workspace::capture_workspace_snapshot;
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -619,6 +621,7 @@ done
                     native_session: codex_sess,
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: Some("high".to_owned()),
+                    handoff_context: None,
                     prompt: "ping".to_owned(),
                 },
                 Box::new(move |ev| {
@@ -668,6 +671,7 @@ done
                     native_session: agy_sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: Some("medium".to_owned()),
+                    handoff_context: None,
                     prompt: "ping".to_owned(),
                 },
                 Box::new(|_| {}),
@@ -676,6 +680,47 @@ done
         assert_eq!(agy_outcome.state, TurnState::Completed);
         assert_eq!(agy_outcome.final_text, "Hello from Antigravity");
         agy.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_workspace_snapshot_detects_external_git_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nex0_core::session::{SessionId, TurnId};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+
+        // Non-git workspace degrades cleanly without failing.
+        let non_git =
+            capture_workspace_snapshot(SessionId::new("s-drift")?, TurnId::new("t0")?, &cwd, 1000)
+                .await;
+        assert!(non_git.git_head.is_none());
+        assert!(non_git.git_status_summary.contains("non-git"));
+
+        // Initialize a real temporary git repo and verify drift detection on file edits.
+        let git_init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()?;
+        assert!(git_init.success());
+
+        let snap1 =
+            capture_workspace_snapshot(SessionId::new("s-drift")?, TurnId::new("t1")?, &cwd, 1001)
+                .await;
+        std::fs::write(dir.path().join("edited.rs"), b"fn main() {}\n")?;
+        let snap2 =
+            capture_workspace_snapshot(SessionId::new("s-drift")?, TurnId::new("t2")?, &cwd, 1002)
+                .await;
+        assert_ne!(snap1.content_hash, snap2.content_hash);
+        assert!(snap2.git_status_summary.contains("edited.rs"));
         Ok(())
     }
 

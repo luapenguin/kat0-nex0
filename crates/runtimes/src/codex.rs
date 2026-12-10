@@ -201,13 +201,14 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let mut guard = self.client.lock().await;
             let client = self.ensure_initialized(&mut guard).await?;
 
+            let effective_prompt = input.effective_prompt();
             let mut params = json!({
                 "threadId": input.native_session.native_session_id,
                 "model": input.model_id,
                 "input": [
                     {
                         "type": "text",
-                        "text": input.prompt,
+                        "text": effective_prompt,
                     }
                 ],
             });
@@ -230,7 +231,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                         sink.as_mut(),
                     );
                 })
-                .await?;
+                .await
+                .map_err(classify_codex_session_error)?;
 
             let turn_id = extract_string_field(&start_result, &["turnId", "id"]).or_else(|| {
                 start_result
@@ -467,6 +469,20 @@ fn extract_usage(value: &Value) -> (Option<u64>, Option<u64>) {
         .or_else(|| usage.get("output_tokens"))
         .and_then(Value::as_u64);
     (input, output)
+}
+
+fn classify_codex_session_error(err: CoreError) -> CoreError {
+    if let CoreError::Runtime(ref msg) = err {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("thread not found")
+            || lower.contains("unknown thread")
+            || lower.contains("session not found")
+            || lower.contains("expired")
+        {
+            return CoreError::NativeSessionLost(msg.clone());
+        }
+    }
+    err
 }
 
 fn now_epoch_ms() -> i64 {

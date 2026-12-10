@@ -52,4 +52,8 @@ pub enum CoreError {
     /// External runtime failure.
     #[error("runtime error: {0}")]
     Runtime(String),
+
+    /// Native session/thread expired or was lost by the external runtime prior to execution.
+    #[error("native runtime session lost: {0}")]
+    NativeSessionLost(String),
 }

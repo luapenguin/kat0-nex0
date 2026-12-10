@@ -8,6 +8,10 @@ license.workspace = true
 
 [dependencies]
 kat0-nex0-core.workspace = true
+tiktoken-rs.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
 
 [lints]
 workspace = true

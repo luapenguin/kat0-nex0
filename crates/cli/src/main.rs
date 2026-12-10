@@ -11,12 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use kat0_nex0_acp::AcpServer;
-use kat0_nex0_context::{HandoffBuilder, NoopCompressor};
+use kat0_nex0_context::{HandoffBuilder, NoopCompressor, count_tokens};
 use kat0_nex0_core::config::{McpServerConfig, Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-use kat0_nex0_core::session::TokenBudget;
+use kat0_nex0_core::session::{SessionId, TokenBudget};
 use kat0_nex0_core::traits::CredentialProvider;
 use kat0_nex0_mcp::{
     BrokerBindTarget, EnvCredentialProvider, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL,
@@ -104,6 +104,14 @@ enum ModelsAction {
 enum SessionAction {
     /// List stored logical sessions.
     List,
+    /// Inspect a logical session's runtimes, checkpoints, tasks, workspace drift, and events.
+    Show {
+        /// Logical session identifier to inspect.
+        session_id: String,
+        /// Maximum number of recent events to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -316,6 +324,116 @@ fn print_unified_catalog(entries: &[RuntimeCatalogEntry], failures: &[DiscoveryF
     }
 }
 
+async fn format_session_show(
+    store: &AsyncSqliteStore,
+    session_id: &SessionId,
+    limit: usize,
+) -> Result<String, CoreError> {
+    let sessions = store.list_sessions().await?;
+    if !sessions.contains(session_id) {
+        return Err(CoreError::Storage(format!(
+            "logical session '{session_id}' not found"
+        )));
+    }
+
+    let workspace = store.get_session_workspace(session_id.clone()).await?;
+    let runtime_sessions = store.list_runtime_sessions(session_id.clone()).await?;
+    let checkpoints = store.list_checkpoints(session_id.clone()).await?;
+    let tasks = store.list_tasks(session_id.clone()).await?;
+    let snapshot = store.latest_workspace_snapshot(session_id.clone()).await?;
+    let events = store.list_events_after(session_id.clone(), None).await?;
+
+    let mut out = String::new();
+    out.push_str(&format!("Session: {session_id}\n"));
+    out.push_str(&format!(
+        "Workspace: {}\n",
+        workspace
+            .as_ref()
+            .map(|w| w.as_str())
+            .unwrap_or("(unspecified)")
+    ));
+
+    out.push_str("Runtime sessions:\n");
+    if runtime_sessions.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (handle, status) in &runtime_sessions {
+            out.push_str(&format!(
+                "  - {} -> {} [{}]\n",
+                handle.runtime_id, handle.native_session_id, status
+            ));
+        }
+    }
+
+    out.push_str("Checkpoints:\n");
+    if checkpoints.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for cp in &checkpoints {
+            out.push_str(&format!(
+                "  - {} -> event #{}\n",
+                cp.runtime_id, cp.last_confirmed_event_id.0
+            ));
+        }
+    }
+
+    out.push_str("Tasks:\n");
+    if tasks.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for task in &tasks {
+            out.push_str(&format!(
+                "  - [{}] {}: {}\n",
+                task.status.as_str(),
+                task.task_id,
+                task.title
+            ));
+        }
+    }
+
+    out.push_str("Latest workspace snapshot:\n");
+    if let Some(snap) = &snapshot {
+        for line in snap.render_summary().lines() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    } else {
+        out.push_str("  (none)\n");
+    }
+
+    let total_events = events.len();
+    let est_tokens: usize = events.iter().map(|e| count_tokens(&e.content)).sum();
+    let skip = total_events.saturating_sub(limit);
+    out.push_str(&format!(
+        "Events (showing {} of {total_events}, ~{est_tokens} est. tokens):\n",
+        total_events - skip
+    ));
+    for ev in events.into_iter().skip(skip) {
+        let single_line = ev.content.replace(['\r', '\n'], " ");
+        let preview = truncate_utf8_preview(&single_line, 120);
+        out.push_str(&format!(
+            "  #{} [{}|{}] @ {}: {}\n",
+            ev.event_id.0,
+            ev.kind.as_str(),
+            ev.criticality.as_str(),
+            ev.runtime_id,
+            preview
+        ));
+    }
+
+    Ok(out)
+}
+
+fn truncate_utf8_preview(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreError> {
     println!("kat0-nex0 doctor");
     println!("----------------");
@@ -469,16 +587,23 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             registry.shutdown_all().await;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Session {
-            action: SessionAction::List,
-        } => {
+        Commands::Session { action } => {
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
-            let sessions = store.list_sessions().await?;
-            if sessions.is_empty() {
-                println!("No logical sessions stored yet.");
-            } else {
-                for id in sessions {
-                    println!("{id}");
+            match action {
+                SessionAction::List => {
+                    let sessions = store.list_sessions().await?;
+                    if sessions.is_empty() {
+                        println!("No logical sessions stored yet.");
+                    } else {
+                        for id in sessions {
+                            println!("{id}");
+                        }
+                    }
+                }
+                SessionAction::Show { session_id, limit } => {
+                    let id = SessionId::new(&session_id)?;
+                    let report = format_session_show(&store, &id, limit).await?;
+                    print!("{report}");
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -623,5 +748,83 @@ mod tests {
         assert!(summary.contains("keyring:kat0-nex0/mcphub=configured"));
         assert!(summary.contains("token_command:pass=configured"));
         assert!(!summary.contains("never-printed-secret"));
+    }
+
+    #[tokio::test]
+    async fn format_session_show_renders_runtimes_checkpoints_tasks_and_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::runtime::NativeSessionHandle;
+        use kat0_nex0_core::session::{
+            Checkpoint, Criticality, EventKind, RuntimeId, TaskItem, TaskStatus, TurnId,
+            WorkspaceSnapshot,
+        };
+        use kat0_nex0_core::traits::NewSessionEvent;
+
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let sid = SessionId::new("sess-show-1")?;
+        let codex = RuntimeId::new("codex")?;
+        let ws = CanonicalWorkspaceRoot::new("/workspace/demo")?;
+        store
+            .ensure_session(sid.clone(), Some(ws), 1_700_000_000_000)
+            .await?;
+        store
+            .upsert_runtime_session(
+                sid.clone(),
+                NativeSessionHandle {
+                    runtime_id: codex.clone(),
+                    native_session_id: "thread-42".to_owned(),
+                },
+                "active",
+                1_700_000_000_010,
+            )
+            .await?;
+        let ev = store
+            .append_event(NewSessionEvent {
+                session_id: sid.clone(),
+                turn_id: TurnId::new("turn-1")?,
+                runtime_id: codex.clone(),
+                kind: EventKind::UserPrompt,
+                criticality: Criticality::Critical,
+                content: "Implement session show".to_owned(),
+                created_at_ms: 1_700_000_000_020,
+            })
+            .await?;
+        store
+            .set_checkpoint(Checkpoint {
+                session_id: sid.clone(),
+                runtime_id: codex,
+                last_confirmed_event_id: ev.event_id,
+                updated_at_ms: 1_700_000_000_030,
+            })
+            .await?;
+        store
+            .upsert_task(TaskItem {
+                task_id: "t-1".to_owned(),
+                session_id: sid.clone(),
+                title: "Verify handoff".to_owned(),
+                status: TaskStatus::InProgress,
+                updated_at_ms: 1_700_000_000_040,
+            })
+            .await?;
+        store
+            .record_workspace_snapshot(WorkspaceSnapshot::new(
+                sid.clone(),
+                TurnId::new("turn-1")?,
+                Some("deadbee".to_owned()),
+                " M src/main.rs".to_owned(),
+                " 1 file changed".to_owned(),
+                1_700_000_000_050,
+            ))
+            .await?;
+
+        let rendered = format_session_show(&store, &sid, 10).await?;
+        assert!(rendered.contains("Session: sess-show-1"));
+        assert!(rendered.contains("Workspace: /workspace/demo"));
+        assert!(rendered.contains("codex -> thread-42 [active]"));
+        assert!(rendered.contains("codex -> event #1"));
+        assert!(rendered.contains("[in_progress] t-1: Verify handoff"));
+        assert!(rendered.contains("HEAD: deadbee"));
+        assert!(rendered.contains("Implement session show"));
+        Ok(())
     }
 }
