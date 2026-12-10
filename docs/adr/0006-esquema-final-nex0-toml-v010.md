@@ -33,7 +33,7 @@ Se congela el esquema `schema_version = 1` de `kat0-nex0.toml` para `v0.1.0` con
    - `mcp.allow_manual_runtime_config` debe permanecer `false` (prohibida la configuración paralela que eluda la gestión central).
    - La resolución de credenciales soporta entornos GUI (como Zed lanzado desde escritorio sin variables de shell) mediante prioridad determinista: `token_env` → `token_file` (`0600`) → OS `keyring` → `token_command` (sin shell).
 5. **Cuotas de payload acotadas (`[limits]`):**
-   - `max_message_bytes = 1_048_576` (1 MiB), `max_tool_output_bytes = 524_288` (512 KiB, con volcado automático a `payload_blobs`), `max_trace_line_bytes = 4_096` (4 KiB redactados por `SecretRedactor`).
+   - `max_message_bytes = 16_777_216` (16 MiB, acotado para soportar prompts ACP multimodales con imágenes base64), `max_tool_output_bytes = 524_288` (512 KiB, con volcado automático a `payload_blobs`), `max_trace_line_bytes = 4_096` (4 KiB redactados por `SecretRedactor`).
 
 ## Ejemplo de referencia (`~/.config/kat0-nex0/kat0-nex0.toml`)
 

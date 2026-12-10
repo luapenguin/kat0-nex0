@@ -4,6 +4,9 @@ All notable changes to `kat0-nex0` are documented in this file, following [Keep 
 
 ## [Unreleased]
 
+### Added
+- ACP multimodal image prompt support: advertised `agentCapabilities.promptCapabilities.image = true` in `kat0-nex0-acp`, added validated `PromptImage` contracts (raster MIME allowlist `image/png`, `image/jpeg`, `image/webp`, `image/gif`, base64 validation, `MAX_PROMPT_IMAGES = 8`) in `kat0-nex0-core`, forwarded inline image blocks to both `codex app-server` (`ImageUserInput` `data:` URLs) and `agy acp` (ACP `ContentBlock::Image`), spilled image payloads to `payload_blobs` with compact `payload_ref` summaries so raw base64 never bloats `session_events` or cross-runtime handoffs, and raised default `limits.max_message_bytes` to 16 MiB (`16_777_216`).
+
 ### Changed
 - Updated default local configuration and SQLite database paths from `~/.config/nex0/nex0.toml` and `~/.local/share/nex0/nex0.db` to `~/.config/kat0-nex0/kat0-nex0.toml` and `~/.local/share/kat0-nex0/kat0-nex0.db` across the CLI, protected personal-credential path filters (`targets_personal_credentials`), tests, and documentation.
 

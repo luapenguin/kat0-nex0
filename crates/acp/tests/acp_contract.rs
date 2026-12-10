@@ -19,8 +19,8 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
 use kat0_nex0_core::runtime::{
-    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, ReasoningOption, RuntimeAdapter,
-    RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
+    BoxFuture, ModelDescriptor, NativeSessionHandle, PromptImage, PromptInput, ReasoningOption,
+    RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId, TurnState};
 use kat0_nex0_runtimes::AgentRegistry;
@@ -35,6 +35,7 @@ struct RecordedTurn {
     native_session_id: String,
     prompt: String,
     handoff_context: Option<String>,
+    images: Vec<PromptImage>,
 }
 
 struct MockRuntimeAdapter {
@@ -179,6 +180,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                 native_session_id: input.native_session.native_session_id.clone(),
                 prompt: input.prompt.clone(),
                 handoff_context: input.handoff_context.clone(),
+                images: input.images.clone(),
             });
         }
         let should_lose = self
@@ -348,6 +350,10 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     assert_eq!(init_resp["result"]["agentInfo"]["name"], "kat0-nex0");
     assert_eq!(
         init_resp["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+    assert_eq!(
+        init_resp["result"]["agentCapabilities"]["promptCapabilities"]["image"],
         true
     );
 
@@ -2529,6 +2535,182 @@ async fn token_metrics_recorded_with_disaggregated_savings_and_real_usage_separa
         metrics[2].savings.total_attributed_saved_tokens()
             <= metrics[2].savings.baseline_full_history_tokens
     );
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_with_images_forwards_to_codex_and_antigravity_without_bloating_handoffs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codex = Arc::new(MockRuntimeAdapter::new(
+        "codex",
+        "OpenAI",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+        vec![],
+        "CODEX",
+    )?);
+    let agy = Arc::new(MockRuntimeAdapter::new(
+        "antigravity",
+        "Google",
+        "gemini-3-pro",
+        "Gemini 3 Pro",
+        vec![],
+        "AGY",
+    )?);
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+        ],
+        300,
+        Some(store.clone()),
+    );
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(
+        Nex0Config::default(),
+        store.clone(),
+        registry,
+        redactor,
+        tracer,
+    );
+
+    let (mut client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
+    let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_io(BufReader::new(srv_from_client), srv_to_client)
+            .await
+    });
+
+    let workspace_dir = TempDir::new()?;
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": {
+                "cwd": workspace_dir.path().to_str().ok_or("utf8")?,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let session_id_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let session_id = SessionId::new(&session_id_str)?;
+
+    // 1. Reject unsupported SVG MIME type with -32602.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [
+                    { "type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zz4=" }
+                ]
+            }
+        }),
+    )
+    .await?;
+    let (bad_resp, _) = read_until_response_id(&mut client_reader, 2).await?;
+    assert_eq!(bad_resp["error"]["code"], -32602);
+
+    // 2. Send text + PNG image to Codex.
+    let sample_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [
+                    { "type": "text", "text": "Inspect this UI screenshot" },
+                    { "type": "image", "mimeType": "image/png", "data": sample_b64 }
+                ]
+            }
+        }),
+    )
+    .await?;
+    let (resp1, _) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(resp1["result"]["stopReason"], "end_turn");
+
+    // 3. Switch to Antigravity and send an image-only prompt (no text block).
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id_str,
+                "configId": "model",
+                "value": "antigravity:gemini-3-pro"
+            }
+        }),
+    )
+    .await?;
+    let _ = read_until_response_id(&mut client_reader, 4).await?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id_str,
+                "prompt": [
+                    { "type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQSkZJRg==" }
+                ]
+            }
+        }),
+    )
+    .await?;
+    let (resp2, _) = read_until_response_id(&mut client_reader, 5).await?;
+    assert_eq!(resp2["result"]["stopReason"], "end_turn");
+
+    // Verify both runtimes received their validated PromptImage blocks.
+    let codex_turns = codex.recorded();
+    assert_eq!(codex_turns.len(), 1);
+    assert_eq!(codex_turns[0].images.len(), 1);
+    assert_eq!(codex_turns[0].images[0].mime_type(), "image/png");
+    assert_eq!(codex_turns[0].images[0].data(), sample_b64);
+
+    let agy_turns = agy.recorded();
+    assert_eq!(agy_turns.len(), 1);
+    assert_eq!(agy_turns[0].images.len(), 1);
+    assert_eq!(agy_turns[0].images[0].mime_type(), "image/jpeg");
+
+    // Verify raw base64 was NOT dumped into session_events or the cross-runtime handoff.
+    let agy_handoff = agy_turns[0]
+        .handoff_context
+        .as_deref()
+        .ok_or("expected handoff to antigravity")?;
+    assert!(agy_handoff.contains("Inspect this UI screenshot"));
+    assert!(agy_handoff.contains("[image: image/png"));
+    assert!(agy_handoff.contains("payload_ref:"));
+    assert!(!agy_handoff.contains(sample_b64));
+
+    let events = store.list_events_after(session_id, None).await?;
+    for ev in &events {
+        assert!(!ev.content.contains(sample_b64));
+    }
 
     drop(client_to_srv);
     server_task.await??;

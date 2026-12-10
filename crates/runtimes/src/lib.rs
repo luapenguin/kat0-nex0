@@ -639,6 +639,7 @@ done
                     reasoning_effort: Some("high".to_owned()),
                     handoff_context: None,
                     prompt: "ping".to_owned(),
+                    images: Vec::new(),
                     host_mediator: None,
                 },
                 Box::new(move |ev| {
@@ -698,6 +699,7 @@ done
                     reasoning_effort: Some("medium".to_owned()),
                     handoff_context: None,
                     prompt: "ping".to_owned(),
+                    images: Vec::new(),
                     host_mediator: None,
                 },
                 Box::new(|_| {}),
@@ -1141,6 +1143,7 @@ done
                     reasoning_effort: None,
                     handoff_context: None,
                     prompt: "run tests".to_owned(),
+                    images: Vec::new(),
                     host_mediator: Some(Arc::clone(&mediator)),
                 },
                 Box::new(|_| {}),
@@ -1186,6 +1189,7 @@ done
                     reasoning_effort: None,
                     handoff_context: None,
                     prompt: "edit notes".to_owned(),
+                    images: Vec::new(),
                     host_mediator: Some(mediator),
                 },
                 Box::new(|_| {}),
@@ -1201,6 +1205,179 @@ done
             std::fs::read_to_string(dir.path().join("notes.txt"))?,
             "hello-cap-std"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_and_antigravity_forward_inline_image_blocks_over_stdio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptImage, PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let codex_wire = dir.path().join("codex-turn.json");
+        let agy_wire = dir.path().join("agy-prompt.json");
+
+        let write_executable_script =
+            |path: &std::path::Path, body: &str| -> Result<(), Box<dyn std::error::Error>> {
+                std::fs::write(path, body)?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+                Ok(())
+            };
+
+        let codex_script = dir.path().join("mock-codex-img.sh");
+        write_executable_script(
+            &codex_script,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex 0.50.0"; exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}' ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thread-img-1"}}}}' ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' "$line" > "{}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-img-1","text":"Codex saw image"}}}}' ;;
+  esac
+done
+"#,
+                codex_wire.display()
+            ),
+        )?;
+
+        let agy_script = dir.path().join("mock-agy-img.sh");
+        write_executable_script(
+            &agy_script,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.27"; exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"promptCapabilities":{{"image":true}}}}}}}}' ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agy-img-1"}}}}' ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"configOptions":[]}}}}' ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "{}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-img-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY saw image"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}' ;;
+  esac
+done
+"#,
+                agy_wire.display()
+            ),
+        )?;
+
+        let cwd = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(dir.path())?.to_str().ok_or("utf8")?,
+        )?;
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+        let img = PromptImage::new("iVBORw0KGgoAAAANSUhEUg==", "image/png", None)?;
+
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: codex_script.to_string_lossy().into_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+        let codex_sess = codex
+            .start_session(
+                &SessionId::new("s-img")?,
+                &cwd,
+                "gpt-5.3-codex",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let codex_out = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-img")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t-img-1")?,
+                    native_session: codex_sess,
+                    model_id: "gpt-5.3-codex".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: "Describe screenshot".to_owned(),
+                    images: vec![img.clone()],
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(codex_out.state, TurnState::Completed);
+        codex.shutdown().await?;
+
+        let codex_payload = std::fs::read_to_string(&codex_wire)?;
+        assert!(codex_payload.contains("\"type\":\"image\""));
+        assert!(codex_payload.contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="));
+
+        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: agy_script.to_string_lossy().into_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+        let agy_sess = agy
+            .start_session(
+                &SessionId::new("s-img")?,
+                &cwd,
+                "gemini-3-pro",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let agy_out = agy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-img")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t-img-2")?,
+                    native_session: agy_sess,
+                    model_id: "gemini-3-pro".to_owned(),
+                    reasoning_effort: None,
+                    handoff_context: None,
+                    prompt: String::new(),
+                    images: vec![img],
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(agy_out.state, TurnState::Completed);
+        agy.shutdown().await?;
+
+        let agy_payload = std::fs::read_to_string(&agy_wire)?;
+        assert!(agy_payload.contains("\"type\":\"image\""));
+        assert!(agy_payload.contains("\"mimeType\":\"image/png\""));
+        assert!(agy_payload.contains("\"data\":\"iVBORw0KGgoAAAANSUhEUg==\""));
         Ok(())
     }
 

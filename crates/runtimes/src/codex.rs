@@ -241,15 +241,23 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let client = self.ensure_initialized(&mut guard, &[], None).await?;
 
             let effective_prompt = input.effective_prompt();
+            let mut input_items = Vec::with_capacity(input.images.len() + 1);
+            if !effective_prompt.is_empty() || input.images.is_empty() {
+                input_items.push(json!({
+                    "type": "text",
+                    "text": effective_prompt,
+                }));
+            }
+            for img in &input.images {
+                input_items.push(json!({
+                    "type": "image",
+                    "url": img.to_data_url(),
+                }));
+            }
             let mut params = json!({
                 "threadId": input.native_session.native_session_id,
                 "model": input.model_id,
-                "input": [
-                    {
-                        "type": "text",
-                        "text": effective_prompt,
-                    }
-                ],
+                "input": input_items,
             });
             if let Some(effort) = input.reasoning_effort
                 && let Some(obj) = params.as_object_mut()
