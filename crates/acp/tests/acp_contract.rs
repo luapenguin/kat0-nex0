@@ -3783,3 +3783,461 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     server_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_and_preserves_workspace_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::AtomicBool;
+
+    use kat0_nex0_core::permissions::{OperationKind, PermissionDecision};
+    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, ModeOption, SessionConfigRequest};
+
+    struct ModeAwareAdapter {
+        runtime_id: RuntimeId,
+        provider: &'static str,
+        model_id: &'static str,
+        modes: Vec<ModeOption>,
+        default_mode: Option<String>,
+        verified: bool,
+        probe_denied_op: AtomicBool,
+        observed_configure_modes: StdMutex<Vec<Option<String>>>,
+        observed_turn_modes: StdMutex<Vec<Option<String>>>,
+        observed_policy_decisions: StdMutex<Vec<PermissionDecision>>,
+    }
+
+    impl RuntimeAdapter for ModeAwareAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("mode-test-1.0".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let rt = self.runtime_id.clone();
+            let provider = self.provider.to_owned();
+            let model_id = self.model_id.to_owned();
+            let modes = self.modes.clone();
+            let default_mode = self.default_mode.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: rt.clone(),
+                    binary_version: "mode-test-1.0".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: false,
+                        reasoning_options: false,
+                        mcp_injection: true,
+                    },
+                    models: vec![ModelDescriptor {
+                        runtime_id: rt,
+                        provider,
+                        model_id: model_id.clone(),
+                        display_name: model_id,
+                        reasoning_options: Vec::new(),
+                        default_reasoning: None,
+                    }],
+                    modes,
+                    default_mode,
+                    discovered_at_ms: 1_750_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            _model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let rt = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: rt.clone(),
+                    native_session_id: format!("native-mode-{}", rt.as_str()),
+                })
+            })
+        }
+
+        fn configure_session(
+            &self,
+            _native_session: &NativeSessionHandle,
+            config: SessionConfigRequest<'_>,
+        ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+            let mode_owned = config.mode_id.map(str::to_owned);
+            let model_owned = config.model_id.to_owned();
+            let reasoning_owned = config.reasoning_effort.map(str::to_owned);
+            let verified = self.verified;
+            if let Ok(mut guard) = self.observed_configure_modes.lock() {
+                guard.push(mode_owned.clone());
+            }
+            Box::pin(async move {
+                Ok(ConfirmedSessionConfig {
+                    model_id: model_owned,
+                    reasoning_effort: reasoning_owned,
+                    confirmed_mode_id: mode_owned,
+                    verified_by_runtime: verified,
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            if let Ok(mut guard) = self.observed_turn_modes.lock() {
+                guard.push(input.mode_id.clone());
+            }
+            let should_probe = self.probe_denied_op.swap(false, Ordering::SeqCst);
+            let rt = self.runtime_id.clone();
+            let decisions = if should_probe {
+                Some((
+                    input.session_id.clone(),
+                    input.workspace_root.clone(),
+                    input.host_mediator.clone(),
+                ))
+            } else {
+                None
+            };
+            let mode_label = input.mode_id.clone().unwrap_or_else(|| "none".to_owned());
+            Box::pin(async move {
+                if let Some((sid, ws, Some(mediator))) = decisions {
+                    // Even under permissive native `auto` mode, kat0-nex0's permission
+                    // intersection MUST still deny `sudo` / personal credentials.
+                    let sudo_decision = mediator
+                        .authorize_operation(
+                            sid.clone(),
+                            ws.clone(),
+                            rt.clone(),
+                            OperationKind::TerminalCommand {
+                                command: "sudo".to_owned(),
+                                args: vec!["id".to_owned()],
+                            },
+                            PermissionDecision::Allow,
+                        )
+                        .await?;
+                    let cred_decision = mediator
+                        .authorize_operation(
+                            sid,
+                            ws,
+                            rt,
+                            OperationKind::FilesystemRead {
+                                path: "/home/user/.ssh/id_rsa".to_owned(),
+                            },
+                            PermissionDecision::Allow,
+                        )
+                        .await?;
+                    if let Ok(mut guard) = self.observed_policy_decisions.lock() {
+                        guard.push(sudo_decision);
+                        guard.push(cred_decision);
+                    }
+                }
+                let reply = format!("ok:mode={mode_label}");
+                sink(TurnEvent::TextDelta(reply.clone()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: reply,
+                    real_input_tokens: Some(20),
+                    real_output_tokens: Some(8),
+                    confirmed_model_id: Some(input.model_id),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let store = AsyncSqliteStore::open(&dir.path().join("mode-selector.db")).await?;
+    let mut cfg = Nex0Config::default();
+    cfg.orchestrator.default_agent = "antigravity".to_owned();
+
+    let agy = Arc::new(ModeAwareAdapter {
+        runtime_id: RuntimeId::new("antigravity")?,
+        provider: "Google",
+        model_id: "gemini-4-neon",
+        modes: vec![
+            ModeOption {
+                id: "default".to_owned(),
+                label: "Default".to_owned(),
+                description: Some("Ask before edits.".to_owned()),
+            },
+            ModeOption {
+                id: "accept-edits".to_owned(),
+                label: "Accept edits".to_owned(),
+                description: Some("Approve workspace edits.".to_owned()),
+            },
+            ModeOption {
+                id: "auto".to_owned(),
+                label: "Auto".to_owned(),
+                description: Some("Approve safe commands.".to_owned()),
+            },
+            ModeOption {
+                id: "plan".to_owned(),
+                label: "Plan".to_owned(),
+                description: Some("Plan first.".to_owned()),
+            },
+        ],
+        default_mode: Some("default".to_owned()),
+        verified: true,
+        probe_denied_op: AtomicBool::new(false),
+        observed_configure_modes: StdMutex::new(Vec::new()),
+        observed_turn_modes: StdMutex::new(Vec::new()),
+        observed_policy_decisions: StdMutex::new(Vec::new()),
+    });
+
+    let codex = Arc::new(ModeAwareAdapter {
+        runtime_id: RuntimeId::new("codex")?,
+        provider: "OpenAI",
+        model_id: "gpt-5.3-codex",
+        modes: vec![
+            ModeOption {
+                id: "plan".to_owned(),
+                label: "Plan".to_owned(),
+                description: None,
+            },
+            ModeOption {
+                id: "default".to_owned(),
+                label: "Default".to_owned(),
+                description: None,
+            },
+        ],
+        default_mode: Some("default".to_owned()),
+        verified: false,
+        probe_denied_op: AtomicBool::new(false),
+        observed_configure_modes: StdMutex::new(Vec::new()),
+        observed_turn_modes: StdMutex::new(Vec::new()),
+        observed_policy_decisions: StdMutex::new(Vec::new()),
+    });
+
+    let minimal = Arc::new(ModeAwareAdapter {
+        runtime_id: RuntimeId::new("minimal")?,
+        provider: "Local",
+        model_id: "plain-1",
+        modes: Vec::new(),
+        default_mode: None,
+        verified: false,
+        probe_denied_op: AtomicBool::new(false),
+        observed_configure_modes: StdMutex::new(Vec::new()),
+        observed_turn_modes: StdMutex::new(Vec::new()),
+        observed_policy_decisions: StdMutex::new(Vec::new()),
+    });
+
+    let registry = AgentRegistry::with_adapters(
+        vec![
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&minimal) as Arc<dyn RuntimeAdapter>,
+        ],
+        300,
+        Some(store.clone()),
+    );
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(cfg, store, registry, redactor, tracer);
+
+    let (mut client_to_srv, srv_in) = tokio::io::duplex(32_768);
+    let (srv_out, client_from_srv) = tokio::io::duplex(32_768);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(srv_in), srv_out).await });
+
+    // 1. session/new exposes category="mode" with Antigravity's 4 modes defaulting to "default".
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": dir.path().to_string_lossy(), "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let sid_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let mode_opt = new_resp["result"]["configOptions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "mode"))
+        .ok_or("expected mode config option in session/new")?;
+    assert_eq!(mode_opt["category"], "mode");
+    assert_eq!(mode_opt["currentValue"], "default");
+    assert_eq!(mode_opt["options"].as_array().map(Vec::len), Some(4));
+
+    // 2. Switch to permissive `auto` mode and verify WorkspacePermissionManager still denies sudo/credentials.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/set_config_option",
+            "params": { "sessionId": sid_str, "configId": "mode", "value": "auto" }
+        }),
+    )
+    .await?;
+    let (auto_resp, _) = read_until_response_id(&mut client_reader, 2).await?;
+    let auto_mode_opt = auto_resp["result"]["configOptions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "mode"))
+        .ok_or("missing mode option after set_config_option")?;
+    assert_eq!(auto_mode_opt["currentValue"], "auto");
+
+    agy.probe_denied_op.store(true, Ordering::SeqCst);
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Run turn under auto mode"}]
+            }
+        }),
+    )
+    .await?;
+    let (p1, u1) = read_until_response_id(&mut client_reader, 3).await?;
+    assert_eq!(p1["result"]["stopReason"], "end_turn");
+    assert!(u1.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"
+            && u["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("mode: auto"))
+    }));
+    let decisions = agy
+        .observed_policy_decisions
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        decisions,
+        vec![PermissionDecision::Deny, PermissionDecision::Deny],
+        "permissive native `auto` mode must never weaken WorkspacePermissionManager"
+    );
+
+    // 3. Legacy ACP `session/set_mode` updates mode immediately, syncs open native session, and notifies client.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/set_mode",
+            "params": { "sessionId": sid_str, "modeId": "plan" }
+        }),
+    )
+    .await?;
+    let (set_mode_resp, set_mode_notifs) = read_until_response_id(&mut client_reader, 4).await?;
+    assert!(set_mode_resp.get("error").is_none());
+    assert!(set_mode_notifs.iter().any(|n| {
+        n["params"]["update"]["sessionUpdate"] == "config_option_update"
+            && n["params"]["update"]["configOptions"]
+                .as_array()
+                .is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["id"] == "mode" && o["currentValue"] == "plan")
+                })
+    }));
+    assert!(
+        agy.observed_configure_modes
+            .lock()
+            .map(|g| g.last().and_then(Option::as_deref) == Some("plan"))
+            .unwrap_or(false)
+    );
+
+    // 4. Switching to Codex preserves shared `plan` mode and updates selector to Codex's 2 modes.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/set_config_option",
+            "params": { "sessionId": sid_str, "configId": "model", "value": "codex:gpt-5.3-codex" }
+        }),
+    )
+    .await?;
+    let (codex_sw, _) = read_until_response_id(&mut client_reader, 5).await?;
+    let codex_mode_opt = codex_sw["result"]["configOptions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "mode"))
+        .ok_or("expected mode option for codex")?;
+    assert_eq!(codex_mode_opt["currentValue"], "plan");
+    assert_eq!(codex_mode_opt["options"].as_array().map(Vec::len), Some(2));
+
+    // Foreign Antigravity-only mode `accept-edits` must be rejected while Codex is active.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/set_config_option",
+            "params": { "sessionId": sid_str, "configId": "mode", "value": "accept-edits" }
+        }),
+    )
+    .await?;
+    let (bad_mode_resp, _) = read_until_response_id(&mut client_reader, 6).await?;
+    assert!(bad_mode_resp.get("error").is_some());
+
+    // Prompt on Codex receives `mode_id: Some("plan")`.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Plan on Codex"}]
+            }
+        }),
+    )
+    .await?;
+    let (p2, _) = read_until_response_id(&mut client_reader, 7).await?;
+    assert_eq!(p2["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        codex
+            .observed_turn_modes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+        vec![Some("plan".to_owned())]
+    );
+
+    // 5. Switching to minimal runtime (no modes) omits `mode` from `configOptions` completely.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/set_config_option",
+            "params": { "sessionId": sid_str, "configId": "model", "value": "minimal:plain-1" }
+        }),
+    )
+    .await?;
+    let (min_sw, _) = read_until_response_id(&mut client_reader, 8).await?;
+    assert!(
+        min_sw["result"]["configOptions"]
+            .as_array()
+            .is_some_and(|arr| !arr.iter().any(|o| o["id"] == "mode")),
+        "runtimes advertising no modes must omit the mode selector"
+    );
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}
