@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kat0_nex0_core::error::CoreError;
@@ -142,9 +142,7 @@ impl TwoHopDebugLog {
     /// Returns a snapshot of the bounded in-memory ring buffer.
     #[must_use]
     pub fn ring_snapshot(&self) -> Vec<DebugTraceRecord> {
-        let Ok(guard) = self.inner.lock() else {
-            return Vec::new();
-        };
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.ring.iter().cloned().collect()
     }
 
@@ -178,9 +176,7 @@ impl WireTraceSink for TwoHopDebugLog {
         line.push('\n');
         let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
 
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.ring.len() >= self.max_ring_entries {
             guard.ring.pop_front();
         }

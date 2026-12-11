@@ -5,8 +5,8 @@
 //! redacted `Event Store` recording for authorized MCP tool calls/results).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v1::schema::{
@@ -26,7 +26,7 @@ use kat0_nex0_mcp::{
 use kat0_nex0_runtimes::jsonrpc::{JsonRpcError, build_request};
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -46,7 +46,19 @@ pub(crate) struct ActiveTurnAttribution {
 pub(crate) struct OutboundClientRpc {
     out_tx: mpsc::Sender<Value>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+}
+
+struct PendingRequestGuard<'a> {
+    pending: &'a StdMutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    id: u64,
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&self.id);
+    }
 }
 
 impl OutboundClientRpc {
@@ -54,7 +66,7 @@ impl OutboundClientRpc {
         Self {
             out_tx,
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
+            pending: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -67,14 +79,17 @@ impl OutboundClientRpc {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             guard.insert(id, tx);
         }
+        // RAII guard ensures `id` is evicted even if this future is cancelled via `tokio::select!`.
+        let _cleanup = PendingRequestGuard {
+            pending: &self.pending,
+            id,
+        };
 
         let frame = build_request(id, method, params);
         if self.out_tx.send(frame).await.is_err() {
-            let mut guard = self.pending.lock().await;
-            guard.remove(&id);
             return Err(CoreError::Runtime(
                 "ACP outbound channel closed before sending permission request".to_owned(),
             ));
@@ -89,15 +104,19 @@ impl OutboundClientRpc {
             Ok(Err(_)) => Err(CoreError::PermissionDenied(
                 "ACP client disconnected while awaiting permission response".to_owned(),
             )),
-            Err(_) => {
-                let mut guard = self.pending.lock().await;
-                guard.remove(&id);
-                Err(CoreError::PermissionDenied(format!(
-                    "ACP {method} timed out after {}s",
-                    timeout.as_secs()
-                )))
-            }
+            Err(_) => Err(CoreError::PermissionDenied(format!(
+                "ACP {method} timed out after {}s",
+                timeout.as_secs()
+            ))),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     pub(crate) async fn resolve_response(
@@ -110,7 +129,7 @@ impl OutboundClientRpc {
             return;
         };
         let waiter = {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             guard.remove(&num_id)
         };
         if let Some(tx) = waiter {
@@ -127,14 +146,14 @@ impl OutboundClientRpc {
 /// correlated with the currently active logical session.
 pub(crate) struct AcpMcpPrompter {
     rpc: Arc<OutboundClientRpc>,
-    active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    active: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
     call_seq: AtomicU64,
 }
 
 impl AcpMcpPrompter {
     pub(crate) fn new(
         rpc: Arc<OutboundClientRpc>,
-        active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+        active: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
     ) -> Self {
         Self {
             rpc,
@@ -150,7 +169,12 @@ impl McpPermissionPrompter for AcpMcpPrompter {
         request: McpApprovalRequest,
     ) -> BoxFuture<'_, Result<McpApprovalOutcome, CoreError>> {
         Box::pin(async move {
-            let Some(attr) = self.active.read().await.clone() else {
+            let Some(attr) = self
+                .active
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            else {
                 return Ok(McpApprovalOutcome::Deny);
             };
 
@@ -231,7 +255,7 @@ pub(crate) struct AcpMcpEventRecorder {
     store: AsyncSqliteStore,
     redactor: SharedRedactor,
     limits: PayloadLimits,
-    active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    active: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
 }
 
 impl AcpMcpEventRecorder {
@@ -239,7 +263,7 @@ impl AcpMcpEventRecorder {
         store: AsyncSqliteStore,
         redactor: SharedRedactor,
         limits: PayloadLimits,
-        active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+        active: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
     ) -> Self {
         Self {
             store,
@@ -260,14 +284,19 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
         is_error: bool,
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let Some(attr) = self.active.read().await.clone() else {
+            let Some(attr) = self
+                .active
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            else {
                 return;
             };
 
             let call_text = self.redactor.redact(&format!(
                 "mcp_call server={server_name} tool={tool_name} args={redacted_args}"
             ));
-            let _ = self
+            if let Err(err) = self
                 .store
                 .append_event(NewSessionEvent {
                     session_id: attr.session_id.clone(),
@@ -279,7 +308,13 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                     content: call_text,
                     created_at_ms: now_epoch_ms(),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "failed to record MCP ToolCall event for '{server_name}/{tool_name}': {}",
+                    self.redactor.redact(&err.to_string())
+                );
+            }
 
             let safe_output = self.redactor.redact(&framed_output);
             let stored_output = if safe_output.len() > self.limits.max_tool_output_bytes {
@@ -296,7 +331,7 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                 safe_output
             };
 
-            let _ = self
+            if let Err(err) = self
                 .store
                 .append_event(NewSessionEvent {
                     session_id: attr.session_id,
@@ -312,7 +347,13 @@ impl ToolEventRecorder for AcpMcpEventRecorder {
                     content: stored_output,
                     created_at_ms: now_epoch_ms(),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "failed to record MCP ToolResult event for '{server_name}/{tool_name}': {}",
+                    self.redactor.redact(&err.to_string())
+                );
+            }
         })
     }
 }
@@ -334,4 +375,36 @@ fn now_epoch_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn outbound_client_rpc_cleans_up_pending_entry_on_select_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut rx) = mpsc::channel::<Value>(8);
+        let rpc = Arc::new(OutboundClientRpc::new(tx));
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let rpc_clone = Arc::clone(&rpc);
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                res = rpc_clone.send_request("elicitation/create", serde_json::json!({}), Duration::from_secs(30)) => res,
+                _ = cancel_rx => Err(CoreError::PermissionDenied("cancelled".to_owned())),
+            }
+        });
+
+        // Wait until the outbound request frame is actually enqueued so `pending` holds the entry.
+        let frame = rx.recv().await.ok_or("expected outbound request frame")?;
+        assert_eq!(frame["method"], "elicitation/create");
+        assert_eq!(rpc.pending_len(), 1);
+
+        let _ = cancel_tx.send(());
+        let outcome = task.await?;
+        assert!(outcome.is_err());
+        assert_eq!(rpc.pending_len(), 0);
+        Ok(())
+    }
 }

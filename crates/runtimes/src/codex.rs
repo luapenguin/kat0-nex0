@@ -504,7 +504,7 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                                 let _ = stale.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
                             }
                         }
-                        return Err(err);
+                        return Err(classify_codex_session_error(err));
                     }
                 }
             };
@@ -539,7 +539,10 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                 {
                     obj.insert("turnId".to_owned(), Value::String(tid));
                 }
-                let _ = stdin.send_notification("turn/cancel", params).await;
+                if let Err(err) = stdin.send_notification("turn/cancel", params).await {
+                    tracing::warn!("failed sending codex turn/cancel notification: {err}");
+                    return Err(err);
+                }
             }
             Ok(())
         })

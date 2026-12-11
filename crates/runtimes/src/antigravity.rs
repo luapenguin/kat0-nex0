@@ -578,8 +578,11 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             let writer = self.cancel_stdin.lock().await.clone();
             if let Some(stdin) = writer {
                 let notif = CancelNotification::new(session_id);
-                if let Ok(params) = serde_json::to_value(&notif) {
-                    let _ = stdin.send_notification("session/cancel", params).await;
+                if let Ok(params) = serde_json::to_value(&notif)
+                    && let Err(err) = stdin.send_notification("session/cancel", params).await
+                {
+                    tracing::warn!("failed sending ACP session/cancel notification: {err}");
+                    return Err(err);
                 }
             }
             Ok(())
@@ -1810,9 +1813,25 @@ fn handle_acp_client_callback(
                     )
                     .await
                     .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                const MAX_CACHED_TERMINALS: usize = 64;
                 let seq = next_term_seq.fetch_add(1, Ordering::Relaxed);
                 let term_id = format!("nex0-term-{seq}");
-                terminals.lock().await.insert(term_id.clone(), output);
+                {
+                    let mut guard = terminals.lock().await;
+                    if guard.len() >= MAX_CACHED_TERMINALS
+                        && let Some(oldest_key) = guard
+                            .keys()
+                            .min_by_key(|k| {
+                                k.strip_prefix("nex0-term-")
+                                    .and_then(|n| n.parse::<u64>().ok())
+                                    .unwrap_or(u64::MAX)
+                            })
+                            .cloned()
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                    guard.insert(term_id.clone(), output);
+                }
                 Ok(json!({ "terminalId": term_id }))
             }
             "terminal/output" => {

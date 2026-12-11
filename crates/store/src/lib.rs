@@ -45,7 +45,7 @@ mod tests {
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
 
-    use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATION_V1};
+    use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATION_V1, SCHEMA_MIGRATIONS_DDL};
     use crate::{AsyncSqliteStore, SqliteStore};
 
     #[test]
@@ -119,6 +119,7 @@ mod tests {
 
         {
             let conn = Connection::open(&db_path)?;
+            conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
             conn.execute_batch(MIGRATION_V1)?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
@@ -672,6 +673,7 @@ mod tests {
         // Seed a legacy v1 DB with an event that has no model_id column.
         {
             let conn = Connection::open(&db_path)?;
+            conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
             conn.execute_batch(MIGRATION_V1)?;
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
@@ -765,6 +767,7 @@ mod tests {
         // Build a real v5 database populated with sessions across two workspaces.
         {
             let conn = Connection::open(&db_path)?;
+            conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
             conn.execute_batch(MIGRATION_V1)?;
             conn.execute_batch(
                 r#"
@@ -1034,7 +1037,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let store = SqliteStore::open_in_memory()?;
         let health = store.health_check()?;
-        assert_eq!(health.schema_version, 7);
+        assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
 
         let parent = SessionId::new("parent-main")?;
         let child_a = SessionId::new("sub-a")?;
@@ -1051,6 +1054,116 @@ mod tests {
 
         let children = store.list_child_sessions(&parent)?;
         assert_eq!(children, vec![child_a, child_b]);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_open_migrates_legacy_db_atomically_and_preserves_non_app_parent_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kat0_nex0_core::session::ContentHash;
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir::new()?;
+        let custom_parent = dir.path().join("custom-workspace");
+        std::fs::create_dir(&custom_parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custom_parent, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let db_path = custom_parent.join("concurrent-legacy.db");
+
+        // Seed a legacy v1 DB with one event so migrations v2..=v8 run concurrently.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
+            conn.execute_batch(MIGRATION_V1)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![1_i64, 100_i64],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, ?2, ?3)",
+                params!["sess-race", "/workspace/race", 1000_i64],
+            )?;
+            let legacy_hash = ContentHash::from_bytes(b"legacy concurrent race event");
+            conn.execute(
+                "INSERT INTO session_events
+                    (session_id, turn_id, runtime_id, kind, criticality, content_hash, content, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "sess-race",
+                    "t-1",
+                    "codex",
+                    "user_prompt",
+                    "critical",
+                    legacy_hash.as_str(),
+                    "legacy concurrent race event",
+                    1001_i64,
+                ],
+            )?;
+        }
+
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let b = Arc::clone(&barrier);
+            let path = db_path.clone();
+            handles.push(std::thread::spawn(move || -> Result<u32, String> {
+                b.wait();
+                let store = SqliteStore::open(&path).map_err(|e| e.to_string())?;
+                let health = store.health_check().map_err(|e| e.to_string())?;
+                Ok(health.schema_version)
+            }));
+        }
+
+        for handle in handles {
+            let version = handle.join().map_err(|_| "worker thread panicked")??;
+            assert_eq!(version, LATEST_SCHEMA_VERSION);
+        }
+
+        // Verify v8 metadata: real applied_at_ms timestamps, workspace index, and external-content FTS5.
+        {
+            let conn = Connection::open(&db_path)?;
+            let min_applied_v2_plus: i64 = conn.query_row(
+                "SELECT MIN(applied_at_ms) FROM schema_migrations WHERE version >= 2",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(
+                min_applied_v2_plus > 0,
+                "expected real epoch ms timestamps in schema_migrations, got {min_applied_v2_plus}"
+            );
+
+            let has_audit_idx: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_permission_audit_workspace'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(has_audit_idx, 1);
+        }
+
+        let store = SqliteStore::open(&db_path)?;
+        let sid = SessionId::new("sess-race")?;
+        let hits = store.search_events(&sid, "concurrent race", 5, None)?;
+        assert_eq!(hits.len(), 1);
+
+        // Pre-existing non-app parent directory must NOT have its permissions clobbered to 0700.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&custom_parent)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+
+            // A newly created app subdirectory (`kat0-nex0`) MUST be restricted to 0700.
+            let app_dir = dir.path().join("kat0-nex0");
+            let app_db = app_dir.join("sessions.db");
+            let _ = SqliteStore::open(&app_db)?;
+            let app_mode = std::fs::metadata(&app_dir)?.permissions().mode() & 0o777;
+            assert_eq!(app_mode, 0o700);
+        }
+
         Ok(())
     }
 }

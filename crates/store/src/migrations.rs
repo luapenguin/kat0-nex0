@@ -2,18 +2,23 @@
 
 //! Deterministic, transactional SQLite schema migrations for `kat0-nex0`.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use kat0_nex0_core::error::CoreError;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 7;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 8;
 
-pub(crate) const MIGRATION_V1: &str = r#"
+/// DDL creating the `schema_migrations` ledger table.
+pub(crate) const SCHEMA_MIGRATIONS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at_ms INTEGER NOT NULL
 );
+"#;
 
+pub(crate) const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     workspace_root TEXT,
@@ -210,17 +215,69 @@ CREATE INDEX IF NOT EXISTS idx_sessions_parent
     ON sessions(parent_session_id);
 "#;
 
-/// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`].
-pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-             version INTEGER PRIMARY KEY,
-             applied_at_ms INTEGER NOT NULL
-         );",
-    )
-    .map_err(|err| CoreError::Storage(format!("failed to ensure schema_migrations: {err}")))?;
+const MIGRATION_V8: &str = r#"
+DROP TRIGGER IF EXISTS trg_session_events_ai;
+DROP TRIGGER IF EXISTS trg_session_events_ad;
+DROP TRIGGER IF EXISTS trg_session_events_au;
+DROP TABLE IF EXISTS session_events_fts;
 
-    let current_version: u32 = conn
+CREATE VIRTUAL TABLE session_events_fts USING fts5(
+    content,
+    session_id,
+    content = 'session_events',
+    content_rowid = 'event_id',
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER trg_session_events_ai
+AFTER INSERT ON session_events BEGIN
+    INSERT INTO session_events_fts(rowid, content, session_id)
+    VALUES (new.event_id, new.content, new.session_id);
+END;
+
+CREATE TRIGGER trg_session_events_ad
+AFTER DELETE ON session_events BEGIN
+    INSERT INTO session_events_fts(session_events_fts, rowid, content, session_id)
+    VALUES ('delete', old.event_id, old.content, old.session_id);
+END;
+
+CREATE TRIGGER trg_session_events_au
+AFTER UPDATE ON session_events BEGIN
+    INSERT INTO session_events_fts(session_events_fts, rowid, content, session_id)
+    VALUES ('delete', old.event_id, old.content, old.session_id);
+    INSERT INTO session_events_fts(rowid, content, session_id)
+    VALUES (new.event_id, new.content, new.session_id);
+END;
+
+INSERT INTO session_events_fts(session_events_fts) VALUES('rebuild');
+
+CREATE INDEX IF NOT EXISTS idx_permission_audit_workspace
+    ON permission_audit(workspace_root, audit_id DESC);
+"#;
+
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
+    (7, MIGRATION_V7),
+    (8, MIGRATION_V8),
+];
+
+/// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`]
+/// under a serialized `BEGIN IMMEDIATE` transaction so concurrent multi-instance
+/// connections can never race on DDL statements.
+pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| CoreError::Storage(format!("failed to begin migration tx: {err}")))?;
+
+    tx.execute_batch(SCHEMA_MIGRATIONS_DDL)
+        .map_err(|err| CoreError::Storage(format!("failed to ensure schema_migrations: {err}")))?;
+
+    let current_version: u32 = tx
         .query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
@@ -234,45 +291,32 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
         )));
     }
 
-    if current_version < 1 {
-        apply_step(conn, 1, MIGRATION_V1)?;
+    let applied_at = now_epoch_ms();
+    for &(version, sql) in MIGRATIONS {
+        if current_version < version {
+            tx.execute_batch(sql).map_err(|err| {
+                CoreError::Storage(format!("failed to apply migration v{version}: {err}"))
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![i64::from(version), applied_at],
+            )
+            .map_err(|err| {
+                CoreError::Storage(format!("failed to record migration v{version}: {err}"))
+            })?;
+        }
     }
-    if current_version < 2 {
-        apply_step(conn, 2, MIGRATION_V2)?;
-    }
-    if current_version < 3 {
-        apply_step(conn, 3, MIGRATION_V3)?;
-    }
-    if current_version < 4 {
-        apply_step(conn, 4, MIGRATION_V4)?;
-    }
-    if current_version < 5 {
-        apply_step(conn, 5, MIGRATION_V5)?;
-    }
-    if current_version < 6 {
-        apply_step(conn, 6, MIGRATION_V6)?;
-    }
-    if current_version < 7 {
-        apply_step(conn, 7, MIGRATION_V7)?;
-    }
+
+    tx.commit()
+        .map_err(|err| CoreError::Storage(format!("failed to commit migrations: {err}")))?;
 
     Ok(())
 }
 
-fn apply_step(conn: &mut Connection, version: u32, sql: &str) -> Result<(), CoreError> {
-    let tx = conn.transaction().map_err(|err| {
-        CoreError::Storage(format!("failed to begin migration v{version}: {err}"))
-    })?;
-    tx.execute_batch(sql).map_err(|err| {
-        CoreError::Storage(format!("failed to apply migration v{version}: {err}"))
-    })?;
-    tx.execute(
-        "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-        params![i64::from(version), 0_i64],
-    )
-    .map_err(|err| CoreError::Storage(format!("failed to record migration v{version}: {err}")))?;
-    tx.commit().map_err(|err| {
-        CoreError::Storage(format!("failed to commit migration v{version}: {err}"))
-    })?;
-    Ok(())
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

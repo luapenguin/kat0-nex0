@@ -32,6 +32,7 @@ const SENTINEL_SUFFIX: &str = "__";
 /// local token classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerbatimShield {
+    sentinel_prefix: String,
     shielded_text: String,
     spans: Vec<String>,
 }
@@ -39,14 +40,16 @@ pub struct VerbatimShield {
 impl VerbatimShield {
     /// Extracts fenced code blocks, unified diff hunks, compiler error lines,
     /// exact command lines, and inline code spans from `input`, replacing each
-    /// with a unique sentinel token.
+    /// with a unique collision-free sentinel token.
     #[must_use]
     pub fn shield(input: &str) -> Self {
+        let sentinel_prefix = choose_collision_free_prefix(input);
         let mut spans: Vec<String> = Vec::new();
-        let after_fences = shield_fenced_blocks(input, &mut spans);
-        let after_lines = shield_protected_lines(&after_fences, &mut spans);
-        let shielded_text = shield_inline_code(&after_lines, &mut spans);
+        let after_fences = shield_fenced_blocks(input, &sentinel_prefix, &mut spans);
+        let after_lines = shield_protected_lines(&after_fences, &sentinel_prefix, &mut spans);
+        let shielded_text = shield_inline_code(&after_lines, &sentinel_prefix, &mut spans);
         Self {
+            sentinel_prefix,
             shielded_text,
             spans,
         }
@@ -72,7 +75,7 @@ impl VerbatimShield {
         let mut out = compressed.to_owned();
         // Restore in reverse order so nested/earlier sentinels expand cleanly.
         for (idx, original) in self.spans.iter().enumerate().rev() {
-            let sentinel = format!("{SENTINEL_PREFIX}{idx}{SENTINEL_SUFFIX}");
+            let sentinel = format!("{}{idx}{SENTINEL_SUFFIX}", self.sentinel_prefix);
             if !out.contains(&sentinel) {
                 return Err(CoreError::Compression(format!(
                     "protected verbatim span {idx} was dropped during compression; triggering fallback"
@@ -91,13 +94,27 @@ pub fn is_verbatim_sentinel(token: &str) -> bool {
     trimmed.starts_with(SENTINEL_PREFIX) && trimmed.ends_with(SENTINEL_SUFFIX)
 }
 
-fn push_span(spans: &mut Vec<String>, raw: String) -> String {
-    let idx = spans.len();
-    spans.push(raw);
-    format!("{SENTINEL_PREFIX}{idx}{SENTINEL_SUFFIX}")
+fn choose_collision_free_prefix(input: &str) -> String {
+    if !input.contains(SENTINEL_PREFIX) {
+        return SENTINEL_PREFIX.to_owned();
+    }
+    let mut nonce = 1_u64;
+    loop {
+        let candidate = format!("{SENTINEL_PREFIX}N{nonce}_");
+        if !input.contains(&candidate) {
+            return candidate;
+        }
+        nonce = nonce.saturating_add(1);
+    }
 }
 
-fn shield_fenced_blocks(input: &str, spans: &mut Vec<String>) -> String {
+fn push_span(spans: &mut Vec<String>, prefix: &str, raw: String) -> String {
+    let idx = spans.len();
+    spans.push(raw);
+    format!("{prefix}{idx}{SENTINEL_SUFFIX}")
+}
+
+fn shield_fenced_blocks(input: &str, prefix: &str, spans: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_fence = false;
     let mut fence_buf = String::new();
@@ -113,7 +130,7 @@ fn shield_fenced_blocks(input: &str, spans: &mut Vec<String>) -> String {
                 let has_nl = segment.ends_with('\n');
                 let line = segment.strip_suffix('\n').unwrap_or(segment);
                 fence_buf.push_str(line);
-                let sentinel = push_span(spans, std::mem::take(&mut fence_buf));
+                let sentinel = push_span(spans, prefix, std::mem::take(&mut fence_buf));
                 out.push_str(&sentinel);
                 if has_nl {
                     out.push('\n');
@@ -129,14 +146,14 @@ fn shield_fenced_blocks(input: &str, spans: &mut Vec<String>) -> String {
 
     // Unclosed fence: still protect everything from the opening fence onward.
     if in_fence && !fence_buf.is_empty() {
-        let sentinel = push_span(spans, fence_buf);
+        let sentinel = push_span(spans, prefix, fence_buf);
         out.push_str(&sentinel);
     }
 
     out
 }
 
-fn shield_protected_lines(input: &str, spans: &mut Vec<String>) -> String {
+fn shield_protected_lines(input: &str, prefix: &str, spans: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(input.len());
     for segment in input.split_inclusive('\n') {
         let has_nl = segment.ends_with('\n');
@@ -144,7 +161,7 @@ fn shield_protected_lines(input: &str, spans: &mut Vec<String>) -> String {
         let trimmed = line.trim_start();
 
         if is_protected_technical_line(trimmed) && !is_verbatim_sentinel(trimmed) {
-            let sentinel = push_span(spans, line.to_owned());
+            let sentinel = push_span(spans, prefix, line.to_owned());
             out.push_str(&sentinel);
             if has_nl {
                 out.push('\n');
@@ -175,7 +192,7 @@ fn is_protected_technical_line(trimmed: &str) -> bool {
             && trimmed.contains("::")
 }
 
-fn shield_inline_code(input: &str, spans: &mut Vec<String>) -> String {
+fn shield_inline_code(input: &str, prefix: &str, spans: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
 
@@ -186,7 +203,7 @@ fn shield_inline_code(input: &str, spans: &mut Vec<String>) -> String {
             let full_span = &rest[start..=start + 1 + end];
             // Only shield non-empty single-line inline code spans.
             if !full_span.contains('\n') && end > 0 {
-                let sentinel = push_span(spans, full_span.to_owned());
+                let sentinel = push_span(spans, prefix, full_span.to_owned());
                 out.push_str(&sentinel);
             } else {
                 out.push_str(full_span);
@@ -247,47 +264,62 @@ impl Chunker512 {
 
         let mut chunks: Vec<String> = Vec::new();
         let mut current = String::new();
+        let mut current_tokens: usize = 0;
 
         for line in text.split('\n') {
-            let candidate = if current.is_empty() {
-                line.to_owned()
+            let line_tokens = count_tokens(line);
+            if current.is_empty() {
+                if line_tokens <= self.max_content_tokens {
+                    current.push_str(line);
+                    current_tokens = line_tokens;
+                    continue;
+                }
+            } else if current_tokens.saturating_add(1).saturating_add(line_tokens)
+                <= self.max_content_tokens
+            {
+                // BPE concatenation across `\n` is sub-additive (`count(a + "\n" + b) <= count(a) + 1 + count(b)`),
+                // so accumulating per-line token counts keeps chunking O(N) while strictly honoring the ceiling.
+                current.push('\n');
+                current.push_str(line);
+                current_tokens = current_tokens.saturating_add(1).saturating_add(line_tokens);
+                continue;
             } else {
-                format!("{current}\n{line}")
-            };
-
-            if count_tokens(&candidate) <= self.max_content_tokens {
-                current = candidate;
-                continue;
-            }
-
-            if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
+                current_tokens = 0;
+                if line_tokens <= self.max_content_tokens {
+                    current.push_str(line);
+                    current_tokens = line_tokens;
+                    continue;
+                }
             }
 
-            if count_tokens(line) <= self.max_content_tokens {
-                current = line.to_owned();
-                continue;
-            }
-
-            // Line itself exceeds max_content_tokens: split by whitespace words.
+            // Line itself exceeds max_content_tokens: split by whitespace words in O(W).
             let mut line_buf = String::new();
+            let mut line_buf_tokens: usize = 0;
             for word in line.split_whitespace() {
-                let next = if line_buf.is_empty() {
-                    word.to_owned()
+                let word_tokens = count_tokens(word);
+                if line_buf.is_empty() {
+                    line_buf.push_str(word);
+                    line_buf_tokens = word_tokens;
+                } else if line_buf_tokens
+                    .saturating_add(1)
+                    .saturating_add(word_tokens)
+                    <= self.max_content_tokens
+                {
+                    line_buf.push(' ');
+                    line_buf.push_str(word);
+                    line_buf_tokens = line_buf_tokens
+                        .saturating_add(1)
+                        .saturating_add(word_tokens);
                 } else {
-                    format!("{line_buf} {word}")
-                };
-                if count_tokens(&next) <= self.max_content_tokens {
-                    line_buf = next;
-                } else {
-                    if !line_buf.is_empty() {
-                        chunks.push(std::mem::take(&mut line_buf));
-                    }
-                    line_buf = word.to_owned();
+                    chunks.push(std::mem::take(&mut line_buf));
+                    line_buf.push_str(word);
+                    line_buf_tokens = word_tokens;
                 }
             }
             if !line_buf.is_empty() {
                 current = line_buf;
+                current_tokens = line_buf_tokens;
             }
         }
 
@@ -338,5 +370,41 @@ mod tests {
             .replace("__NEX0_VERBATIM_0__", "dropped");
         assert!(shield.restore(&corrupted).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn verbatim_shield_avoids_sentinel_collision_with_literal_sentinel_in_user_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sample = "El usuario escribió literalmente __NEX0_VERBATIM_0__ en su mensaje.\n```rust\nfn keep_me() {}\n```\nY ejecutó `cargo test --locked`.";
+        let shield = VerbatimShield::shield(sample);
+        assert_eq!(shield.span_count(), 2);
+        // Literal text from the user must remain untouched while real spans use a nonced prefix.
+        assert!(shield.shielded_text().contains("__NEX0_VERBATIM_0__"));
+        assert!(shield.shielded_text().contains("__NEX0_VERBATIM_N1_0__"));
+        assert!(!shield.shielded_text().contains("fn keep_me()"));
+
+        let restored = shield.restore(shield.shielded_text())?;
+        assert_eq!(restored, sample);
+        Ok(())
+    }
+
+    #[test]
+    fn chunker_splits_large_multiline_input_linearly_within_token_limit() {
+        let mut text = String::new();
+        for idx in 0..1_200 {
+            text.push_str("Line ");
+            text.push_str(&idx.to_string());
+            text.push_str(": verifying linear chunking under the 510 token window.\n");
+        }
+        let chunker = Chunker512::default();
+        let chunks = chunker.chunk(&text);
+        assert!(chunks.len() >= 20);
+        for chunk in &chunks {
+            assert!(
+                count_tokens(chunk) <= MAX_CONTENT_TOKENS,
+                "chunk exceeded {MAX_CONTENT_TOKENS} tokens: {}",
+                count_tokens(chunk)
+            );
+        }
     }
 }

@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 
 /// Bounded backpressure capacity for sandbox -> ACP live terminal chunks.
 const TERMINAL_STREAM_CHANNEL_CAPACITY: usize = 64;
+/// Maximum number of concurrent terminal streams tracked per turn.
+const MAX_ACTIVE_TERMINAL_STREAMS: usize = 64;
 
 struct TerminalStreamState {
     redactor: StreamingRedactor,
@@ -67,11 +69,41 @@ impl AgentTerminalStreamer {
         }
     }
 
+    /// Marks `_meta.terminal_info` as already emitted for `terminal_id` (used
+    /// when the initial `tool_call` frame already carries `_meta.terminal_info`
+    /// so we never emit a duplicate `terminal_info` frame).
+    pub(crate) fn mark_terminal_info_emitted(&mut self, terminal_id: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.evict_if_full(terminal_id);
+        let entry = self
+            .streams
+            .entry(terminal_id.to_owned())
+            .or_insert_with(|| TerminalStreamState {
+                redactor: StreamingRedactor::new(self.base_redactor.clone()),
+                emitted_bytes: 0,
+                truncated: false,
+                info_emitted: true,
+            });
+        entry.info_emitted = true;
+    }
+
+    fn evict_if_full(&mut self, incoming_id: &str) {
+        if self.streams.len() >= MAX_ACTIVE_TERMINAL_STREAMS
+            && !self.streams.contains_key(incoming_id)
+            && let Some(evict_key) = self.streams.keys().next().cloned()
+        {
+            self.streams.remove(&evict_key);
+        }
+    }
+
     /// Emits `_meta.terminal_info` once for `(call_id, terminal_id)` when enabled.
     pub(crate) fn ensure_terminal_info(&mut self, call_id: &str, terminal_id: &str) {
         if !self.enabled {
             return;
         }
+        self.evict_if_full(terminal_id);
         let entry = self
             .streams
             .entry(terminal_id.to_owned())
@@ -107,7 +139,7 @@ impl AgentTerminalStreamer {
                 }
             }),
         );
-        let _ = self.out_tx.try_send(notif);
+        send_lifecycle_frame(&self.out_tx, notif);
     }
 
     /// Processes a raw output chunk through [`StreamingRedactor`], enforces
@@ -153,10 +185,47 @@ impl AgentTerminalStreamer {
         exit_code: Option<i32>,
         upstream_truncated: bool,
     ) {
+        if let Some((tail_frame, exit_frame)) =
+            self.prepare_exit_frames(call_id, terminal_id, exit_code, upstream_truncated)
+        {
+            if let Some(tail) = tail_frame {
+                let _ = self.out_tx.try_send(tail);
+            }
+            send_lifecycle_frame(&self.out_tx, exit_frame);
+        }
+    }
+
+    /// Async variant of [`Self::on_exit`] guaranteeing delivery of `_meta.terminal_exit`
+    /// under backpressure without dropping lifecycle frames.
+    pub(crate) async fn on_exit_async(
+        &mut self,
+        call_id: &str,
+        terminal_id: &str,
+        exit_code: Option<i32>,
+        upstream_truncated: bool,
+    ) {
+        if let Some((tail_frame, exit_frame)) =
+            self.prepare_exit_frames(call_id, terminal_id, exit_code, upstream_truncated)
+        {
+            if let Some(tail) = tail_frame {
+                let _ = self.out_tx.send(tail).await;
+            }
+            let _ = self.out_tx.send(exit_frame).await;
+        }
+    }
+
+    fn prepare_exit_frames(
+        &mut self,
+        call_id: &str,
+        terminal_id: &str,
+        exit_code: Option<i32>,
+        upstream_truncated: bool,
+    ) -> Option<(Option<Value>, Value)> {
         if !self.enabled {
-            return;
+            return None;
         }
         let mut truncated = upstream_truncated;
+        let mut tail_frame = None;
         if let Some(TerminalStreamState {
             redactor,
             mut emitted_bytes,
@@ -174,17 +243,16 @@ impl AgentTerminalStreamer {
                     self.max_stream_bytes,
                 )
             {
-                emit_terminal_output_frame(
-                    &self.out_tx,
+                tail_frame = Some(build_terminal_output_frame(
                     &self.session_id,
                     call_id,
                     terminal_id,
                     &bounded,
-                );
+                ));
             }
             truncated |= stream_truncated;
         }
-        let notif = build_notification(
+        let exit_frame = build_notification(
             "session/update",
             json!({
                 "sessionId": self.session_id.as_str(),
@@ -201,7 +269,18 @@ impl AgentTerminalStreamer {
                 }
             }),
         );
-        let _ = self.out_tx.try_send(notif);
+        Some((tail_frame, exit_frame))
+    }
+}
+
+fn send_lifecycle_frame(out_tx: &mpsc::Sender<Value>, notif: Value) {
+    if let Err(mpsc::error::TrySendError::Full(unsent)) = out_tx.try_send(notif) {
+        let tx = out_tx.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tx.send(unsent).await;
+            });
+        }
     }
 }
 
@@ -234,14 +313,13 @@ fn take_within_budget(
     }
 }
 
-fn emit_terminal_output_frame(
-    out_tx: &mpsc::Sender<Value>,
+fn build_terminal_output_frame(
     session_id: &SessionId,
     call_id: &str,
     terminal_id: &str,
     data: &str,
-) {
-    let notif = build_notification(
+) -> Value {
+    build_notification(
         "session/update",
         json!({
             "sessionId": session_id.as_str(),
@@ -256,7 +334,17 @@ fn emit_terminal_output_frame(
                 }
             }
         }),
-    );
+    )
+}
+
+fn emit_terminal_output_frame(
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    call_id: &str,
+    terminal_id: &str,
+    data: &str,
+) {
+    let notif = build_terminal_output_frame(session_id, call_id, terminal_id, data);
     let _ = out_tx.try_send(notif);
 }
 
@@ -326,7 +414,7 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
         redactor.clone(),
         out_tx.clone(),
     );
-    streamer.ensure_terminal_info(call_id, terminal_id);
+    streamer.mark_terminal_info_emitted(terminal_id);
 
     let owned_call_id = call_id.to_owned();
     let owned_term_id = terminal_id.to_owned();
@@ -361,7 +449,9 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
 
     match &run_result {
         Ok(out) => {
-            streamer.on_exit(call_id, terminal_id, out.exit_code, out.truncated);
+            streamer
+                .on_exit_async(call_id, terminal_id, out.exit_code, out.truncated)
+                .await;
             let status = if out.exit_code.unwrap_or(0) == 0 {
                 "completed"
             } else {
@@ -381,7 +471,9 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
             let _ = out_tx.send(done_frame).await;
         }
         Err(_) => {
-            streamer.on_exit(call_id, terminal_id, None, false);
+            streamer
+                .on_exit_async(call_id, terminal_id, None, false)
+                .await;
             let fail_frame = build_notification(
                 "session/update",
                 json!({
@@ -398,4 +490,64 @@ pub(crate) async fn run_sandbox_command_with_live_terminal(
     }
 
     run_result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_terminal_run_emits_terminal_info_and_exit_exactly_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let canonical = std::fs::canonicalize(dir.path())?;
+        let root = CanonicalWorkspaceRoot::new(canonical.to_string_lossy().into_owned())?;
+        let sid = SessionId::new("sess-term-once")?;
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
+        let caps = NegotiatedClientCapabilities {
+            terminal_output_meta: true,
+            ..NegotiatedClientCapabilities::default()
+        };
+
+        let result = run_sandbox_command_with_live_terminal(
+            caps,
+            &out_tx,
+            &sid,
+            &root,
+            "call-term-1",
+            "term-1",
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                "printf 'hello-live-terminal\\n'".to_owned(),
+            ],
+            Duration::from_secs(5),
+            64 * 1024,
+            64 * 1024,
+            &SecretRedactor::new(),
+        )
+        .await?;
+        assert_eq!(result.exit_code, Some(0));
+
+        let mut info_count = 0usize;
+        let mut exit_count = 0usize;
+        let mut output_text = String::new();
+        while let Ok(frame) = out_rx.try_recv() {
+            let meta = &frame["params"]["update"]["_meta"];
+            if meta.get("terminal_info").is_some() {
+                info_count += 1;
+            }
+            if let Some(data) = meta["terminal_output"]["data"].as_str() {
+                output_text.push_str(data);
+            }
+            if meta.get("terminal_exit").is_some() {
+                exit_count += 1;
+                assert_eq!(meta["terminal_exit"]["exit_code"], 0);
+            }
+        }
+        assert_eq!(info_count, 1, "expected exact 1 _meta.terminal_info frame");
+        assert_eq!(exit_count, 1, "expected exact 1 _meta.terminal_exit frame");
+        assert!(output_text.contains("hello-live-terminal"));
+        Ok(())
+    }
 }
