@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kat0_nex0_core::config::{Nex0Config, RuntimeType};
 use kat0_nex0_core::error::CoreError;
@@ -13,7 +13,8 @@ use kat0_nex0_core::runtime::{
     CachedCatalogRecord, ModelDescriptor, RuntimeAdapter, RuntimeCatalog,
 };
 use kat0_nex0_core::session::RuntimeId;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_core::traits::CatalogCache;
 use tokio::task::JoinSet;
 
 use crate::antigravity::AntigravityAcpAdapter;
@@ -75,7 +76,7 @@ impl UnifiedCatalog {
 pub struct AgentRegistry {
     adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>>,
     cache_ttl_secs: u64,
-    store: Option<AsyncSqliteStore>,
+    cache: Option<Arc<dyn CatalogCache>>,
 }
 
 impl std::fmt::Debug for AgentRegistry {
@@ -84,7 +85,7 @@ impl std::fmt::Debug for AgentRegistry {
         f.debug_struct("AgentRegistry")
             .field("adapters", &keys)
             .field("cache_ttl_secs", &self.cache_ttl_secs)
-            .field("has_store", &self.store.is_some())
+            .field("has_cache", &self.cache.is_some())
             .finish()
     }
 }
@@ -94,7 +95,7 @@ impl AgentRegistry {
     pub fn from_config(
         config: &Nex0Config,
         tracer: WireTracer,
-        store: Option<AsyncSqliteStore>,
+        cache: Option<Arc<dyn CatalogCache>>,
     ) -> Result<Self, CoreError> {
         let turn_timeouts = TurnTimeouts::new(
             Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
@@ -135,7 +136,7 @@ impl AgentRegistry {
         Ok(Self {
             adapters,
             cache_ttl_secs: config.orchestrator.model_cache_ttl_secs,
-            store,
+            cache,
         })
     }
 
@@ -145,7 +146,7 @@ impl AgentRegistry {
     pub fn with_adapters(
         adapters: Vec<Arc<dyn RuntimeAdapter>>,
         cache_ttl_secs: u64,
-        store: Option<AsyncSqliteStore>,
+        cache: Option<Arc<dyn CatalogCache>>,
     ) -> Self {
         let mut map = BTreeMap::new();
         for adapter in adapters {
@@ -154,7 +155,7 @@ impl AgentRegistry {
         Self {
             adapters: map,
             cache_ttl_secs,
-            store,
+            cache,
         }
     }
 
@@ -173,10 +174,10 @@ impl AgentRegistry {
         for (runtime_id, adapter) in &self.adapters {
             let runtime_id = runtime_id.clone();
             let adapter = Arc::clone(adapter);
-            let store = self.store.clone();
+            let cache = self.cache.clone();
 
             set.spawn(async move {
-                discover_single_runtime(runtime_id, adapter, store, ttl_secs, force_refresh).await
+                discover_single_runtime(runtime_id, adapter, cache, ttl_secs, force_refresh).await
             });
         }
 
@@ -219,16 +220,16 @@ impl AgentRegistry {
 async fn discover_single_runtime(
     runtime_id: RuntimeId,
     adapter: Arc<dyn RuntimeAdapter>,
-    store: Option<AsyncSqliteStore>,
+    cache: Option<Arc<dyn CatalogCache>>,
     ttl_secs: u64,
     force_refresh: bool,
 ) -> Result<RuntimeCatalogEntry, DiscoveryFailure> {
     let now_ms = now_epoch_ms();
 
     if !force_refresh
-        && let Some(store_handle) = &store
+        && let Some(cache_handle) = &cache
         && let Ok(current_version) = adapter.binary_version().await
-        && let Ok(Some(cached)) = store_handle.get_cached_catalog(runtime_id.clone()).await
+        && let Ok(Some(cached)) = cache_handle.get_cached_catalog(runtime_id.clone()).await
         && cached.is_fresh(&current_version, now_ms)
         && let Ok(parsed) = serde_json::from_str::<RuntimeCatalog>(&cached.models_json)
     {
@@ -258,7 +259,7 @@ async fn discover_single_runtime(
         }
     };
 
-    if let Some(store_handle) = &store
+    if let Some(cache_handle) = &cache
         && let Ok(models_json) = serde_json::to_string(&discovered)
     {
         let record = CachedCatalogRecord {
@@ -268,19 +269,11 @@ async fn discover_single_runtime(
             cached_at_ms: now_ms,
             ttl_secs,
         };
-        let _ = store_handle.put_cached_catalog(record).await;
+        let _ = cache_handle.put_cached_catalog(record).await;
     }
 
     Ok(RuntimeCatalogEntry {
         catalog: discovered,
         from_cache: false,
     })
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

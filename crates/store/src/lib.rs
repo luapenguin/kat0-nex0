@@ -312,7 +312,12 @@ mod tests {
             native_session_id: "thread-abc".to_owned(),
         };
         store
-            .upsert_runtime_session(session_id.clone(), handle.clone(), "active", 6000)
+            .upsert_runtime_session(
+                session_id.clone(),
+                handle.clone(),
+                kat0_nex0_core::session::RuntimeSessionStatus::Active,
+                6000,
+            )
             .await?;
         assert_eq!(
             store.get_runtime_session(session_id, codex).await?,
@@ -411,7 +416,7 @@ mod tests {
                     runtime_id: codex,
                     native_session_id: "thread-1".to_owned(),
                 },
-                "active",
+                kat0_nex0_core::session::RuntimeSessionStatus::Active,
                 1600,
             )
             .await?;
@@ -989,7 +994,7 @@ mod tests {
                 runtime_id: codex.clone(),
                 native_session_id: "native-parent-1".to_owned(),
             },
-            "active",
+            kat0_nex0_core::session::RuntimeSessionStatus::Active,
             1_006,
         )?;
         store.set_checkpoint(&Checkpoint {

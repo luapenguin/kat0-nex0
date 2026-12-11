@@ -20,7 +20,7 @@ use crate::permissions::{
 };
 
 /// Upper bound on total declarative rules across `deny`, `confirm`, and `allow`.
-pub const MAX_PERMISSION_RULES: usize = 256;
+const MAX_PERMISSION_RULES: usize = 256;
 
 /// Single declarative rule entry under `[permissions.rules]`.
 ///
@@ -663,7 +663,7 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
 
 /// Pure path-segment glob matcher supporting `*`, `?`, and `**` across `/`.
 #[must_use]
-pub fn glob_matches(pattern: &str, relative_path: &str) -> bool {
+fn glob_matches(pattern: &str, relative_path: &str) -> bool {
     let pat_clean = pattern.trim().replace('\\', "/");
     let pat_segs: Vec<&str> = pat_clean
         .split('/')

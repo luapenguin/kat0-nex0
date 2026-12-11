@@ -322,7 +322,7 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
 
     let mut redactor = SecretRedactor::new();
@@ -567,7 +567,7 @@ async fn session_cancel_propagates_concurrently_to_active_turn()
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&slow) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -653,7 +653,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
         ..Nex0Config::default()
     };
     let store = AsyncSqliteStore::open_in_memory().await?;
-    let registry = AgentRegistry::with_adapters(vec![], 300, Some(store.clone()));
+    let registry = AgentRegistry::with_adapters(vec![], 300, Some(Arc::new(store.clone())));
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 512, redactor.clone())?;
     let server = AcpServer::new(cfg, store, registry, redactor, tracer);
@@ -742,7 +742,7 @@ async fn codex_to_antigravity_to_codex_incremental_handoff_and_checkpoints()
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -981,7 +981,7 @@ async fn session_load_restores_native_sessions_after_server_restart()
         let registry = AgentRegistry::with_adapters(
             vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
             300,
-            Some(store.clone()),
+            Some(Arc::new(store.clone())),
         );
         let redactor = SecretRedactor::new();
         let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -1046,7 +1046,7 @@ async fn session_load_restores_native_sessions_after_server_restart()
     let registry2 = AgentRegistry::with_adapters(
         vec![Arc::clone(&codex2) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store2.clone()),
+        Some(Arc::new(store2.clone())),
     );
     let redactor2 = SecretRedactor::new();
     let tracer2 = WireTracer::new(false, 4096, redactor2.clone())?;
@@ -1116,7 +1116,7 @@ async fn native_session_loss_triggers_conservative_reconstruction()
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -1213,7 +1213,10 @@ async fn native_session_loss_triggers_conservative_reconstruction()
     let persisted = store.list_runtime_sessions(session_id).await?;
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].0.native_session_id, "native-codex-2");
-    assert_eq!(persisted[0].1, "active");
+    assert_eq!(
+        persisted[0].1,
+        kat0_nex0_core::session::RuntimeSessionStatus::Active
+    );
 
     drop(client_to_srv);
     server_task.await??;
@@ -1235,7 +1238,7 @@ async fn uncertain_turn_never_advances_checkpoint_and_never_auto_retries()
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -1389,7 +1392,7 @@ async fn external_workspace_edit_and_large_output_spilling_enter_handoff()
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -1707,7 +1710,7 @@ done
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
     let server = AcpServer::new(cfg, store.clone(), registry, SecretRedactor::new(), tracer);
@@ -2128,7 +2131,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
     let server = AcpServer::new(
@@ -2440,7 +2443,7 @@ async fn token_metrics_recorded_with_disaggregated_savings_and_real_usage_separa
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -2624,7 +2627,7 @@ async fn prompt_with_images_forwards_to_codex_and_antigravity_without_bloating_h
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -2918,7 +2921,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let mut redactor = SecretRedactor::new();
     redactor.register("TOP_SECRET_KEY_999".into());
@@ -3247,7 +3250,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&agy) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -3655,7 +3658,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&agy) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -3730,9 +3733,10 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     );
     let rt_after_evict = store.list_runtime_sessions(sid.clone()).await?;
     assert!(
-        rt_after_evict
-            .iter()
-            .any(|(h, st)| h.native_session_id == "agy-ephemeral-1" && st == "lost"),
+        rt_after_evict.iter().any(|(h, st)| {
+            h.native_session_id == "agy-ephemeral-1"
+                && *st == kat0_nex0_core::session::RuntimeSessionStatus::Lost
+        }),
         "expected evicted native session #1 to be marked lost in SQLite"
     );
 
@@ -3799,11 +3803,10 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
     );
 
     let rt_sessions = store.list_runtime_sessions(sid).await?;
-    assert!(
-        rt_sessions
-            .iter()
-            .any(|(h, st)| h.native_session_id == "agy-ephemeral-3" && st == "active")
-    );
+    assert!(rt_sessions.iter().any(|(h, st)| {
+        h.native_session_id == "agy-ephemeral-3"
+            && *st == kat0_nex0_core::session::RuntimeSessionStatus::Active
+    }));
 
     drop(client_to_srv);
     server_task.await??;
@@ -4071,7 +4074,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
             Arc::clone(&minimal) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;

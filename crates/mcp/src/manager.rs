@@ -9,20 +9,20 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, Nex0Config};
+use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, Nex0Config, ToolDiscoveryMode};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{McpServerInjection, validate_local_http_url};
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::session::SessionId;
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_core::traits::McpBrokerStore;
 use tokio::sync::Mutex;
 
 use crate::broker::{
-    LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpDiscoveryMode,
-    McpPermissionPrompter, ToolEventRecorder,
+    LocalHttpBroker, McpBrokerService, McpBrokerServiceConfig, McpPermissionPrompter,
+    ToolEventRecorder,
 };
 use crate::client::{
     McpDiscoveryWarning, McpUpstreamClient, StdioMcpClient, StreamableHttpMcpClient, ToolRegistry,
@@ -31,7 +31,7 @@ use crate::credentials::BrokerCredentialResolver;
 use crate::{BrokerBindTarget, DuplicateMcpWarning, detect_duplicate_mcp_configs};
 
 /// Logical server name used when `kat0-nex0` exposes its aggregated local broker.
-pub const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nex0";
+const LOCAL_BROKER_SERVER_NAME: &str = "kat0-nex0";
 
 /// Startup summary returned by [`LocalMcpManager::start`].
 #[derive(Debug, Clone, Default)]
@@ -51,6 +51,39 @@ struct ManagedBroker {
     broker: LocalHttpBroker,
 }
 
+/// Startup parameters for [`LocalMcpManager::start`].
+pub struct LocalMcpStartOptions<'a> {
+    /// Validated orchestrator configuration.
+    pub config: &'a Nex0Config,
+    /// Optional grant/recall persistence store.
+    pub store: Option<Arc<dyn McpBrokerStore>>,
+    /// Live shared secret redactor populated with resolved upstream credentials.
+    pub redactor: &'a SharedRedactor,
+    /// Local credential resolver (`token_env`, `token_file`, `keyring`, `token_command`).
+    pub credential_resolver: &'a BrokerCredentialResolver,
+    /// Approval prompter for `Ask` MCP tool invocations.
+    pub prompter: Arc<dyn McpPermissionPrompter>,
+    /// Event recorder sink for authorized MCP tool calls and results.
+    pub recorder: Arc<dyn ToolEventRecorder>,
+    /// Optional path to the `kat0-nex0` executable (used by the STDIO bridge transport).
+    pub self_binary: Option<PathBuf>,
+    /// Optional path to `kat0-nex0.toml` forwarded to the STDIO bridge.
+    pub config_path: Option<PathBuf>,
+    /// Optional path to the SQLite database forwarded to the STDIO bridge.
+    pub db_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for LocalMcpStartOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalMcpStartOptions")
+            .field("has_store", &self.store.is_some())
+            .field("self_binary", &self.self_binary)
+            .field("config_path", &self.config_path)
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
 /// Manages strictly local MCP clients, optional local HTTP/STDIO broker(s),
 /// ephemeral runtime injections, workspace binding, central revocation, and
 /// graceful shutdown.
@@ -59,7 +92,7 @@ pub struct LocalMcpManager {
     registries: Vec<ToolRegistry>,
     injections: Vec<McpServerInjection>,
     discovered_tools: usize,
-    store: Option<AsyncSqliteStore>,
+    store: Option<Arc<dyn McpBrokerStore>>,
 }
 
 impl std::fmt::Debug for LocalMcpManager {
@@ -72,7 +105,7 @@ impl std::fmt::Debug for LocalMcpManager {
 }
 
 impl LocalMcpManager {
-    /// Builds and starts local MCP management from validated `config`.
+    /// Builds and starts local MCP management from validated `options.config`.
     ///
     /// - When `!config.mcp.enabled` or no enabled servers are configured in
     ///   `config.mcp.servers`, returns an idle manager with zero injections
@@ -85,18 +118,20 @@ impl LocalMcpManager {
     ///   server individually (strictly local STDIO or loopback HTTP), wrapping
     ///   any server that carries resolved credentials behind a dedicated local
     ///   loopback proxy so upstream credentials STILL never enter child runtimes.
-    #[allow(clippy::too_many_arguments)]
     pub async fn start(
-        config: &Nex0Config,
-        store: Option<AsyncSqliteStore>,
-        redactor: &SharedRedactor,
-        credential_resolver: &BrokerCredentialResolver,
-        prompter: Arc<dyn McpPermissionPrompter>,
-        recorder: Arc<dyn ToolEventRecorder>,
-        self_binary: Option<PathBuf>,
-        config_path: Option<PathBuf>,
-        db_path: Option<PathBuf>,
+        options: LocalMcpStartOptions<'_>,
     ) -> Result<(Self, LocalMcpStartupReport), CoreError> {
+        let LocalMcpStartOptions {
+            config,
+            store,
+            redactor,
+            credential_resolver,
+            prompter,
+            recorder,
+            self_binary,
+            config_path,
+            db_path,
+        } = options;
         let mut report = LocalMcpStartupReport::default();
 
         if !config.mcp.enabled || !config.mcp.auto_inject {
@@ -136,7 +171,7 @@ impl LocalMcpManager {
         report.enabled_servers = enabled_servers.len();
         report.duplicate_warnings = detect_duplicate_mcp_configs(&enabled_servers);
 
-        let discovery_mode = McpDiscoveryMode::from_config_str(&config.mcp.tool_discovery);
+        let discovery_mode = config.mcp.tool_discovery;
         let service_cfg = McpBrokerServiceConfig {
             discovery_mode,
             permissions: config.permissions.mcp.clone(),
@@ -257,7 +292,7 @@ impl LocalMcpManager {
                         let service = McpBrokerService::new(
                             registry.clone(),
                             McpBrokerServiceConfig {
-                                discovery_mode: McpDiscoveryMode::Direct,
+                                discovery_mode: ToolDiscoveryMode::Direct,
                                 permissions: config.permissions.mcp.clone(),
                                 limits: config.limits,
                             },
@@ -487,12 +522,4 @@ pub async fn build_local_upstream_client(
             "unsupported local MCP transport '{other}' for server '{server_name}'"
         ))),
     }
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

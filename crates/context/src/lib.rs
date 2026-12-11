@@ -32,7 +32,6 @@ mod retrieval_bench;
 pub use benchmark::{
     ContextBenchmarkReport, StrategyBenchmarkResult, read_peak_rss_kb, run_context_benchmark,
 };
-pub use chunker::{Chunker512, MAX_CONTENT_TOKENS, MAX_MODEL_WINDOW_TOKENS, VerbatimShield};
 pub use llmlingua::{
     LLMLINGUA2_MULTILINGUAL_SPEC, LexicalTokenClassifier, Llmlingua2Compressor, ModelArtifactSpec,
     TokenClassifier,

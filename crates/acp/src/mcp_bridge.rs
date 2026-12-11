@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
@@ -16,14 +16,15 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nex0_core::config::PayloadLimits;
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{JsonRpcError, build_request};
 use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use kat0_nex0_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
+use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_core::traits::NewSessionEvent;
 use kat0_nex0_mcp::{
     McpApprovalOutcome, McpApprovalRequest, McpPermissionPrompter, ToolEventRecorder,
 };
-use kat0_nex0_runtimes::jsonrpc::{JsonRpcError, build_request};
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -367,14 +368,6 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &input[..end]
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -16,11 +16,11 @@ use crate::error::CoreError;
 use crate::redaction::SharedRedactor;
 
 /// Maximum serialized UTF-8 byte length accepted for an elicitation `requestedSchema`.
-pub const MAX_ELICITATION_SCHEMA_BYTES: usize = 16 * 1024;
+const MAX_ELICITATION_SCHEMA_BYTES: usize = 16 * 1024;
 /// Maximum number of top-level properties accepted in a `form` elicitation schema.
-pub const MAX_ELICITATION_PROPERTIES: usize = 32;
+const MAX_ELICITATION_PROPERTIES: usize = 32;
 /// Maximum UTF-8 byte length accepted for an elicitation `message`.
-pub const MAX_ELICITATION_MESSAGE_BYTES: usize = 2_048;
+const MAX_ELICITATION_MESSAGE_BYTES: usize = 2_048;
 
 /// Supported ACP elicitation modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,7 +315,7 @@ fn redact_url_query_and_text(raw_url: &str, redactor: &crate::redaction::SecretR
 /// Validates that an out-of-band `url` elicitation uses `https://` or strictly
 /// loopback `http://` (`127.0.0.1`, `::1`, `localhost`) with no embedded
 /// `username:password@` credentials.
-pub fn validate_elicitation_url(raw_url: &str) -> Result<String, CoreError> {
+fn validate_elicitation_url(raw_url: &str) -> Result<String, CoreError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.len() > 2_048 {
         return Err(CoreError::InvalidConfig(

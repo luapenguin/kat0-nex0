@@ -20,23 +20,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTraceSink};
 use kat0_nex0_core::session::ContentHash;
+use kat0_nex0_core::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Maximum number of entries retained in the in-memory ring buffer.
-pub const MAX_RING_BUFFER_ENTRIES: usize = 512;
+const MAX_RING_BUFFER_ENTRIES: usize = 512;
 
 /// Maximum number of rotated JSONL trace files kept on disk.
-pub const MAX_TRACE_FILES: usize = 5;
+const MAX_TRACE_FILES: usize = 5;
 
 /// Default maximum byte size per rotated trace file (`2 MiB`).
-pub const DEFAULT_MAX_TRACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_MAX_TRACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum string payload byte length retained inline in debug traces (`4 KiB`).
 const MAX_INLINE_FIELD_BYTES: usize = 4096;
@@ -451,12 +451,4 @@ fn enforce_file_mode_0600(path: &Path) -> Result<(), CoreError> {
         let _ = path;
     }
     Ok(())
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

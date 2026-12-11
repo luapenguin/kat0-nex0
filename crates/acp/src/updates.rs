@@ -11,9 +11,9 @@ use agent_client_protocol::v1::schema::{
     TextContent,
 };
 use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nex0_core::jsonrpc::build_notification;
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::session::SessionId;
-use kat0_nex0_runtimes::jsonrpc::build_notification;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
 use kat0_nex0_core::session::{SessionId, TurnId, WorkspaceSnapshot};
 
-use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess};
+use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessSpawnSpec};
 
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -160,16 +160,16 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         ("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned()),
         ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
     ];
-    let proc_handle = ManagedProcess::spawn_with_policy(
-        "git",
-        &hardened_args,
-        Some(dir),
-        ChildEnvPolicy::AllowlistOnly { blocked: &[] },
-        &git_env,
-        Stdio::null(),
-        Stdio::piped(),
-        Stdio::null(),
-    )
+    let proc_handle = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
+        program: "git",
+        args: &hardened_args,
+        current_dir: Some(dir),
+        env_policy: ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+        extra_env: &git_env,
+        stdin: Stdio::null(),
+        stdout: Stdio::piped(),
+        stderr: Stdio::null(),
+    })
     .ok()?;
 
     let output = proc_handle

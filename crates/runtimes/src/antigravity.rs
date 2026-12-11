@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -27,6 +27,9 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
+};
 use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
@@ -41,13 +44,13 @@ use kat0_nex0_core::runtime::{
     TurnEvent, TurnEventSink, TurnOutcome, classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
+use kat0_nex0_core::time::now_epoch_ms;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::jsonrpc::{
-    ChildJsonRpcClient, ChildStdinHandle, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
-    JsonRpcError, TurnTimeouts, is_runtime_timeout_error,
+    ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
 };
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
@@ -147,15 +150,15 @@ impl AntigravityAcpAdapter {
     }
 
     async fn spawn_and_initialize(&self) -> Result<ActiveAcpState, CoreError> {
-        let mut client = ChildJsonRpcClient::spawn_with_env(
-            "acp-child",
-            &self.config.command,
-            &self.config.args,
-            &[],
-            &self.blocked_env_vars,
-            self.limits,
-            self.tracer.clone(),
-        )?;
+        let mut client = ChildJsonRpcClient::spawn_with_env(ChildJsonRpcSpawn {
+            channel: "acp-child",
+            program: &self.config.command,
+            args: &self.config.args,
+            extra_env: &[],
+            blocked_env_vars: &self.blocked_env_vars,
+            limits: self.limits,
+            tracer: self.tracer.clone(),
+        })?;
 
         let client_caps = ClientCapabilities::new()
             .fs(FileSystemCapabilities::new()
@@ -509,12 +512,14 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                     },
                     move |req_method, req_params| {
                         handle_acp_client_callback(
-                            session_id.clone(),
-                            workspace_root.clone(),
-                            runtime_id.clone(),
-                            mediator.clone(),
-                            Arc::clone(&terminals),
-                            Arc::clone(&next_term_seq),
+                            AcpCallbackContext {
+                                session_id: session_id.clone(),
+                                workspace_root: workspace_root.clone(),
+                                runtime_id: runtime_id.clone(),
+                                mediator: mediator.clone(),
+                                terminals: Arc::clone(&terminals),
+                                next_term_seq: Arc::clone(&next_term_seq),
+                            },
                             req_method,
                             req_params,
                         )
@@ -1665,25 +1670,28 @@ fn classify_acp_session_error(err: CoreError) -> CoreError {
     err
 }
 
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_acp_client_callback(
+struct AcpCallbackContext {
     session_id: SessionId,
     workspace_root: CanonicalWorkspaceRoot,
     runtime_id: RuntimeId,
     mediator: Option<Arc<dyn RuntimeHostMediator>>,
     terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>>,
     next_term_seq: Arc<AtomicU64>,
+}
+
+fn handle_acp_client_callback(
+    ctx: AcpCallbackContext,
     method: String,
     params: Value,
 ) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
+    let AcpCallbackContext {
+        session_id,
+        workspace_root,
+        runtime_id,
+        mediator,
+        terminals,
+        next_term_seq,
+    } = ctx;
     Box::pin(async move {
         let Some(mediator) = mediator else {
             return Err(JsonRpcError::new(
@@ -2286,12 +2294,14 @@ mod tests {
             )],
         );
         let resp = handle_acp_client_callback(
-            SessionId::new("s-1")?,
-            CanonicalWorkspaceRoot::new("/workspace/app")?,
-            RuntimeId::new("antigravity")?,
-            Some(Arc::new(AllowAllMediator)),
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(AtomicU64::new(1)),
+            AcpCallbackContext {
+                session_id: SessionId::new("s-1")?,
+                workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+                runtime_id: RuntimeId::new("antigravity")?,
+                mediator: Some(Arc::new(AllowAllMediator)),
+                terminals: Arc::new(Mutex::new(HashMap::new())),
+                next_term_seq: Arc::new(AtomicU64::new(1)),
+            },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_only_always)?,
         )
@@ -2325,12 +2335,14 @@ mod tests {
             ],
         );
         let resp2 = handle_acp_client_callback(
-            SessionId::new("s-1")?,
-            CanonicalWorkspaceRoot::new("/workspace/app")?,
-            RuntimeId::new("antigravity")?,
-            Some(Arc::new(AllowAllMediator)),
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(AtomicU64::new(1)),
+            AcpCallbackContext {
+                session_id: SessionId::new("s-1")?,
+                workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+                runtime_id: RuntimeId::new("antigravity")?,
+                mediator: Some(Arc::new(AllowAllMediator)),
+                terminals: Arc::new(Mutex::new(HashMap::new())),
+                next_term_seq: Arc::new(AtomicU64::new(1)),
+            },
             "session/request_permission".to_owned(),
             serde_json::to_value(&req_both)?,
         )

@@ -19,9 +19,9 @@ use kat0_nex0_core::elicitation::{
     ElicitationMode, redact_elicitation_params, validate_elicitation_request,
 };
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::build_notification;
 use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::session::SessionId;
-use kat0_nex0_runtimes::jsonrpc::build_notification;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 

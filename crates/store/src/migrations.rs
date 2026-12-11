@@ -2,9 +2,8 @@
 
 //! Deterministic, transactional SQLite schema migrations for `kat0-nex0`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::time::now_epoch_ms;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Latest SQLite schema version supported by this build.
@@ -272,10 +271,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| CoreError::Storage(format!("failed to begin migration tx: {err}")))?;
+        .map_err(|err| CoreError::storage("failed to begin migration tx", err))?;
 
     tx.execute_batch(SCHEMA_MIGRATIONS_DDL)
-        .map_err(|err| CoreError::Storage(format!("failed to ensure schema_migrations: {err}")))?;
+        .map_err(|err| CoreError::storage("failed to ensure schema_migrations", err))?;
 
     let current_version: u32 = tx
         .query_row(
@@ -283,7 +282,7 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
             [],
             |row| row.get(0),
         )
-        .map_err(|err| CoreError::Storage(format!("failed to query schema_version: {err}")))?;
+        .map_err(|err| CoreError::storage("failed to query schema_version", err))?;
 
     if current_version > LATEST_SCHEMA_VERSION {
         return Err(CoreError::Storage(format!(
@@ -295,28 +294,20 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     for &(version, sql) in MIGRATIONS {
         if current_version < version {
             tx.execute_batch(sql).map_err(|err| {
-                CoreError::Storage(format!("failed to apply migration v{version}: {err}"))
+                CoreError::storage(format!("failed to apply migration v{version}"), err)
             })?;
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 params![i64::from(version), applied_at],
             )
             .map_err(|err| {
-                CoreError::Storage(format!("failed to record migration v{version}: {err}"))
+                CoreError::storage(format!("failed to record migration v{version}"), err)
             })?;
         }
     }
 
     tx.commit()
-        .map_err(|err| CoreError::Storage(format!("failed to commit migrations: {err}")))?;
+        .map_err(|err| CoreError::storage("failed to commit migrations", err))?;
 
     Ok(())
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

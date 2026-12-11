@@ -77,7 +77,7 @@ pub trait McpUpstreamClient: Send + Sync {
 /// bearer credentials strictly inside this struct (never logged or forwarded
 /// to child runtime processes).
 #[derive(Clone)]
-pub struct StreamableHttpMcpClient {
+pub(crate) struct StreamableHttpMcpClient {
     server_name: String,
     url: String,
     bearer_token: Option<SecretString>,
@@ -275,7 +275,7 @@ impl McpUpstreamClient for StreamableHttpMcpClient {
 /// Spawns the local MCP server directly via `tokio::process::Command` with
 /// separated arguments (no shell interpolation), isolated Unix process group,
 /// bounded line length, and explicit shutdown cleanup.
-pub struct StdioMcpClient {
+pub(crate) struct StdioMcpClient {
     server_name: String,
     command: String,
     args: Vec<String>,

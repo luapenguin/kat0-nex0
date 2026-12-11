@@ -17,15 +17,14 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nex0_context::count_tokens;
 use kat0_nex0_core::config::FsBackend;
+use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
 use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::TrustScope;
 use kat0_nex0_core::session::{EventKind, SessionId};
-use kat0_nex0_runtimes::jsonrpc::{
-    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
-};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::errors::core_to_rpc;
 use crate::server::ServerState;
 
 /// Maximum number of FTS5 matches returned by `/nex0-recall`.
@@ -220,12 +219,12 @@ async fn render_status(
         .store
         .list_checkpoints(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let metrics = state
         .store
         .list_token_metrics(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let mut out = format!(
         "[kat0-nex0 status]\n\
@@ -292,7 +291,7 @@ async fn render_recall(
             None,
         )
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     if hits.is_empty() {
         return Ok(format!(
@@ -347,18 +346,18 @@ async fn render_handoff(
         .store
         .list_events_after(session_id.clone(), None)
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let tasks = state
         .store
         .list_tasks(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let checkpoint = match &active_runtime {
         Some(rt) => state
             .store
             .get_checkpoint(session_id.clone(), rt.clone())
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?,
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?,
         None => None,
     };
 
@@ -455,7 +454,7 @@ async fn render_trust(
         match perm_mgr
             .effective_trust(session_id, &cwd)
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?
         {
             Some(TrustScope::Session) => "session",
             Some(TrustScope::Persistent) => "persistent",

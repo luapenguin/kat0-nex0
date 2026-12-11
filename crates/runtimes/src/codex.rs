@@ -7,10 +7,11 @@
 //! modifying `~/.codex/config.toml`.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{ERR_METHOD_NOT_FOUND, JsonRpcError};
 use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
@@ -25,13 +26,13 @@ use kat0_nex0_core::runtime::{
     classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
+use kat0_nex0_core::time::now_epoch_ms;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::jsonrpc::{
-    ChildJsonRpcClient, ChildStdinHandle, ERR_METHOD_NOT_FOUND, JsonRpcError, TurnTimeouts,
-    is_runtime_timeout_error,
+    ChildJsonRpcClient, ChildJsonRpcSpawn, ChildStdinHandle, TurnTimeouts, is_runtime_timeout_error,
 };
 use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
@@ -119,15 +120,15 @@ impl CodexAppServerAdapter {
             let (mut args, extra_env) = build_codex_ephemeral_args(mcp_servers, sandbox);
             args.extend(self.config.args.iter().cloned());
 
-            let mut spawned = ChildJsonRpcClient::spawn_with_env(
-                "codex",
-                &self.config.command,
-                &args,
-                &extra_env,
-                &self.blocked_env_vars,
-                self.limits,
-                self.tracer.clone(),
-            )?;
+            let mut spawned = ChildJsonRpcClient::spawn_with_env(ChildJsonRpcSpawn {
+                channel: "codex",
+                program: &self.config.command,
+                args: &args,
+                extra_env: &extra_env,
+                blocked_env_vars: &self.blocked_env_vars,
+                limits: self.limits,
+                tracer: self.tracer.clone(),
+            })?;
             let init_params = json!({
                 "clientInfo": {
                     "name": "kat0-nex0",
@@ -1085,14 +1086,6 @@ fn classify_codex_session_error(err: CoreError) -> CoreError {
         return classified;
     }
     err
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn sanitize_codex_key(name: &str) -> String {

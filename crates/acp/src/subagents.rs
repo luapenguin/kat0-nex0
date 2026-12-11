@@ -21,20 +21,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
+use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
 use kat0_nex0_core::permissions::WorkspaceRootSet;
 use kat0_nex0_core::session::SessionId;
+use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_runtimes::UnifiedCatalog;
-use kat0_nex0_runtimes::jsonrpc::{
-    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
-};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::commands::build_available_commands_notification;
 use crate::config_options::{SessionSelection, build_config_options_json};
-use crate::server::{
-    LogicalSessionState, ServerState, canonicalize_cwd, now_epoch_ms, random_session_nonce,
-};
+use crate::errors::core_to_rpc;
+use crate::server::{LogicalSessionState, ServerState, canonicalize_cwd, random_session_nonce};
 use crate::session_lifecycle::parse_additional_directories;
 
 /// Bounded concurrency & parent-child ownership tracker for active subagents.
@@ -143,7 +141,6 @@ impl SubagentManager {
 
 /// Emits an ACP `subagent_update` notification on `parent_id` announcing or
 /// updating ownership, metadata, roots, and work state of `child_id`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_subagent_update_notification(
     parent_id: &SessionId,
     child_id: &SessionId,
@@ -292,10 +289,9 @@ pub(crate) async fn handle_subagent_spawn(
         .map(|s| redactor.redact(s));
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-    let nonce =
-        random_session_nonce().map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let child_id = SessionId::new(format!("nex0-sub{seq}-{}-{nonce}", now_epoch_ms()))
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     // Acquire bounded semaphore slot BEFORE mutating SQLite or memory.
     state
@@ -314,7 +310,7 @@ pub(crate) async fn handle_subagent_spawn(
         .await
     {
         state.subagents.release_slot(&child_id).await;
-        return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string()));
+        return Err(core_to_rpc(&err, &state.redactor));
     }
     if let Err(err) = state
         .store
@@ -322,7 +318,7 @@ pub(crate) async fn handle_subagent_spawn(
         .await
     {
         state.subagents.release_slot(&child_id).await;
-        return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string()));
+        return Err(core_to_rpc(&err, &state.redactor));
     }
 
     if let Some(perm_mgr) = state.permission_manager.read().await.clone() {

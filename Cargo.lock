@@ -1576,7 +1576,6 @@ dependencies = [
  "agent-client-protocol",
  "cap-std",
  "kat0-nex0-core",
- "kat0-nex0-store",
  "rustix",
  "secrecy",
  "serde",

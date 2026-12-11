@@ -15,8 +15,9 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, MAX_LIST_PAGE_SIZE, OpaqueListCursor,
-    PayloadBlob, RuntimeId, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
-    TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId, WorkspaceSnapshot,
+    PayloadBlob, RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage,
+    SessionSummary, SessionTitle, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown,
+    TurnId, WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -56,14 +57,14 @@ impl SqliteStore {
         {
             let parent_existed = parent.exists();
             std::fs::create_dir_all(parent)
-                .map_err(|err| CoreError::Storage(format!("failed to create data dir: {err}")))?;
+                .map_err(|err| CoreError::storage("failed to create data dir", err))?;
             if should_restrict_parent_dir(parent, parent_existed) {
                 restrict_dir_permissions(parent)?;
             }
         }
 
         let conn = Connection::open(path)
-            .map_err(|err| CoreError::Storage(format!("failed to open sqlite db: {err}")))?;
+            .map_err(|err| CoreError::storage("failed to open sqlite db", err))?;
         let store = Self::initialize(conn, Some(path.to_path_buf()), true)?;
         restrict_db_files(path)?;
         Ok(store)
@@ -71,9 +72,8 @@ impl SqliteStore {
 
     /// Opens an in-memory SQLite database for deterministic unit tests.
     pub fn open_in_memory() -> Result<Self, CoreError> {
-        let conn = Connection::open_in_memory().map_err(|err| {
-            CoreError::Storage(format!("failed to open in-memory sqlite db: {err}"))
-        })?;
+        let conn = Connection::open_in_memory()
+            .map_err(|err| CoreError::storage("failed to open in-memory sqlite db", err))?;
         Self::initialize(conn, None, false)
     }
 
@@ -810,24 +810,28 @@ impl SessionStore for SqliteStore {
         if let Some(strict) = &strict_query {
             collect_fts5_candidates(
                 &conn,
-                session_id,
-                strict,
-                max_id_bound,
-                candidate_cap,
-                max_session_event_id,
-                0.60,
+                &Fts5CandidateQuery {
+                    session_id,
+                    fts_match: strict,
+                    max_id_bound,
+                    candidate_cap,
+                    max_session_event_id,
+                    strict_bonus: 0.60,
+                },
                 &mut candidates,
             )?;
         }
 
         collect_fts5_candidates(
             &conn,
-            session_id,
-            &broad_query,
-            max_id_bound,
-            candidate_cap,
-            max_session_event_id,
-            0.0,
+            &Fts5CandidateQuery {
+                session_id,
+                fts_match: &broad_query,
+                max_id_bound,
+                candidate_cap,
+                max_session_event_id,
+                strict_bonus: 0.0,
+            },
             &mut candidates,
         )?;
 
@@ -1094,7 +1098,7 @@ impl SessionStore for SqliteStore {
         &self,
         session_id: &SessionId,
         handle: &NativeSessionHandle,
-        status: &str,
+        status: RuntimeSessionStatus,
         updated_at_ms: i64,
     ) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
@@ -1109,11 +1113,11 @@ impl SessionStore for SqliteStore {
                 session_id.as_str(),
                 handle.runtime_id.as_str(),
                 &handle.native_session_id,
-                status,
+                status.as_str(),
                 updated_at_ms
             ],
         )
-        .map_err(|err| CoreError::Storage(format!("failed to upsert runtime_session: {err}")))?;
+        .map_err(|err| CoreError::storage("failed to upsert runtime_session", err))?;
         Ok(())
     }
 
@@ -1143,7 +1147,7 @@ impl SessionStore for SqliteStore {
     fn list_runtime_sessions(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError> {
+    ) -> Result<Vec<(NativeSessionHandle, RuntimeSessionStatus)>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare_cached(
@@ -1152,26 +1156,31 @@ impl SessionStore for SqliteStore {
                  WHERE session_id = ?1
                  ORDER BY runtime_id ASC",
             )
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+            .map_err(|err| CoreError::storage("failed to prepare list_runtime_sessions", err))?;
         let mut rows = stmt
             .query(params![session_id.as_str()])
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+            .map_err(|err| CoreError::storage("failed to query list_runtime_sessions", err))?;
 
         let mut out = Vec::new();
         while let Some(row) = rows
             .next()
-            .map_err(|err| CoreError::Storage(err.to_string()))?
+            .map_err(|err| CoreError::storage("failed to read runtime_session row", err))?
         {
-            let rt: String = row.get(0).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let native_session_id: String =
-                row.get(1).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let status: String = row.get(2).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rt: String = row
+                .get(0)
+                .map_err(|e| CoreError::storage("failed to read runtime_id", e))?;
+            let native_session_id: String = row
+                .get(1)
+                .map_err(|e| CoreError::storage("failed to read native_session_id", e))?;
+            let status_raw: String = row
+                .get(2)
+                .map_err(|e| CoreError::storage("failed to read runtime_session status", e))?;
             out.push((
                 NativeSessionHandle {
                     runtime_id: RuntimeId::new(rt)?,
                     native_session_id,
                 },
-                status,
+                RuntimeSessionStatus::parse(&status_raw)?,
             ));
         }
         Ok(out)
@@ -1830,22 +1839,26 @@ fn parse_audit_row(row: &rusqlite::Row<'_>) -> Result<PermissionAuditRecord, Cor
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_fts5_candidates(
-    conn: &Connection,
-    session_id: &SessionId,
-    fts_match: &str,
+struct Fts5CandidateQuery<'a> {
+    session_id: &'a SessionId,
+    fts_match: &'a str,
     max_id_bound: Option<i64>,
     candidate_cap: i64,
     max_session_event_id: f64,
     strict_bonus: f64,
+}
+
+fn collect_fts5_candidates(
+    conn: &Connection,
+    query: &Fts5CandidateQuery<'_>,
     out: &mut std::collections::HashMap<u64, (SessionEvent, f64)>,
 ) -> Result<(), CoreError> {
     let scoped_fts_match = format!(
-        "session_id : \"{}\" AND content : ({fts_match})",
-        session_id.as_str().replace('"', "\"\"")
+        "session_id : \"{}\" AND content : ({})",
+        query.session_id.as_str().replace('"', "\"\""),
+        query.fts_match
     );
-    let sql = if max_id_bound.is_some() {
+    let sql = if query.max_id_bound.is_some() {
         "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
                 e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
                 bm25(session_events_fts, 1.0, 0.0) AS bm25_score
@@ -1872,34 +1885,35 @@ fn collect_fts5_candidates(
 
     let mut stmt = conn
         .prepare_cached(sql)
-        .map_err(|err| CoreError::Storage(err.to_string()))?;
+        .map_err(|err| CoreError::storage("failed to prepare fts5 query", err))?;
 
-    let mut rows = match max_id_bound {
+    let mut rows = match query.max_id_bound {
         Some(max_id) => stmt.query(params![
-            session_id.as_str(),
+            query.session_id.as_str(),
             scoped_fts_match,
             max_id,
-            candidate_cap
+            query.candidate_cap
         ]),
         None => stmt.query(params![
-            session_id.as_str(),
+            query.session_id.as_str(),
             scoped_fts_match,
-            candidate_cap
+            query.candidate_cap
         ]),
     }
-    .map_err(|err| CoreError::Storage(format!("fts5 query failed: {err}")))?;
+    .map_err(|err| CoreError::storage("fts5 query failed", err))?;
 
     while let Some(row) = rows
         .next()
-        .map_err(|err| CoreError::Storage(err.to_string()))?
+        .map_err(|err| CoreError::storage("failed to read fts5 row", err))?
     {
         let ev = map_event_row(row)?;
         let raw_bm25: f64 = row
             .get(10)
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+            .map_err(|err| CoreError::storage("failed to read bm25 score", err))?;
         // SQLite FTS5 bm25() returns negative scores where more negative = stronger relevance.
         let bm25_relevance = (-raw_bm25).max(0.0);
-        let recency_bonus = ((ev.event_id.0 as f64) / max_session_event_id).clamp(0.0, 1.0) * 0.45;
+        let recency_bonus =
+            ((ev.event_id.0 as f64) / query.max_session_event_id).clamp(0.0, 1.0) * 0.45;
         let criticality_bonus = match ev.criticality {
             Criticality::Critical => 0.35,
             Criticality::Compressible => 0.0,
@@ -1910,7 +1924,8 @@ fn collect_fts5_candidates(
             EventKind::ToolCall => 0.05,
             _ => 0.0,
         };
-        let score = bm25_relevance + strict_bonus + recency_bonus + criticality_bonus + kind_bonus;
+        let score =
+            bm25_relevance + query.strict_bonus + recency_bonus + criticality_bonus + kind_bonus;
 
         out.entry(ev.event_id.0)
             .and_modify(|(_, existing_score)| {

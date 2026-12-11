@@ -20,10 +20,10 @@ use kat0_nex0_core::error::CoreError;
 use crate::count_tokens;
 
 /// Hard sequence length limit of BERT/XLM-RoBERTa LLMLingua-2 classifiers.
-pub const MAX_MODEL_WINDOW_TOKENS: usize = 512;
+pub(crate) const MAX_MODEL_WINDOW_TOKENS: usize = 512;
 
 /// Maximum content tokens per chunk, reserving 2 slots for `[CLS]` and `[SEP]`.
-pub const MAX_CONTENT_TOKENS: usize = MAX_MODEL_WINDOW_TOKENS - 2;
+pub(crate) const MAX_CONTENT_TOKENS: usize = MAX_MODEL_WINDOW_TOKENS - 2;
 
 const SENTINEL_PREFIX: &str = "__NEX0_VERBATIM_";
 const SENTINEL_SUFFIX: &str = "__";
@@ -31,7 +31,7 @@ const SENTINEL_SUFFIX: &str = "__";
 /// Extracted verbatim spans replaced by unbreakable sentinel tokens during
 /// local token classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerbatimShield {
+pub(crate) struct VerbatimShield {
     sentinel_prefix: String,
     shielded_text: String,
     spans: Vec<String>,
@@ -62,6 +62,7 @@ impl VerbatimShield {
     }
 
     /// Number of verbatim spans protected in this text.
+    #[cfg(test)]
     #[must_use]
     pub fn span_count(&self) -> usize {
         self.spans.len()
@@ -89,7 +90,7 @@ impl VerbatimShield {
 
 /// Returns `true` when `token` is a verbatim shield sentinel that must never be dropped.
 #[must_use]
-pub fn is_verbatim_sentinel(token: &str) -> bool {
+pub(crate) fn is_verbatim_sentinel(token: &str) -> bool {
     let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
     trimmed.starts_with(SENTINEL_PREFIX) && trimmed.ends_with(SENTINEL_SUFFIX)
 }
@@ -221,7 +222,7 @@ fn shield_inline_code(input: &str, prefix: &str, spans: &mut Vec<String>) -> Str
 /// Deterministic chunker guaranteeing every emitted chunk fits within the
 /// 512-token BERT/XLM-RoBERTa window (`max_content_tokens <= 510`).
 #[derive(Debug, Clone, Copy)]
-pub struct Chunker512 {
+pub(crate) struct Chunker512 {
     max_content_tokens: usize,
 }
 
@@ -234,21 +235,6 @@ impl Default for Chunker512 {
 }
 
 impl Chunker512 {
-    /// Creates a chunker with a custom per-chunk token ceiling clamped to
-    /// `1..=MAX_CONTENT_TOKENS`.
-    #[must_use]
-    pub fn new(max_content_tokens: usize) -> Self {
-        Self {
-            max_content_tokens: max_content_tokens.clamp(1, MAX_CONTENT_TOKENS),
-        }
-    }
-
-    /// Returns the configured maximum content tokens per chunk (`<= 510`).
-    #[must_use]
-    pub const fn max_content_tokens(&self) -> usize {
-        self.max_content_tokens
-    }
-
     /// Splits `text` into ordered chunks, each strictly bounded by
     /// `self.max_content_tokens` BPE tokens (unless a single unbreakable token
     /// exceeds the limit, in which case it is emitted alone so sentinels are
