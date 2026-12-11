@@ -32,10 +32,10 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle,
-    PlanStep, PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
-    RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
-    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
+    BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModeOption, ModelDescriptor,
+    NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter,
+    RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest,
+    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -59,6 +59,8 @@ struct AppliedAcpSessionConfig {
     reasoning_effort: Option<String>,
     available_reasoning_values: Vec<String>,
     reasoning_option_absent: bool,
+    mode_id: Option<String>,
+    mode_option_absent: bool,
     verified_by_runtime: bool,
 }
 
@@ -70,7 +72,11 @@ struct AcpConfigSnapshot {
     reasoning_config_id: Option<String>,
     current_reasoning: Option<String>,
     reasoning_values: Vec<String>,
+    mode_config_id: Option<String>,
+    current_mode: Option<String>,
+    modes: Vec<ModeOption>,
     has_legacy_models: bool,
+    has_legacy_modes: bool,
 }
 
 #[derive(Debug)]
@@ -79,7 +85,9 @@ struct ActiveAcpState {
     capabilities: RuntimeCapabilities,
     model_config_id: Option<String>,
     reasoning_config_id: Option<String>,
+    mode_config_id: Option<String>,
     uses_legacy_set_model: bool,
+    uses_legacy_set_mode: bool,
     applied_configs: HashMap<String, AppliedAcpSessionConfig>,
 }
 
@@ -157,7 +165,9 @@ impl AntigravityAcpAdapter {
             capabilities,
             model_config_id: None,
             reasoning_config_id: None,
+            mode_config_id: None,
             uses_legacy_set_model: false,
+            uses_legacy_set_mode: false,
             applied_configs: HashMap::new(),
         })
     }
@@ -230,6 +240,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
 
             let (models, reasoning_config_id) =
                 parse_acp_session_models(&self.runtime_id, &raw_session);
+            let snapshot = parse_acp_config_snapshot(&raw_session);
+            let default_mode = resolve_default_mode(&snapshot.modes, snapshot.current_mode);
             let mut caps = active.capabilities;
             caps.reasoning_options = reasoning_config_id.is_some()
                 || models.iter().any(|m| !m.reasoning_options.is_empty());
@@ -239,8 +251,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 binary_version: version,
                 capabilities: caps,
                 models,
-                modes: Vec::new(),
-                default_mode: None,
+                modes: snapshot.modes,
+                default_mode,
                 discovered_at_ms: now_epoch_ms(),
             })
         })
@@ -290,8 +302,14 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             if snapshot.reasoning_config_id.is_some() {
                 active.reasoning_config_id = snapshot.reasoning_config_id.clone();
             }
+            if snapshot.mode_config_id.is_some() {
+                active.mode_config_id = snapshot.mode_config_id.clone();
+            }
             if !snapshot.has_config_options && snapshot.has_legacy_models {
                 active.uses_legacy_set_model = true;
+            }
+            if snapshot.mode_config_id.is_none() && snapshot.has_legacy_modes {
+                active.uses_legacy_set_mode = true;
             }
 
             let session_id = serde_json::from_value::<NewSessionResponse>(raw.clone())
@@ -305,16 +323,21 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         })
                 })?;
 
-            if let Some(initial_model) = snapshot.current_model {
+            if snapshot.current_model.is_some() || snapshot.current_mode.is_some() {
+                let verified_initial = snapshot.has_config_options;
                 active.applied_configs.insert(
                     session_id.clone(),
                     AppliedAcpSessionConfig {
-                        model_id: initial_model,
+                        model_id: snapshot.current_model.unwrap_or_default(),
                         reasoning_effort: snapshot.current_reasoning,
                         available_reasoning_values: snapshot.reasoning_values,
                         reasoning_option_absent: snapshot.has_config_options
                             && snapshot.reasoning_config_id.is_none(),
-                        verified_by_runtime: true,
+                        mode_id: snapshot.current_mode,
+                        mode_option_absent: snapshot.has_config_options
+                            && snapshot.mode_config_id.is_none()
+                            && !snapshot.has_legacy_modes,
+                        verified_by_runtime: verified_initial,
                     },
                 );
             }
@@ -325,6 +348,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                     &session_id,
                     &model_id,
                     reasoning_effort.as_deref(),
+                    None,
                 )
                 .await?;
             }
@@ -344,6 +368,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
         let native_session_id = native_session.native_session_id.clone();
         let model_id = config.model_id.to_owned();
         let reasoning_effort = config.reasoning_effort.map(str::to_owned);
+        let mode_id = config.mode_id.map(str::to_owned);
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
@@ -352,6 +377,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 &native_session_id,
                 &model_id,
                 reasoning_effort.as_deref(),
+                mode_id.as_deref(),
             )
             .await
         })
@@ -366,9 +392,11 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
 
-            // Defensively ensure the native ACP session has the requested model and
-            // compatible reasoning level applied before delivering `session/prompt`.
-            let confirmed_config = if !input.model_id.is_empty() || input.reasoning_effort.is_some()
+            // Defensively ensure the native ACP session has the requested model,
+            // compatible reasoning level, and native mode applied before `session/prompt`.
+            let confirmed_config = if !input.model_id.is_empty()
+                || input.reasoning_effort.is_some()
+                || input.mode_id.is_some()
             {
                 Some(
                     apply_acp_session_config(
@@ -376,6 +404,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                         &input.native_session.native_session_id,
                         &input.model_id,
                         input.reasoning_effort.as_deref(),
+                        input.mode_id.as_deref(),
                     )
                     .await?,
                 )
@@ -594,14 +623,18 @@ fn is_method_not_found_error(err: &CoreError) -> bool {
     }
 }
 
-/// Applies `model_id` first and then a compatible `reasoning_effort` to an open
-/// ACP native session, verifying the runtime's response instead of ignoring errors.
+/// Applies `model_id` first, then a compatible `reasoning_effort`, and finally
+/// `mode_id` to an open ACP native session, verifying the runtime's response
+/// instead of ignoring errors.
 ///
-/// Empirically verified against `agy acp 1.5.27`:
+/// Empirically verified against `agy acp 1.5.28`:
 /// - `session/set_config_option` (`configId: "model"`) echoes updated `configOptions`
 ///   including model-specific `thought_level.options` (for example `gemini-4-neon`
-///   supports `xhigh`, while `gemini-4-carbon` and `claude-opus-5-5` cap at `high`).
-/// - Unknown models fail explicitly with JSON-RPC `-32602`.
+///   supports `xhigh`, while `gemini-4-carbon` and `claude-opus-5-5` cap at `high`)
+///   and preserves the active `mode`.
+/// - `session/set_config_option` (`configId: "mode"`) echoes updated `configOptions`
+///   with confirmed `currentValue`; legacy ACP servers fall back to `session/set_mode`.
+/// - Unknown models or modes fail explicitly with JSON-RPC `-32602`.
 /// - Servers that do not advertise `configOptions` for model selection (or return
 ///   `-32601`) fall back explicitly to `session/set_model`.
 async fn apply_acp_session_config(
@@ -609,10 +642,11 @@ async fn apply_acp_session_config(
     native_session_id: &str,
     requested_model_id: &str,
     requested_reasoning: Option<&str>,
+    requested_mode: Option<&str>,
 ) -> Result<ConfirmedSessionConfig, CoreError> {
     let existing = active.applied_configs.get(native_session_id).cloned();
 
-    // Fast path: requested model and reasoning are already active on this native session.
+    // Fast path: requested model, reasoning, and mode are already active on this native session.
     if let Some(ref applied) = existing {
         let model_matches = requested_model_id.is_empty() || applied.model_id == requested_model_id;
         let reasoning_matches = match requested_reasoning {
@@ -629,11 +663,16 @@ async fn apply_acp_session_config(
             }
             Some(_) => false,
         };
-        if model_matches && reasoning_matches {
+        let mode_matches = match requested_mode {
+            None | Some("") => true,
+            Some(_) if applied.mode_option_absent => true,
+            Some(req) => applied.mode_id.as_deref() == Some(req),
+        };
+        if model_matches && reasoning_matches && mode_matches {
             return Ok(ConfirmedSessionConfig {
                 model_id: applied.model_id.clone(),
                 reasoning_effort: applied.reasoning_effort.clone(),
-                confirmed_mode_id: None,
+                confirmed_mode_id: applied.mode_id.clone(),
                 verified_by_runtime: applied.verified_by_runtime,
             });
         }
@@ -649,6 +688,8 @@ async fn apply_acp_session_config(
         .map(|a| a.available_reasoning_values.clone())
         .unwrap_or_default();
     let mut reasoning_option_absent = existing.as_ref().is_some_and(|a| a.reasoning_option_absent);
+    let mut effective_mode = existing.as_ref().and_then(|a| a.mode_id.clone());
+    let mut mode_option_absent = existing.as_ref().is_some_and(|a| a.mode_option_absent);
     let mut verified_by_runtime = existing.as_ref().is_some_and(|a| a.verified_by_runtime);
 
     // 1. Apply model change FIRST so the runtime updates model-specific thought_level options.
@@ -732,6 +773,15 @@ async fn apply_acp_session_config(
             effective_reasoning = snap.current_reasoning;
             available_reasoning = snap.reasoning_values;
             reasoning_option_absent = snap.reasoning_config_id.is_none();
+            if snap.mode_config_id.is_some() {
+                active.mode_config_id = snap.mode_config_id.clone();
+            }
+            if snap.current_mode.is_some() {
+                effective_mode = snap.current_mode;
+            }
+            mode_option_absent = snap.mode_config_id.is_none()
+                && !snap.has_legacy_modes
+                && !active.uses_legacy_set_mode;
         }
     } else if effective_model.is_empty() && !requested_model_id.is_empty() {
         effective_model = requested_model_id.to_owned();
@@ -795,8 +845,106 @@ async fn apply_acp_session_config(
                     available_reasoning = snap.reasoning_values;
                 }
                 reasoning_option_absent = snap.reasoning_config_id.is_none();
+                if snap.mode_config_id.is_some() {
+                    active.mode_config_id = snap.mode_config_id.clone();
+                }
+                if snap.current_mode.is_some() {
+                    effective_mode = snap.current_mode;
+                }
+                mode_option_absent = snap.mode_config_id.is_none()
+                    && !snap.has_legacy_modes
+                    && !active.uses_legacy_set_mode;
             } else {
                 effective_reasoning = Some(req_effort.to_owned());
+            }
+        }
+    }
+
+    // 3. Apply native mode THIRD (modern `session/set_config_option` with explicit
+    //    `session/set_mode` fallback on legacy ACP servers).
+    if let Some(req_mode) = requested_mode.filter(|m| !m.is_empty()) {
+        if mode_option_absent {
+            tracing::info!(
+                "ACP runtime exposes no mode option; omitting requested mode '{}'",
+                req_mode
+            );
+            effective_mode = None;
+        } else if effective_mode.as_deref() != Some(req_mode) {
+            let mode_resp = if active.uses_legacy_set_mode {
+                active
+                    .client
+                    .send_request(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": native_session_id,
+                            "modeId": req_mode,
+                        }),
+                        ACP_RPC_TIMEOUT,
+                        |_, _| {},
+                    )
+                    .await
+                    .map_err(classify_acp_session_error)?
+            } else {
+                let mode_cfg_id = active.mode_config_id.as_deref().unwrap_or("mode");
+                let set_mode = json!({
+                    "sessionId": native_session_id,
+                    "configId": mode_cfg_id,
+                    "value": req_mode,
+                });
+                match active
+                    .client
+                    .send_request(
+                        "session/set_config_option",
+                        set_mode,
+                        ACP_RPC_TIMEOUT,
+                        |_, _| {},
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) if is_method_not_found_error(&err) => {
+                        let fallback_resp = active
+                            .client
+                            .send_request(
+                                "session/set_mode",
+                                json!({
+                                    "sessionId": native_session_id,
+                                    "modeId": req_mode,
+                                }),
+                                ACP_RPC_TIMEOUT,
+                                |_, _| {},
+                            )
+                            .await
+                            .map_err(classify_acp_session_error)?;
+                        active.uses_legacy_set_mode = true;
+                        fallback_resp
+                    }
+                    Err(err) => return Err(classify_acp_session_error(err)),
+                }
+            };
+
+            let snap = parse_acp_config_snapshot(&mode_resp);
+            if snap.mode_config_id.is_some() {
+                active.mode_config_id = snap.mode_config_id.clone();
+            }
+            if let Some(actual_model) = snap.current_model
+                && !effective_model.is_empty()
+                && actual_model != effective_model
+            {
+                return Err(CoreError::Runtime(format!(
+                    "ACP runtime changed active model unexpectedly to '{actual_model}' while applying mode '{req_mode}'"
+                )));
+            }
+            if let Some(actual_mode) = snap.current_mode {
+                if actual_mode != req_mode {
+                    return Err(CoreError::Runtime(format!(
+                        "ACP runtime did not confirm mode switch to '{req_mode}'; active mode remains '{actual_mode}'"
+                    )));
+                }
+                effective_mode = Some(actual_mode);
+                verified_by_runtime = true;
+            } else {
+                effective_mode = Some(req_mode.to_owned());
             }
         }
     }
@@ -808,6 +956,8 @@ async fn apply_acp_session_config(
             reasoning_effort: effective_reasoning.clone(),
             available_reasoning_values: available_reasoning,
             reasoning_option_absent,
+            mode_id: effective_mode.clone(),
+            mode_option_absent,
             verified_by_runtime,
         },
     );
@@ -815,7 +965,7 @@ async fn apply_acp_session_config(
     Ok(ConfirmedSessionConfig {
         model_id: effective_model,
         reasoning_effort: effective_reasoning,
-        confirmed_mode_id: None,
+        confirmed_mode_id: effective_mode,
         verified_by_runtime,
     })
 }
@@ -825,6 +975,11 @@ fn parse_acp_config_snapshot(raw: &Value) -> AcpConfigSnapshot {
         has_legacy_models: raw
             .get("models")
             .and_then(|m| m.get("availableModels"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
+        has_legacy_modes: raw
+            .get("modes")
+            .and_then(|m| m.get("availableModes"))
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty()),
         ..AcpConfigSnapshot::default()
@@ -859,6 +1014,9 @@ fn parse_acp_config_snapshot(raw: &Value) -> AcpConfigSnapshot {
                 &mut snapshot.current_reasoning,
             );
             snapshot.reasoning_values = extracted.into_iter().map(|r| r.id).collect();
+        } else if is_mode_option(opt) {
+            snapshot.mode_config_id = Some(opt.id.0.to_string());
+            extract_modes_from_config_option(opt, &mut snapshot.modes, &mut snapshot.current_mode);
         }
     }
 
@@ -869,6 +1027,22 @@ fn parse_acp_config_snapshot(raw: &Value) -> AcpConfigSnapshot {
             .and_then(Value::as_str)
     {
         snapshot.current_model = Some(cur.to_owned());
+    }
+
+    if snapshot.modes.is_empty() && snapshot.has_legacy_modes {
+        let (legacy_modes, legacy_current) = extract_legacy_modes(raw);
+        snapshot.modes = legacy_modes;
+        if snapshot.current_mode.is_none() {
+            snapshot.current_mode = legacy_current;
+        }
+    } else if snapshot.current_mode.is_none()
+        && let Some(cur) = raw
+            .get("modes")
+            .and_then(|m| m.get("currentModeId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        snapshot.current_mode = Some(cur.to_owned());
     }
 
     snapshot
@@ -958,6 +1132,107 @@ fn is_reasoning_option(opt: &SessionConfigOption) -> bool {
     }
     let lower = opt.id.0.to_ascii_lowercase();
     lower.contains("reason") || lower.contains("thought") || lower.contains("effort")
+}
+
+fn is_mode_option(opt: &SessionConfigOption) -> bool {
+    matches!(opt.category, Some(SessionConfigOptionCategory::Mode))
+        || opt.id.0.eq_ignore_ascii_case("mode")
+}
+
+fn extract_modes_from_config_option(
+    opt: &SessionConfigOption,
+    out: &mut Vec<ModeOption>,
+    default_value: &mut Option<String>,
+) {
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return;
+    };
+    let current = select.current_value.0.to_string();
+    if !current.trim().is_empty() {
+        *default_value = Some(current);
+    }
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            for item in items {
+                let id = item.value.0.to_string();
+                if id.trim().is_empty() {
+                    continue;
+                }
+                out.push(ModeOption {
+                    id,
+                    label: item.name.clone(),
+                    description: item.description.clone(),
+                });
+            }
+        }
+        SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                for item in &group.options {
+                    let id = item.value.0.to_string();
+                    if id.trim().is_empty() {
+                        continue;
+                    }
+                    out.push(ModeOption {
+                        id,
+                        label: item.name.clone(),
+                        description: item.description.clone(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_legacy_modes(raw: &Value) -> (Vec<ModeOption>, Option<String>) {
+    let Some(modes_obj) = raw.get("modes") else {
+        return (Vec::new(), None);
+    };
+    let current = modes_obj
+        .get("currentModeId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let mut out = Vec::new();
+    if let Some(avail) = modes_obj.get("availableModes").and_then(Value::as_array) {
+        for item in avail {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let label = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            out.push(ModeOption {
+                id: id.to_owned(),
+                label,
+                description,
+            });
+        }
+    }
+    (out, current)
+}
+
+fn resolve_default_mode(modes: &[ModeOption], current_mode: Option<String>) -> Option<String> {
+    if modes.is_empty() {
+        return None;
+    }
+    if let Some(cur) = current_mode
+        && modes.iter().any(|m| m.id == cur)
+    {
+        return Some(cur);
+    }
+    modes.first().map(|m| m.id.clone())
 }
 
 fn extract_reasoning_from_config_option(
@@ -1519,5 +1794,126 @@ fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationK
             .clone()
             .unwrap_or_else(|| "unknown-tool".to_owned()),
         args: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_acp_config_snapshot_extracts_modes_from_config_options() {
+        // Sanitized Phase 0 Fixture A observed from `agy acp 1.5.28`.
+        let payload = json!({
+            "sessionId": "00000000-0000-4000-8000-000000000001",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "name": "Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [
+                        {
+                            "value": "default",
+                            "name": "Default",
+                            "description": "Ask before edits and commands, per your permission settings."
+                        },
+                        {
+                            "value": "accept-edits",
+                            "name": "Accept edits",
+                            "description": "Approve file edits in the workspace without asking."
+                        },
+                        {
+                            "value": "auto",
+                            "name": "Auto",
+                            "description": "Approve edits and safe commands; ask before irreversible actions."
+                        },
+                        {
+                            "value": "plan",
+                            "name": "Plan",
+                            "description": "Plan carefully before executing a task."
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let snap = parse_acp_config_snapshot(&payload);
+        assert!(snap.has_config_options);
+        assert_eq!(snap.mode_config_id.as_deref(), Some("mode"));
+        assert_eq!(snap.current_mode.as_deref(), Some("default"));
+        assert_eq!(snap.modes.len(), 4);
+        assert_eq!(snap.modes[0].id, "default");
+        assert_eq!(snap.modes[1].id, "accept-edits");
+        assert_eq!(snap.modes[1].label, "Accept edits");
+        assert_eq!(snap.modes[3].id, "plan");
+        assert_eq!(
+            resolve_default_mode(&snap.modes, snap.current_mode.clone()).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn parse_acp_config_snapshot_falls_back_to_legacy_modes_and_handles_absence() {
+        let legacy = json!({
+            "sessionId": "00000000-0000-4000-8000-000000000002",
+            "modes": {
+                "currentModeId": "plan",
+                "availableModes": [
+                    {
+                        "id": "default",
+                        "name": "Default",
+                        "description": "Standard mode."
+                    },
+                    {
+                        "id": "plan",
+                        "name": "Plan",
+                        "description": "Plan before acting."
+                    }
+                ]
+            }
+        });
+        let snap = parse_acp_config_snapshot(&legacy);
+        assert!(snap.has_legacy_modes);
+        assert_eq!(snap.mode_config_id, None);
+        assert_eq!(snap.current_mode.as_deref(), Some("plan"));
+        assert_eq!(snap.modes.len(), 2);
+        assert_eq!(
+            resolve_default_mode(&snap.modes, snap.current_mode).as_deref(),
+            Some("plan")
+        );
+
+        let no_modes = json!({
+            "sessionId": "00000000-0000-4000-8000-000000000003",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [{ "value": "gemini-4-neon", "name": "Gemini 4 Neon" }]
+                }
+            ]
+        });
+        let absent = parse_acp_config_snapshot(&no_modes);
+        assert!(!absent.has_legacy_modes);
+        assert!(absent.modes.is_empty());
+        assert_eq!(
+            resolve_default_mode(&absent.modes, absent.current_mode),
+            None
+        );
     }
 }
