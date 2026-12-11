@@ -255,7 +255,36 @@ fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
         CoreError::InvalidConfig(format!("failed to read '{}': {err}", path.display()))
     })?;
     let cfg = Nex0Config::from_toml_str(&raw)?;
+    if cfg.has_any_token_command() {
+        verify_config_not_group_or_world_writable(path)?;
+    }
     Ok((cfg, true))
+}
+
+#[cfg(unix)]
+fn verify_config_not_group_or_world_writable(path: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        CoreError::InvalidConfig(format!(
+            "failed to inspect permissions on config '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mode = meta.permissions().mode();
+    if (mode & 0o022) != 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "config '{}' defines token_command but is group/world-writable (mode {:04o}); restrict to 0600 or 0644",
+            path.display(),
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_config_not_group_or_world_writable(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
 }
 
 fn build_redactor_and_tracer(
@@ -1495,6 +1524,37 @@ mod tests {
         let paths = resolve_paths(&cli)?;
         assert!(paths.config_path.ends_with("kat0-nex0/kat0-nex0.toml"));
         assert!(paths.db_path.ends_with("kat0-nex0/kat0-nex0.db"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage1_load_config_rejects_world_writable_config_with_token_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new()?;
+        let cfg_path = dir.path().join("kat0-nex0.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+schema_version = 2
+[mcp.servers.hub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_command = ["pass", "show", "hub/token"]
+"#,
+        )?;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o666))?;
+        assert!(
+            load_config(&cfg_path).is_err(),
+            "group/world-writable config with token_command must be rejected"
+        );
+
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+        let (cfg, existed) = load_config(&cfg_path)?;
+        assert!(existed);
+        assert!(cfg.has_any_token_command());
         Ok(())
     }
 }

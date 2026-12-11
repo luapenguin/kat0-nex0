@@ -7,9 +7,21 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use kat0_nex0_core::permissions::filter_allowlisted_env;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
+
+/// Controls which parent environment variables a supervised child process may inherit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChildEnvPolicy<'a> {
+    /// Inherit desktop/auth environment needed by official native runtimes (`codex`, `agy`)
+    /// while unconditionally removing every configured `token_env` and inherited session token.
+    InheritExcluding(&'a [String]),
+    /// Clear the inherited environment (`env_clear`) and forward only the minimal safe
+    /// allowlist (minus any configured secret variable names) plus explicit `extra_env`.
+    AllowlistOnly { blocked: &'a [String] },
+}
 
 /// Default grace period between `SIGTERM` and `SIGKILL` escalation.
 pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -55,7 +67,8 @@ pub(crate) struct ManagedProcess {
 
 impl ManagedProcess {
     /// Spawns `program` with separated `args` (never via a shell) inside its
-    /// own Unix process group.
+    /// own Unix process group using `AllowlistOnly` env policy (test helper).
+    #[cfg(test)]
     pub(crate) fn spawn(
         program: &str,
         args: &[String],
@@ -63,28 +76,27 @@ impl ManagedProcess {
         stdout: Stdio,
         stderr: Stdio,
     ) -> Result<Self, std::io::Error> {
-        Self::spawn_in_dir(program, args, None, stdin, stdout, stderr)
+        Self::spawn_with_policy(
+            program,
+            args,
+            None,
+            ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+            &[],
+            stdin,
+            stdout,
+            stderr,
+        )
     }
 
-    /// Spawns `program` with separated `args` and optional working directory
-    /// inside its own Unix process group.
-    pub(crate) fn spawn_in_dir(
+    /// Spawns `program` with separated `args`, optional working directory, explicit
+    /// environment policy, and explicit extra environment variables inside its own
+    /// Unix process group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_policy(
         program: &str,
         args: &[String],
         current_dir: Option<&Path>,
-        stdin: Stdio,
-        stdout: Stdio,
-        stderr: Stdio,
-    ) -> Result<Self, std::io::Error> {
-        Self::spawn_with_env(program, args, current_dir, &[], stdin, stdout, stderr)
-    }
-
-    /// Spawns `program` with separated `args`, optional working directory, and
-    /// explicit extra environment variables inside its own Unix process group.
-    pub(crate) fn spawn_with_env(
-        program: &str,
-        args: &[String],
-        current_dir: Option<&Path>,
+        env_policy: ChildEnvPolicy<'_>,
         extra_env: &[(String, String)],
         stdin: Stdio,
         stdout: Stdio,
@@ -96,6 +108,23 @@ impl ManagedProcess {
             .stdout(stdout)
             .stderr(stderr)
             .kill_on_drop(true);
+
+        match env_policy {
+            ChildEnvPolicy::InheritExcluding(blocked) => {
+                for key in blocked {
+                    cmd.env_remove(key);
+                }
+                for (key, _) in std::env::vars() {
+                    if key.starts_with("KAT0_NEX0_MCP_SESSION_TOKEN") {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
+            ChildEnvPolicy::AllowlistOnly { blocked } => {
+                cmd.env_clear();
+                cmd.envs(filter_allowlisted_env(std::env::vars(), blocked));
+            }
+        }
 
         for (key, value) in extra_env {
             cmd.env(key, value);

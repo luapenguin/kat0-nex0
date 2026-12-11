@@ -27,7 +27,7 @@ use std::time::Duration;
 use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
 use tokio::task::JoinSet;
 
-use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -57,6 +57,7 @@ pub struct RuntimeProbeReport {
 pub(crate) async fn probe_runtime_with_timeout(
     name: String,
     cfg: AgentConfig,
+    blocked_env_vars: Vec<String>,
     timeout: Duration,
     grace: Duration,
 ) -> RuntimeProbeReport {
@@ -74,9 +75,12 @@ pub(crate) async fn probe_runtime_with_timeout(
     }
 
     let version_arg = vec!["--version".to_owned()];
-    let process = match ManagedProcess::spawn(
+    let process = match ManagedProcess::spawn_with_policy(
         &cfg.command,
         &version_arg,
+        None,
+        ChildEnvPolicy::InheritExcluding(&blocked_env_vars),
+        &[],
         Stdio::null(),
         Stdio::piped(),
         Stdio::piped(),
@@ -162,11 +166,13 @@ pub(crate) async fn probe_runtime_with_timeout(
 
 /// Probes all configured runtimes in parallel and returns reports sorted by name.
 pub async fn probe_configured_runtimes(config: &Nex0Config) -> Vec<RuntimeProbeReport> {
+    let blocked_env_vars = config.configured_secret_env_vars();
     let mut set = JoinSet::new();
     for (name, cfg) in &config.agents {
         set.spawn(probe_runtime_with_timeout(
             name.clone(),
             cfg.clone(),
+            blocked_env_vars.clone(),
             PROBE_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE,
         ));
@@ -198,6 +204,7 @@ mod tests {
         let report = probe_runtime_with_timeout(
             "missing".to_owned(),
             cfg,
+            Vec::new(),
             PROBE_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE,
         )
@@ -218,6 +225,7 @@ mod tests {
         let report = probe_runtime_with_timeout(
             "opencode".to_owned(),
             cfg,
+            Vec::new(),
             PROBE_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE,
         )

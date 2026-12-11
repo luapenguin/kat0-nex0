@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use kat0_nex0_core::config::McpServerConfig;
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::is_allowed_subprocess_env_key;
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::traits::CredentialProvider;
 use secrecy::{ExposeSecret, SecretString};
@@ -317,6 +318,22 @@ fn read_restricted_token_file(path: &Path) -> Result<SecretString, CoreError> {
     Ok(SecretString::from(trimmed.to_owned()))
 }
 
+fn is_allowed_token_command_env_key(key: &str) -> bool {
+    if key.starts_with("KAT0_NEX0_MCP_SESSION_TOKEN") {
+        return false;
+    }
+    is_allowed_subprocess_env_key(key)
+        || matches!(
+            key,
+            "GNUPGHOME"
+                | "GPG_TTY"
+                | "PASSWORD_STORE_DIR"
+                | "DBUS_SESSION_BUS_ADDRESS"
+                | "DISPLAY"
+                | "WAYLAND_DISPLAY"
+        )
+}
+
 async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
     let Some((program, args)) = argv.split_first() else {
         return Err(CoreError::Credential(
@@ -326,10 +343,14 @@ async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
 
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env_clear()
+        .envs(std::env::vars().filter(|(k, _)| is_allowed_token_command_env_key(k)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|err| {
         CoreError::Credential(format!("failed to spawn token_command '{program}': {err}"))
@@ -541,6 +562,29 @@ mod tests {
             redactor.redact("leak cmd-secret-token-42"),
             "leak [REDACTED]"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage1_token_command_strips_unallowlisted_parent_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(is_allowed_token_command_env_key("PATH"));
+        assert!(is_allowed_token_command_env_key("GNUPGHOME"));
+        assert!(!is_allowed_token_command_env_key("MCPHUB_TOKEN"));
+        assert!(!is_allowed_token_command_env_key("CARGO_PKG_NAME"));
+        assert!(!is_allowed_token_command_env_key(
+            "KAT0_NEX0_MCP_SESSION_TOKEN"
+        ));
+
+        let argv = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "if [ -n \"${CARGO_PKG_NAME:-}\" ]; then exit 99; fi; printf 'clean-token\\n'"
+                .to_owned(),
+        ];
+        let secret = run_token_command(&argv).await?;
+        assert_eq!(secret.expose_secret(), "clean-token");
         Ok(())
     }
 }

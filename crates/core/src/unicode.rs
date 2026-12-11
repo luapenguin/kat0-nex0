@@ -28,6 +28,8 @@ pub enum UnicodeAuditKind {
     BidiControl,
     /// Zero-width, soft-hyphen, variation selector, or tag character.
     InvisibleOrZeroWidth,
+    /// C0/C1 control, ANSI ESC (`0x1B`), DEL (`0x7F`), or Unicode line/paragraph separator (`U+2028`/`U+2029`).
+    ControlCharacter,
     /// Confusable cross-script mixing (e.g., Latin + Cyrillic or Latin + Greek)
     /// inside the same identifier/path segment.
     MixedScriptConfusable,
@@ -100,6 +102,7 @@ pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
     let mut findings = Vec::new();
     let mut bidi_points = Vec::new();
     let mut invisible_points = Vec::new();
+    let mut control_points = Vec::new();
 
     for ch in input.chars() {
         let cp = ch as u32;
@@ -107,6 +110,8 @@ pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
             push_unique(&mut bidi_points, cp);
         } else if is_invisible_or_zero_width(ch) {
             push_unique(&mut invisible_points, cp);
+        } else if is_disallowed_control_char(ch) {
+            push_unique(&mut control_points, cp);
         }
     }
 
@@ -125,6 +130,15 @@ pub fn audit_text_for_confusables(input: &str) -> UnicodeAuditReport {
             kind: UnicodeAuditKind::InvisibleOrZeroWidth,
             code_points: invisible_points,
             detail: "invisible or zero-width character detected".to_owned(),
+        });
+    }
+
+    if !control_points.is_empty() {
+        severity = UnicodeAuditSeverity::Denied;
+        findings.push(UnicodeAuditFinding {
+            kind: UnicodeAuditKind::ControlCharacter,
+            code_points: control_points,
+            detail: "disallowed control or line-separator character detected".to_owned(),
         });
     }
 
@@ -219,6 +233,28 @@ fn push_unique(target: &mut Vec<u32>, value: u32) {
     if !target.contains(&value) {
         target.push(value);
     }
+}
+
+/// Escapes control characters and Unicode line/paragraph separators for safe
+/// single-line rendering in approval prompt titles.
+#[must_use]
+pub fn escape_for_prompt_title(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_disallowed_control_char(ch) || is_bidi_control(ch) || is_invisible_or_zero_width(ch) {
+            out.push_str(&format!("\\u{{{:04X}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+const fn is_disallowed_control_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0000..=0x001F | 0x007F..=0x009F | 0x2028..=0x2029
+    )
 }
 
 const fn is_bidi_control(ch: char) -> bool {
@@ -347,5 +383,24 @@ mod tests {
             audit_segments_for_confusables(["curl", "https://xn--pple-43d.com", "file\u{202E}txt"]);
         assert!(report.is_denied());
         assert!(report.findings.len() >= 2);
+    }
+
+    #[test]
+    fn stage1_control_characters_and_line_separators_are_hard_denied_and_escaped() {
+        for ch in [
+            '\x1b', '\n', '\r', '\x7f', '\u{0085}', '\u{2028}', '\u{2029}',
+        ] {
+            let input = format!("safe{ch}hidden");
+            let report = audit_text_for_confusables(&input);
+            assert!(
+                report.is_denied(),
+                "expected control character U+{:04X} to be hard-denied",
+                ch as u32
+            );
+            assert_eq!(report.findings[0].kind, UnicodeAuditKind::ControlCharacter);
+            let escaped = escape_for_prompt_title(&input);
+            assert!(!escaped.contains(ch));
+            assert!(escaped.contains(&format!("\\u{{{:04X}}}", ch as u32)));
+        }
     }
 }

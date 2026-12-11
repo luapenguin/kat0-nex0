@@ -192,9 +192,9 @@ pub(crate) fn resolve_contained_workspace_path(
         Path::new(workspace_root.as_str()).join(input)
     };
 
-    // Resolve symlinks on the target or on its nearest existing ancestor so
-    // newly created files under a symlinked directory cannot escape the root.
-    let resolved = canonicalize_with_ancestor(&joined)?;
+    // Walk every component inside `workspace_root` using `symlink_metadata` so
+    // existing and dangling symlinks are unconditionally rejected before client delegation.
+    let resolved = resolve_no_symlinks_under_root(workspace_root, &joined)?;
     let resolved_str = resolved
         .to_str()
         .ok_or_else(|| CoreError::InvalidPath("resolved path is not valid UTF-8".to_owned()))?;
@@ -209,37 +209,51 @@ pub(crate) fn resolve_contained_workspace_path(
     Ok(resolved_str.to_owned())
 }
 
-fn canonicalize_with_ancestor(path: &Path) -> Result<PathBuf, CoreError> {
-    if path.exists() {
-        return std::fs::canonicalize(path).map_err(|err| {
-            CoreError::InvalidPath(format!(
-                "failed to canonicalize '{}': {err}",
-                path.display()
-            ))
-        });
-    }
-
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = path;
-    while !cursor.exists() {
-        let Some(name) = cursor.file_name() else {
-            return Ok(path.to_path_buf());
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return Ok(path.to_path_buf());
-        };
-        cursor = parent;
-    }
-
-    let mut base = std::fs::canonicalize(cursor).map_err(|err| {
-        CoreError::InvalidPath(format!(
-            "failed to canonicalize ancestor '{}': {err}",
-            cursor.display()
+fn resolve_no_symlinks_under_root(
+    workspace_root: &CanonicalWorkspaceRoot,
+    candidate: &Path,
+) -> Result<PathBuf, CoreError> {
+    let root_path = Path::new(workspace_root.as_str());
+    let rel = candidate.strip_prefix(root_path).map_err(|_| {
+        CoreError::PermissionDenied(format!(
+            "path '{}' is outside authorized workspace '{}'",
+            candidate.display(),
+            workspace_root.as_str()
         ))
     })?;
-    for segment in tail.into_iter().rev() {
-        base.push(segment);
+
+    let mut cur = root_path.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(CoreError::PermissionDenied(format!(
+                                "refusing delegated filesystem access through symlink '{}'",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(CoreError::InvalidPath(format!(
+                            "failed to inspect '{}': {err}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::PermissionDenied(format!(
+                    "path '{}' contains forbidden component",
+                    candidate.display()
+                )));
+            }
+        }
     }
-    Ok(base)
+
+    Ok(cur)
 }

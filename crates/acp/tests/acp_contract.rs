@@ -1375,6 +1375,14 @@ async fn external_workspace_edit_and_large_output_spilling_enter_handoff()
     cfg.limits.max_tool_output_bytes = 256;
 
     let store = AsyncSqliteStore::open_in_memory().await?;
+    let canon_repo = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(repo_dir.path())?
+            .to_str()
+            .ok_or("utf8")?,
+    )?;
+    store
+        .set_workspace_trust(canon_repo, TrustScope::Persistent, 1_000)
+        .await?;
     let registry = AgentRegistry::with_adapters(
         vec![
             Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,

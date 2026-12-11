@@ -27,7 +27,7 @@ use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities,
 use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp_server_names};
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, NativeSessionHandle, PlanStep, PlanStepPriority,
@@ -2907,6 +2907,20 @@ async fn capture_and_record_workspace_drift(
     model_id: Option<&str>,
     cwd: &CanonicalWorkspaceRoot,
 ) -> Result<Option<WorkspaceSnapshot>, JsonRpcError> {
+    // Never invoke `git` inside an untrusted repository (even hardened probes stay
+    // disabled until the user explicitly authorizes the workspace root).
+    let perm_mgr = state.permission_manager.read().await.clone();
+    let is_trusted = match perm_mgr {
+        Some(mgr) => matches!(
+            mgr.effective_trust(session_id, cwd).await.ok().flatten(),
+            Some(TrustScope::Session | TrustScope::Persistent)
+        ),
+        None => false,
+    };
+    if !is_trusted {
+        return Ok(None);
+    }
+
     let latest_snap =
         capture_workspace_snapshot(session_id.clone(), turn_id.clone(), cwd, now_epoch_ms()).await;
     let prev_snap = state

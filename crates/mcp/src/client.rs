@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{McpToolDescriptor, validate_local_http_url};
+use kat0_nex0_core::permissions::filter_allowlisted_env;
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use rmcp::model::{
@@ -298,7 +299,11 @@ impl StdioMcpClient {
     ) -> Result<&'a RunningService<RoleClient, ClientConfig>, CoreError> {
         if guard.is_none() {
             let mut cmd = Command::new(&self.command);
-            cmd.args(&self.args).envs(&self.env).kill_on_drop(true);
+            cmd.args(&self.args)
+                .env_clear()
+                .envs(filter_allowlisted_env(std::env::vars(), &[]))
+                .envs(&self.env)
+                .kill_on_drop(true);
             #[cfg(unix)]
             cmd.process_group(0);
 

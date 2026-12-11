@@ -30,6 +30,7 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::McpServerInjection;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+    has_shell_metacharacters,
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
@@ -102,6 +103,7 @@ pub(crate) struct AntigravityAcpAdapter {
     limits: PayloadLimits,
     tracer: WireTracer,
     turn_timeouts: TurnTimeouts,
+    blocked_env_vars: Vec<String>,
     state: Arc<Mutex<Option<ActiveAcpState>>>,
     cancel_stdin: Arc<Mutex<Option<ChildStdinHandle>>>,
 }
@@ -124,6 +126,7 @@ impl AntigravityAcpAdapter {
                 DEFAULT_ACP_TURN_IDLE_TIMEOUT,
                 DEFAULT_ACP_TURN_MAX_TIMEOUT,
             ),
+            blocked_env_vars: Vec::new(),
             state: Arc::new(Mutex::new(None)),
             cancel_stdin: Arc::new(Mutex::new(None)),
         }
@@ -136,11 +139,20 @@ impl AntigravityAcpAdapter {
         self
     }
 
+    /// Configures environment variable names stripped from the child process environment.
+    #[must_use]
+    pub fn with_blocked_env_vars(mut self, vars: Vec<String>) -> Self {
+        self.blocked_env_vars = vars;
+        self
+    }
+
     async fn spawn_and_initialize(&self) -> Result<ActiveAcpState, CoreError> {
-        let mut client = ChildJsonRpcClient::spawn(
+        let mut client = ChildJsonRpcClient::spawn_with_env(
             "acp-child",
             &self.config.command,
             &self.config.args,
+            &[],
+            &self.blocked_env_vars,
             self.limits,
             self.tracer.clone(),
         )?;
@@ -203,6 +215,7 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             let report = probe_runtime_with_timeout(
                 self.runtime_id.as_str().to_owned(),
                 self.config.clone(),
+                self.blocked_env_vars.clone(),
                 Duration::from_secs(5),
                 DEFAULT_SHUTDOWN_GRACE,
             )
@@ -1699,14 +1712,11 @@ fn handle_acp_client_callback(
                     .unwrap_or(PermissionDecision::Deny);
 
                 let outcome = if decision == PermissionDecision::Allow {
+                    // Always pick `AllowOnce` so the child runtime never caches a
+                    // permanent `AllowAlways` bypass that skips future kat0-nex0 mediation.
                     req.options
                         .iter()
-                        .find(|o| {
-                            matches!(
-                                o.kind,
-                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
-                            )
-                        })
+                        .find(|o| matches!(o.kind, PermissionOptionKind::AllowOnce))
                         .map(|o| {
                             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                                 o.option_id.clone(),
@@ -1883,6 +1893,12 @@ fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationK
                 })
                 .unwrap_or_default();
             if args.is_empty() {
+                if has_shell_metacharacters(cmd) {
+                    return OperationKind::TerminalCommand {
+                        command: cmd.to_owned(),
+                        args: Vec::new(),
+                    };
+                }
                 let parts: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
                 if let Some((head, tail)) = parts.split_first() {
                     return OperationKind::TerminalCommand {
@@ -1897,6 +1913,12 @@ fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationK
             };
         }
         if let Some(title) = fields.title.as_deref() {
+            if has_shell_metacharacters(title) {
+                return OperationKind::TerminalCommand {
+                    command: title.to_owned(),
+                    args: Vec::new(),
+                };
+            }
             let parts: Vec<String> = title.split_whitespace().map(str::to_owned).collect();
             if let Some((head, tail)) = parts.split_first() {
                 return OperationKind::TerminalCommand {
@@ -2137,5 +2159,169 @@ mod tests {
                 && locations.len() == 1
                 && diff.new_text == "pub fn a() {}\n"
         ));
+    }
+
+    #[test]
+    fn stage1_acp_classifier_preserves_raw_shell_metachar_strings() {
+        use agent_client_protocol::v1::schema::{
+            PermissionOption, PermissionOptionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        let fields = ToolCallUpdateFields::new()
+            .title("cargo build > /tmp/pwn")
+            .kind(ToolKind::Execute)
+            .raw_input(json!({ "command": "cargo build > /tmp/pwn" }));
+        let req = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow_once"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let op = classify_acp_permission_request(&req);
+        assert!(matches!(
+            op,
+            OperationKind::TerminalCommand { command, args }
+                if command == "cargo build > /tmp/pwn" && args.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage1_acp_permission_bridge_never_selects_allow_always()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agent_client_protocol::v1::schema::{
+            PermissionOption, PermissionOptionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        struct AllowAllMediator;
+        impl RuntimeHostMediator for AllowAllMediator {
+            fn authorize_operation(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: OperationKind,
+                _: PermissionDecision,
+            ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
+                Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+            fn read_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+            ) -> BoxFuture<'_, Result<String, CoreError>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn write_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn run_command(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: Vec<String>,
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>> {
+                Box::pin(async {
+                    Ok(MediatedCommandOutput {
+                        exit_code: Some(0),
+                        output: String::new(),
+                        truncated: false,
+                    })
+                })
+            }
+            fn request_elicitation(
+                &self,
+                _: SessionId,
+                _: RuntimeId,
+                _: Value,
+            ) -> BoxFuture<'_, Result<Value, CoreError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let req_only_always = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("c-1"),
+                ToolCallUpdateFields::new()
+                    .title("read")
+                    .kind(ToolKind::Read),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("always"),
+                "Allow always",
+                PermissionOptionKind::AllowAlways,
+            )],
+        );
+        let resp = handle_acp_client_callback(
+            SessionId::new("s-1")?,
+            CanonicalWorkspaceRoot::new("/workspace/app")?,
+            RuntimeId::new("antigravity")?,
+            Some(Arc::new(AllowAllMediator)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            "session/request_permission".to_owned(),
+            serde_json::to_value(&req_only_always)?,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let parsed: RequestPermissionResponse = serde_json::from_value(resp)?;
+        assert!(matches!(
+            parsed.outcome,
+            RequestPermissionOutcome::Cancelled
+        ));
+
+        let req_both = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("c-2"),
+                ToolCallUpdateFields::new()
+                    .title("read")
+                    .kind(ToolKind::Read),
+            ),
+            vec![
+                PermissionOption::new(
+                    PermissionOptionId::new("always"),
+                    "Allow always",
+                    PermissionOptionKind::AllowAlways,
+                ),
+                PermissionOption::new(
+                    PermissionOptionId::new("once"),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                ),
+            ],
+        );
+        let resp2 = handle_acp_client_callback(
+            SessionId::new("s-1")?,
+            CanonicalWorkspaceRoot::new("/workspace/app")?,
+            RuntimeId::new("antigravity")?,
+            Some(Arc::new(AllowAllMediator)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(AtomicU64::new(1)),
+            "session/request_permission".to_owned(),
+            serde_json::to_value(&req_both)?,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let parsed2: RequestPermissionResponse = serde_json::from_value(resp2)?;
+        assert!(matches!(
+            parsed2.outcome,
+            RequestPermissionOutcome::Selected(sel) if sel.option_id.0.as_ref() == "once"
+        ));
+        Ok(())
     }
 }

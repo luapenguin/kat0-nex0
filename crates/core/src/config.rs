@@ -6,13 +6,25 @@
 //! on typos or unexpected keys.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mcp::validate_local_http_url;
-use crate::permissions::PermissionDecision;
+use crate::permissions::{PermissionDecision, has_shell_metacharacters, is_shell_program};
 use crate::rules::PermissionRuleSet;
+
+/// Upper bound on configured parallel subagent concurrency (`orchestrator.max_parallel_agents`).
+const MAX_PARALLEL_AGENTS_CAP: usize = 64;
+/// Hard upper bound on `limits.max_message_bytes` (64 MiB).
+const MAX_MESSAGE_BYTES_CAP: usize = 64 * 1024 * 1024;
+/// Hard upper bound on `limits.max_tool_output_bytes` (16 MiB).
+const MAX_TOOL_OUTPUT_BYTES_CAP: usize = 16 * 1024 * 1024;
+/// Hard upper bound on `limits.max_trace_line_bytes` (1 MiB).
+const MAX_TRACE_LINE_BYTES_CAP: usize = 1024 * 1024;
+/// Hard upper bound on `limits.max_terminal_stream_bytes` (32 MiB).
+const MAX_TERMINAL_STREAM_BYTES_CAP: usize = 32 * 1024 * 1024;
 
 /// Minimum backward-compatible `kat0-nex0.toml` schema version.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
@@ -90,10 +102,12 @@ impl Nex0Config {
                 self.schema_version
             )));
         }
-        if self.orchestrator.max_parallel_agents == 0 {
-            return Err(CoreError::InvalidConfig(
-                "orchestrator.max_parallel_agents must be >= 1".to_owned(),
-            ));
+        if self.orchestrator.max_parallel_agents == 0
+            || self.orchestrator.max_parallel_agents > MAX_PARALLEL_AGENTS_CAP
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "orchestrator.max_parallel_agents must be in 1..={MAX_PARALLEL_AGENTS_CAP}"
+            )));
         }
         if self.orchestrator.turn_idle_timeout_secs == 0
             || self.orchestrator.turn_idle_timeout_secs > 3_600
@@ -203,6 +217,47 @@ impl Nex0Config {
         self.limits.validate()?;
         Ok(())
     }
+    /// Returns all unique environment variable names declared as `token_env`
+    /// across configured local MCP servers so subprocess spawners unconditionally
+    /// strip them from inherited child environments.
+    #[must_use]
+    pub fn configured_secret_env_vars(&self) -> Vec<String> {
+        let mut vars: Vec<String> = self
+            .mcp
+            .servers
+            .values()
+            .filter_map(|srv| srv.token_env.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        vars.sort();
+        vars.dedup();
+        vars
+    }
+
+    /// Returns `true` when any configured MCP server declares an external `token_command`.
+    #[must_use]
+    pub fn has_any_token_command(&self) -> bool {
+        self.mcp
+            .servers
+            .values()
+            .any(|srv| srv.token_command.is_some())
+    }
+}
+
+fn validate_mcp_server_name(server_name: &str) -> Result<(), CoreError> {
+    if server_name.is_empty()
+        || server_name.len() > 64
+        || !server_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "mcp.servers key '{server_name}' must be 1..=64 ASCII [A-Za-z0-9._-] characters"
+        )));
+    }
+    Ok(())
 }
 
 const fn default_schema_version() -> u32 {
@@ -600,6 +655,7 @@ impl McpServerConfig {
 
     /// Validates strictly local transport constraints and well-formed credential references.
     pub fn validate(&self, server_name: &str) -> Result<(), CoreError> {
+        validate_mcp_server_name(server_name)?;
         match self.transport.as_str() {
             "streamable-http" => {
                 let Some(url) = &self.url else {
@@ -645,12 +701,19 @@ impl McpServerConfig {
                 "mcp.servers.{server_name}.token_env must not be empty"
             )));
         }
-        if let Some(file_path) = &self.token_file
-            && file_path.trim().is_empty()
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "mcp.servers.{server_name}.token_file must not be empty"
-            )));
+        if let Some(file_path) = &self.token_file {
+            let trimmed = file_path.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name}.token_file must not be empty or contain NUL"
+                )));
+            }
+            let p = Path::new(trimmed);
+            if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name}.token_file '{file_path}' must be an absolute path without '..'"
+                )));
+            }
         }
         match (&self.keyring_service, &self.keyring_account) {
             (Some(service), Some(account)) => {
@@ -667,12 +730,30 @@ impl McpServerConfig {
             }
             (None, None) => {}
         }
-        if let Some(cmd) = &self.token_command
-            && cmd.first().is_none_or(|program| program.trim().is_empty())
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "mcp.servers.{server_name}.token_command must include a non-empty program name"
-            )));
+        if let Some(cmd) = &self.token_command {
+            let Some(program) = cmd.first().map(|s| s.trim()) else {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name}.token_command must include a non-empty program name"
+                )));
+            };
+            if program.is_empty()
+                || program.contains('\0')
+                || program.chars().any(char::is_whitespace)
+                || has_shell_metacharacters(program)
+                || is_shell_program(program)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp.servers.{server_name}.token_command program '{program}' must be a direct non-shell executable without whitespace or shell metacharacters"
+                )));
+            }
+            if program.contains('/') || program.contains('\\') {
+                let p = Path::new(program);
+                if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp.servers.{server_name}.token_command program '{program}' must be a bare PATH name or an absolute path without '..'"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1112,27 +1193,30 @@ impl Default for PayloadLimits {
 }
 
 impl PayloadLimits {
-    /// Validates that every configured quota is strictly positive.
+    /// Validates that every configured quota is strictly positive and within hard upper bounds.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.max_message_bytes == 0 {
-            return Err(CoreError::InvalidConfig(
-                "limits.max_message_bytes must be > 0".to_owned(),
-            ));
+        if self.max_message_bytes == 0 || self.max_message_bytes > MAX_MESSAGE_BYTES_CAP {
+            return Err(CoreError::InvalidConfig(format!(
+                "limits.max_message_bytes must be in 1..={MAX_MESSAGE_BYTES_CAP}"
+            )));
         }
-        if self.max_tool_output_bytes == 0 {
-            return Err(CoreError::InvalidConfig(
-                "limits.max_tool_output_bytes must be > 0".to_owned(),
-            ));
+        if self.max_tool_output_bytes == 0 || self.max_tool_output_bytes > MAX_TOOL_OUTPUT_BYTES_CAP
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "limits.max_tool_output_bytes must be in 1..={MAX_TOOL_OUTPUT_BYTES_CAP}"
+            )));
         }
-        if self.max_trace_line_bytes == 0 {
-            return Err(CoreError::InvalidConfig(
-                "limits.max_trace_line_bytes must be > 0".to_owned(),
-            ));
+        if self.max_trace_line_bytes == 0 || self.max_trace_line_bytes > MAX_TRACE_LINE_BYTES_CAP {
+            return Err(CoreError::InvalidConfig(format!(
+                "limits.max_trace_line_bytes must be in 1..={MAX_TRACE_LINE_BYTES_CAP}"
+            )));
         }
-        if self.max_terminal_stream_bytes == 0 {
-            return Err(CoreError::InvalidConfig(
-                "limits.max_terminal_stream_bytes must be > 0".to_owned(),
-            ));
+        if self.max_terminal_stream_bytes == 0
+            || self.max_terminal_stream_bytes > MAX_TERMINAL_STREAM_BYTES_CAP
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "limits.max_terminal_stream_bytes must be in 1..={MAX_TERMINAL_STREAM_BYTES_CAP}"
+            )));
         }
         Ok(())
     }
@@ -1530,5 +1614,57 @@ rogue_key = true
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn stage1_config_enforces_upper_bounds_server_names_and_credential_paths() {
+        let too_many_agents = r#"
+schema_version = 2
+[orchestrator]
+max_parallel_agents = 65
+"#;
+        assert!(Nex0Config::from_toml_str(too_many_agents).is_err());
+
+        let huge_msg = r#"
+schema_version = 2
+[limits]
+max_message_bytes = 999999999
+"#;
+        assert!(Nex0Config::from_toml_str(huge_msg).is_err());
+
+        let bad_server_name = r#"
+schema_version = 2
+[mcp.servers."bad/name"]
+transport = "stdio"
+command = "/usr/bin/true"
+"#;
+        assert!(Nex0Config::from_toml_str(bad_server_name).is_err());
+
+        let rel_token_file = r#"
+schema_version = 2
+[mcp.servers.hub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_file = "relative/hub.token"
+"#;
+        assert!(Nex0Config::from_toml_str(rel_token_file).is_err());
+
+        let rel_token_cmd = r#"
+schema_version = 2
+[mcp.servers.hub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_command = ["./evil-helper"]
+"#;
+        assert!(Nex0Config::from_toml_str(rel_token_cmd).is_err());
+
+        let shell_token_cmd = r#"
+schema_version = 2
+[mcp.servers.hub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_command = ["sh", "-c", "echo secret"]
+"#;
+        assert!(Nex0Config::from_toml_str(shell_token_cmd).is_err());
     }
 }

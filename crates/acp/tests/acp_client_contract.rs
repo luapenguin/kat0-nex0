@@ -5054,3 +5054,268 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
 
     Ok(())
 }
+
+/// Etapa 1 security regression contract test verifying:
+/// - S-H4: untrusted Git repositories skip `git status` snapshots entirely.
+/// - S-H6: `fs_backend = "client"` rejects dangling symlinks targeting outside the workspace.
+/// - S-M12: persisted `TrustScope::Denied` overrides active in-memory session trust.
+/// - S-M13: 3-level subagent tree (`A -> B -> C`) enforces full ancestor chain & fails closed.
+#[tokio::test]
+async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and_grandchild_subagent()
+-> TestResult<()> {
+    // 1. S-H4: Untrusted Git repo must never execute `git` at turn boundary.
+    let untrusted_tmp = TempDir::new()?;
+    let untrusted_repo = untrusted_tmp.path().join("untrusted-repo");
+    std::fs::create_dir_all(&untrusted_repo)?;
+    let pwn_marker = untrusted_tmp.path().join("untrusted-fsmonitor-pwn");
+    let git_available = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if git_available {
+        let st = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&untrusted_repo)
+            .status()?;
+        assert!(st.success());
+        let cfg_path = untrusted_repo.join(".git/config");
+        let mut raw_cfg = std::fs::read_to_string(&cfg_path)?;
+        raw_cfg.push_str(&format!(
+            "\n[core]\n\tfsmonitor = touch {}\n",
+            pwn_marker.display()
+        ));
+        std::fs::write(&cfg_path, raw_cfg)?;
+    }
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _ = client.initialize().await?;
+    let new_resp = client.session_new(&untrusted_repo, json!([])).await?;
+    let sid_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+    let pid = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "hello untrusted"}]
+            }),
+        )
+        .await?;
+    let (presp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(presp["result"]["stopReason"], "end_turn");
+    assert!(
+        store
+            .latest_workspace_snapshot(SessionId::new(&sid_str)?)
+            .await?
+            .is_none(),
+        "untrusted workspace must not record a git snapshot"
+    );
+    assert!(
+        !pwn_marker.exists(),
+        "untrusted workspace must never execute git fsmonitor"
+    );
+    client.close_and_join().await?;
+
+    // 2. S-H6: `fs_backend = "client"` rejects dangling symlink escaping workspace.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ws_tmp = TempDir::new()?;
+        let outside_tmp = TempDir::new()?;
+        let outside_target = outside_tmp.path().join("does-not-exist-yet.txt");
+        let dangling_link = ws_tmp.path().join("dangling.txt");
+        symlink(&outside_target, &dangling_link)?;
+
+        let ws_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(ws_tmp.path())?
+                .to_str()
+                .ok_or("utf8")?,
+        )?;
+        let write_seen = Arc::new(AtomicBool::new(false));
+        let write_seen_cb = Arc::clone(&write_seen);
+
+        let store2 = AsyncSqliteStore::open_in_memory().await?;
+        store2
+            .set_workspace_trust(ws_canon, TrustScope::Persistent, 1_000)
+            .await?;
+
+        let mut cfg2 = Nex0Config::default();
+        cfg2.permissions.fs_backend = FsBackend::Client;
+
+        let (_codex2, agy2) = build_multi_runtime_adapters()?;
+        agy2.set_mediated_fs_action(Some(MockFsAction::Write {
+            path: dangling_link.to_string_lossy().into_owned(),
+            content: "escaped!".to_owned(),
+        }));
+
+        let server2 = build_test_server(
+            cfg2,
+            store2,
+            vec![agy2 as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+        let mut client2 = FakeAcpClient::connect(server2, ClientProfile::FullV1)
+            .with_server_request_responder(Box::new(move |method, _params| {
+                if method == "fs/write_text_file" {
+                    write_seen_cb.store(true, Ordering::SeqCst);
+                }
+                Ok(json!({}))
+            }));
+        let _ = client2.initialize().await?;
+        let new2 = client2.session_new(ws_tmp.path(), json!([])).await?;
+        let sid2 = new2["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sid2")?
+            .to_owned();
+        let _ = client2.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        let p2 = client2
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": sid2,
+                    "prompt": [{"type": "text", "text": "try dangling write"}]
+                }),
+            )
+            .await?;
+        let (r2, _) = client2.read_until_response(p2, DEFAULT_IO_TIMEOUT).await?;
+        assert!(
+            r2.get("error").is_some(),
+            "dangling symlink write must fail closed with an error, got: {r2}"
+        );
+        assert!(
+            !write_seen.load(Ordering::SeqCst),
+            "client fs/write_text_file must never be invoked for a dangling symlink"
+        );
+        assert!(!outside_target.exists());
+        client2.close_and_join().await?;
+    }
+
+    // 3. S-M12 & S-M13: Persisted Denied overrides session trust, and 3-level subagent
+    //    tree (`A -> B -> C`) enforces full ancestor chain fail-closed.
+    let tree_tmp = TempDir::new()?;
+    let tree_canon = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(tree_tmp.path())?
+            .to_str()
+            .ok_or("utf8")?,
+    )?;
+    let store3 = AsyncSqliteStore::open_in_memory().await?;
+    store3
+        .set_workspace_trust(tree_canon.clone(), TrustScope::Persistent, 1_000)
+        .await?;
+
+    let mut cfg3 = Nex0Config::default();
+    cfg3.orchestrator.max_parallel_agents = 4;
+
+    let (codex3, _agy3) = build_multi_runtime_adapters()?;
+    codex3.set_trigger_permission_path(Some(format!("{}/README.md", tree_canon.as_str())));
+    codex3.set_trigger_permission_runtime_decision(PermissionDecision::Allow);
+
+    let server3 = build_test_server(
+        cfg3,
+        store3.clone(),
+        vec![Arc::clone(&codex3) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+    let mut client3 = FakeAcpClient::connect(server3, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(|method, _params| match method {
+            "session/request_permission" => Ok(json!({
+                "outcome": { "outcome": "selected", "optionId": "allow_session" }
+            })),
+            _ => Ok(json!({})),
+        }));
+    let _ = client3.initialize().await?;
+    let root_new = client3.session_new(tree_tmp.path(), json!([])).await?;
+    let root_sid = root_new["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing root_sid")?
+        .to_owned();
+    let _ = client3.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+    // Spawn child B under A, then grandchild C under B.
+    let spawn_b = client3
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({ "parentSessionId": root_sid, "title": "child B" }),
+        )
+        .await?;
+    let (resp_b, _) = client3
+        .read_until_response(spawn_b, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let sid_b = resp_b["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sid_b")?
+        .to_owned();
+
+    let spawn_c = client3
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({ "parentSessionId": sid_b, "title": "grandchild C" }),
+        )
+        .await?;
+    let (resp_c, _) = client3
+        .read_until_response(spawn_c, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let sid_c = resp_c["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sid_c")?
+        .to_owned();
+
+    // While trusted, grandchild C is authorized.
+    let pc1 = client3
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sid_c,
+                "prompt": [{"type": "text", "text": "write as grandchild"}]
+            }),
+        )
+        .await?;
+    let (rc1, _) = client3.read_until_response(pc1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(
+        rc1["result"]["stopReason"], "end_turn",
+        "trusted grandchild should succeed, got: {rc1}"
+    );
+
+    // S-M12 + S-M13: External persisted `TrustScope::Denied` in SQLite MUST immediately
+    // deny grandchild C even if intermediate session state existed.
+    store3
+        .set_workspace_trust(tree_canon, TrustScope::Denied, 2_000)
+        .await?;
+    let pc2 = client3
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sid_c,
+                "prompt": [{"type": "text", "text": "write after external deny"}]
+            }),
+        )
+        .await?;
+    let (rc2, _) = client3.read_until_response(pc2, DEFAULT_IO_TIMEOUT).await?;
+    assert!(
+        rc2.get("error").is_some(),
+        "persisted Denied must override session trust across full subagent ancestor chain, got: {rc2}"
+    );
+
+    client3.close_and_join().await?;
+    Ok(())
+}

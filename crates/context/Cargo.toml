@@ -13,10 +13,13 @@ serde_json.workspace = true
 sha2.workspace = true
 tiktoken-rs.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
 [features]
 # Enables the optional local auxiliary-process LLMLingua-2 reference backend
 # (requires an explicit local executable; never calls remote generative APIs).
-llmlingua-reference = []
+llmlingua-reference = ["dep:rustix"]
 
 [dev-dependencies]
 insta.workspace = true

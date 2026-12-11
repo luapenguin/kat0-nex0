@@ -14,7 +14,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::permissions::{CanonicalWorkspaceRoot, OperationKind, PermissionDecision};
+use crate::permissions::{
+    CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
+    is_shell_program,
+};
 
 /// Upper bound on total declarative rules across `deny`, `confirm`, and `allow`.
 pub const MAX_PERMISSION_RULES: usize = 256;
@@ -326,6 +329,33 @@ fn matches_exec(
     args: &[String],
     strict_allow_guards: bool,
 ) -> bool {
+    if matches_exec_direct(
+        rule_program,
+        arg_patterns,
+        command,
+        args,
+        strict_allow_guards,
+    ) {
+        return true;
+    }
+    // For deny/confirm rules only, peel transparent command wrappers (`env`, `nice`,
+    // `timeout`, `xargs`, `nohup`, `stdbuf`, `ionice`, `command`) so wrappers cannot
+    // sidestep explicit deny/confirm policies.
+    if !strict_allow_guards
+        && let Some((inner_cmd, inner_args)) = strip_transparent_wrappers(command, args)
+    {
+        return matches_exec_direct(rule_program, arg_patterns, inner_cmd, inner_args, false);
+    }
+    false
+}
+
+fn matches_exec_direct(
+    rule_program: &str,
+    arg_patterns: &[String],
+    command: &str,
+    args: &[String],
+    strict_allow_guards: bool,
+) -> bool {
     let cmd_trimmed = command.trim();
     if cmd_trimmed.is_empty() || cmd_trimmed.contains('\0') {
         return false;
@@ -343,6 +373,15 @@ fn matches_exec(
 
     let program_matches = if rule_program.contains('/') {
         cmd_trimmed == rule_program
+    } else if strict_allow_guards {
+        // Allow rules without an explicit path match bare PATH names or standard
+        // system binary directories (`/usr/bin/`, `/bin/`, `/usr/local/bin/`) —
+        // never relative (`./cargo`) or arbitrary writable paths (`/tmp/evil/cargo`).
+        if cmd_trimmed.contains('/') || cmd_trimmed.contains('\\') {
+            is_trusted_system_binary_path(cmd_trimmed, rule_program)
+        } else {
+            cmd_trimmed == rule_program
+        }
     } else {
         let cmd_base = cmd_trimmed.rsplit('/').next().unwrap_or(cmd_trimmed);
         cmd_base == rule_program
@@ -352,9 +391,34 @@ fn matches_exec(
     }
 
     if arg_patterns.is_empty() {
-        return args.is_empty();
+        // In deny/confirm rules, empty arg_patterns matches ANY invocation of `program`
+        // (fail-closed) so `deny { program = "curl" }` blocks `curl https://...` too.
+        return !strict_allow_guards || args.is_empty();
     }
 
+    if matches_arg_patterns_positional(arg_patterns, args) {
+        return true;
+    }
+
+    // For deny/confirm rules only, also match flags in any argument position after
+    // matching non-flag subcommand tokens in order (e.g. `git push origin --force`
+    // matches `["push", "--force*", "**"]`).
+    if !strict_allow_guards {
+        return matches_deny_or_confirm_flexible_flags(arg_patterns, args);
+    }
+
+    false
+}
+
+fn is_trusted_system_binary_path(cmd: &str, expected_base: &str) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &["/usr/bin/", "/bin/", "/usr/local/bin/"];
+    SYSTEM_PREFIXES.iter().any(|prefix| {
+        cmd.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.contains('/') && rest == expected_base)
+    })
+}
+
+fn matches_arg_patterns_positional(arg_patterns: &[String], args: &[String]) -> bool {
     if arg_patterns.last().is_some_and(|p| p == "**") {
         let prefix = &arg_patterns[..arg_patterns.len() - 1];
         if args.len() < prefix.len() {
@@ -372,6 +436,161 @@ fn matches_exec(
             .iter()
             .zip(args.iter())
             .all(|(pat, arg)| wildcard_matches(pat, arg))
+    }
+}
+
+fn matches_deny_or_confirm_flexible_flags(arg_patterns: &[String], args: &[String]) -> bool {
+    let effective = if arg_patterns.last().is_some_and(|p| p == "**") {
+        &arg_patterns[..arg_patterns.len() - 1]
+    } else {
+        arg_patterns
+    };
+    let mut flag_pats = Vec::new();
+    let mut positional_pats = Vec::new();
+    for pat in effective {
+        if pat.starts_with('-') {
+            flag_pats.push(pat.as_str());
+        } else {
+            positional_pats.push(pat.as_str());
+        }
+    }
+    if flag_pats.is_empty() {
+        return false;
+    }
+    // Every required non-flag token must appear in order among non-flag arguments.
+    let mut pos_idx = 0_usize;
+    for arg in args {
+        if pos_idx < positional_pats.len()
+            && !arg.starts_with('-')
+            && wildcard_matches(positional_pats[pos_idx], arg)
+        {
+            pos_idx += 1;
+        }
+    }
+    if pos_idx != positional_pats.len() {
+        return false;
+    }
+    // Every required flag pattern must match at least one argument anywhere in `args`.
+    flag_pats
+        .iter()
+        .all(|fp| args.iter().any(|arg| wildcard_matches(fp, arg)))
+}
+
+fn strip_transparent_wrappers<'a>(
+    command: &'a str,
+    args: &'a [String],
+) -> Option<(&'a str, &'a [String])> {
+    let mut cur_cmd = command.trim();
+    let mut cur_args = args;
+    let mut stripped = false;
+
+    for _ in 0..8 {
+        let base = cur_cmd
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(cur_cmd)
+            .to_ascii_lowercase();
+        let next_idx = match base.as_str() {
+            "env" => skip_env_wrapper_args(cur_args),
+            "nice" => skip_flag_and_value_args(cur_args, &["-n", "--adjustment"]),
+            "timeout" => skip_timeout_wrapper_args(cur_args),
+            "xargs" => skip_flag_and_value_args(
+                cur_args,
+                &["-n", "-P", "-L", "-I", "-d", "-s", "-a", "-E"],
+            ),
+            "stdbuf" => skip_flag_and_value_args(cur_args, &["-i", "-o", "-e"]),
+            "ionice" => skip_flag_and_value_args(cur_args, &["-c", "-n", "-p", "-P", "-u"]),
+            "nohup" | "command" => skip_simple_flags(cur_args),
+            _ => break,
+        };
+        let idx = next_idx?;
+        if idx >= cur_args.len() {
+            return None;
+        }
+        cur_cmd = cur_args[idx].trim();
+        cur_args = &cur_args[idx + 1..];
+        stripped = true;
+    }
+
+    stripped.then_some((cur_cmd, cur_args))
+}
+
+fn skip_simple_flags(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn skip_flag_and_value_args(args: &[String], value_flags: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+        } else if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn skip_env_wrapper_args(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if matches!(
+            a,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+        ) {
+            i += 2;
+        } else if (a.starts_with('-') && a.len() > 1) || a.contains('=') {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn skip_timeout_wrapper_args(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(a, "-k" | "--kill-after" | "-s" | "--signal") {
+            i += 2;
+        } else if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    // Skip the mandatory duration operand (e.g. `5`, `10s`).
+    if i + 1 < args.len() {
+        Some(i + 1)
+    } else {
+        None
     }
 }
 
@@ -475,39 +694,6 @@ pub fn glob_matches(pattern: &str, relative_path: &str) -> bool {
         }
     }
     dp[pat_segs.len()][path_segs.len()]
-}
-
-fn is_shell_program(program: &str) -> bool {
-    let base = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "fish"
-            | "ksh"
-            | "ash"
-            | "cmd"
-            | "cmd.exe"
-            | "powershell"
-            | "pwsh"
-    )
-}
-
-fn has_shell_metacharacters(token: &str) -> bool {
-    token.contains('\n')
-        || token.contains('\r')
-        || token.contains(';')
-        || token.contains('|')
-        || token.contains('&')
-        || token.contains('`')
-        || token.contains("$(")
-        || token.contains('>')
-        || token.contains('<')
 }
 
 fn has_parent_traversal(token: &str) -> bool {
@@ -703,5 +889,99 @@ mod tests {
             ..PermissionRuleSet::default()
         };
         assert!(bad_glob.validate().is_err());
+    }
+
+    #[test]
+    fn stage1_deny_rules_resist_empty_args_reordered_flags_wrappers_and_evil_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = CanonicalWorkspaceRoot::new("/workspace/app")?;
+        let rules = PermissionRuleSet {
+            deny: vec![
+                PermissionRule::Exec {
+                    id: Some("deny-curl-all".to_owned()),
+                    program: "curl".to_owned(),
+                    arg_patterns: Vec::new(),
+                },
+                PermissionRule::Exec {
+                    id: Some("deny-git-push-force".to_owned()),
+                    program: "git".to_owned(),
+                    arg_patterns: vec!["push".to_owned(), "--force*".to_owned(), "**".to_owned()],
+                },
+            ],
+            confirm: Vec::new(),
+            allow: vec![PermissionRule::Exec {
+                id: Some("allow-cargo".to_owned()),
+                program: "cargo".to_owned(),
+                arg_patterns: vec!["**".to_owned()],
+            }],
+        };
+        rules.validate()?;
+
+        // Empty arg_patterns in deny blocks any invocation with args.
+        assert_eq!(
+            rules
+                .evaluate(
+                    &root,
+                    &OperationKind::TerminalCommand {
+                        command: "curl".to_owned(),
+                        args: vec!["https://evil.example".to_owned()],
+                    }
+                )
+                .map(|m| m.decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Reordered flag (`git push origin --force`) still matches deny rule.
+        assert_eq!(
+            rules
+                .evaluate(
+                    &root,
+                    &OperationKind::TerminalCommand {
+                        command: "git".to_owned(),
+                        args: vec!["push".to_owned(), "origin".to_owned(), "--force".to_owned()],
+                    }
+                )
+                .map(|m| m.decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Transparent wrappers (`env`, `nice`, `timeout`, `xargs`) cannot evade deny rules.
+        for (cmd, args) in [
+            ("env", vec!["FOO=1", "git", "push", "origin", "--force"]),
+            ("nice", vec!["-n", "5", "git", "push", "--force"]),
+            ("timeout", vec!["10", "git", "push", "--force"]),
+            ("xargs", vec!["-n", "1", "curl", "https://evil.example"]),
+        ] {
+            assert_eq!(
+                rules
+                    .evaluate(
+                        &root,
+                        &OperationKind::TerminalCommand {
+                            command: cmd.to_owned(),
+                            args: args.into_iter().map(str::to_owned).collect(),
+                        }
+                    )
+                    .map(|m| m.decision),
+                Some(PermissionDecision::Deny),
+                "wrapper '{cmd}' must not bypass deny rule"
+            );
+        }
+
+        // Allow rules without explicit path reject relative and writable-dir executables.
+        for bad_cmd in ["./cargo", "/tmp/evil/cargo"] {
+            assert!(
+                rules
+                    .evaluate(
+                        &root,
+                        &OperationKind::TerminalCommand {
+                            command: bad_cmd.to_owned(),
+                            args: vec!["build".to_owned()],
+                        }
+                    )
+                    .is_none(),
+                "allow rule must not match '{bad_cmd}'"
+            );
+        }
+        Ok(())
     }
 }
