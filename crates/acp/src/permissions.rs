@@ -145,6 +145,13 @@ impl WorkspacePermissionManager {
         NativeSandboxPolicy::from_config(&self.permissions_cfg, trusted)
     }
 
+    /// Clears ephemeral session-scoped trust entries for a closed session without
+    /// altering persisted workspace trusts or other active sessions.
+    pub(crate) async fn clear_session_trust(&self, session_id: &SessionId) {
+        let mut guard = self.session_trusts.write().await;
+        guard.retain(|(sid, _), _| sid != session_id);
+    }
+
     /// Hot-revokes both in-memory session trust and persisted SQLite trust for `root`.
     pub async fn revoke_workspace_hot(
         &self,
@@ -446,14 +453,23 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 }
             }
 
-            // Hard denials (sudo, personal credentials, explicitly denied workspace) are never escalated.
+            // Hard denials (sudo, personal credentials, `.git` writes, AF_UNIX, deny rules, denied workspace) are never escalated.
             if eval.decision == PermissionDecision::Deny {
+                let audit_action = match &eval.matched_rule {
+                    Some(rule) => format!(
+                        "{}:{}:rule={}",
+                        runtime_id.as_str(),
+                        eval.category.as_str(),
+                        rule.rule_id
+                    ),
+                    None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
+                };
                 let _ = self
                     .store
                     .record_permission_audit(PermissionAuditRecord {
                         audit_id: None,
                         workspace_root,
-                        action: format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
+                        action: audit_action,
                         scope: PermissionDecision::Deny.as_str().to_owned(),
                         recorded_at_ms: now_epoch_ms(),
                     })
@@ -498,12 +514,21 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 }
             };
 
+            let audit_action = match &eval.matched_rule {
+                Some(rule) => format!(
+                    "{}:{}:rule={}",
+                    runtime_id.as_str(),
+                    eval.category.as_str(),
+                    rule.rule_id
+                ),
+                None => format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
+            };
             let _ = self
                 .store
                 .record_permission_audit(PermissionAuditRecord {
                     audit_id: None,
                     workspace_root,
-                    action: format!("{}:{}", runtime_id.as_str(), eval.category.as_str()),
+                    action: audit_action,
                     scope: final_decision.as_str().to_owned(),
                     recorded_at_ms: now_epoch_ms(),
                 })

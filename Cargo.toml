@@ -17,7 +17,7 @@ kat0-nex0-context = { version = "0.1.0", path = "crates/context" }
 kat0-nex0-mcp = { version = "0.1.0", path = "crates/mcp" }
 kat0-nex0-runtimes = { version = "0.1.0", path = "crates/runtimes" }
 
-agent-client-protocol = "5.7.0"
+agent-client-protocol = "5.8.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 blake3 = "1.8.9"
 cap-std = "4.0.3"

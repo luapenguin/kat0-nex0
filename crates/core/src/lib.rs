@@ -15,6 +15,7 @@ pub mod error;
 pub mod mcp;
 pub mod permissions;
 pub mod redaction;
+pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod traits;

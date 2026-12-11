@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::PermissionsConfig;
 use crate::error::CoreError;
+use crate::rules::RuleMatch;
 
 /// Scope of explicit user trust granted to a canonical workspace root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +179,39 @@ pub struct LinkedGitWorktree {
     pub gitdir_readonly: CanonicalWorkspaceRoot,
 }
 
+/// Returns `true` when `command` and `args` attempt to open, bind, or connect
+/// to an arbitrary Unix domain socket (`AF_UNIX`), such as `curl --unix-socket`,
+/// `nc -U`, or `socat UNIX-CONNECT:...`.
+#[must_use]
+pub fn targets_arbitrary_unix_socket(base_cmd: &str, args: &[String]) -> bool {
+    let cmd = base_cmd.to_ascii_lowercase();
+    if matches!(cmd.as_str(), "curl") {
+        return args.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower == "--unix-socket"
+                || lower.starts_with("--unix-socket=")
+                || lower == "--abstract-unix-socket"
+                || lower.starts_with("--abstract-unix-socket=")
+        });
+    }
+    if matches!(cmd.as_str(), "nc" | "ncat" | "netcat" | "openbsd-nc") {
+        return args.iter().any(|arg| arg == "-U" || arg == "--unixsock");
+    }
+    if cmd == "socat" {
+        return args.iter().any(|arg| {
+            let upper = arg.to_ascii_uppercase();
+            upper.contains("UNIX-CONNECT:")
+                || upper.contains("UNIX-LISTEN:")
+                || upper.contains("UNIX-CLIENT:")
+                || upper.contains("UNIX-SENDTO:")
+                || upper.contains("UNIX-RECV")
+                || upper.contains("ABSTRACT-CONNECT:")
+                || upper.contains("ABSTRACT-LISTEN:")
+        });
+    }
+    false
+}
+
 /// Returns `true` when `path` targets a `.git` metadata directory or any file
 /// inside it (such as `.git/hooks/pre-commit`, `.git/config`, or `.git` worktree
 /// pointer files).
@@ -283,6 +317,8 @@ pub enum OperationCategory {
     FilesystemOutsideWorkspace,
     /// Write targeting protected `.git` metadata (`hooks`, `config`, `refs`, worktree `.git`).
     GitMetadataWrite,
+    /// Attempt to open, bind, or connect to an arbitrary Unix domain socket (`AF_UNIX`).
+    UnixSocketAccess,
     /// Access to personal credentials (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, etc.).
     PersonalCredentialAccess,
     /// Build command inside the authorized workspace sandbox.
@@ -316,6 +352,7 @@ impl OperationCategory {
             Self::FilesystemWriteInsideWorkspace => "fs_write_workspace",
             Self::FilesystemOutsideWorkspace => "fs_outside_workspace",
             Self::GitMetadataWrite => "git_metadata_write",
+            Self::UnixSocketAccess => "unix_socket_access",
             Self::PersonalCredentialAccess => "personal_credential_access",
             Self::TerminalBuild => "terminal_build",
             Self::TerminalTest => "terminal_test",
@@ -341,6 +378,8 @@ pub struct PolicyEvaluation {
     pub decision: PermissionDecision,
     /// Human-readable rationale safe to display in UI and audit logs.
     pub reason: String,
+    /// Winning declarative `[permissions.rules]` match, if any (recorded in `permission_audit`).
+    pub matched_rule: Option<RuleMatch>,
 }
 
 /// Pure, deterministic policy evaluator for the Workspace Permission Manager.
@@ -402,17 +441,20 @@ impl WorkspacePolicyEvaluator {
             }
         };
 
-        // Unconditional hard blocks: personal credentials, privilege escalation, and `.git` writes.
+        // Unconditional hard blocks: personal credentials, privilege escalation,
+        // `.git` metadata writes, and arbitrary Unix socket access (`AF_UNIX`).
         if matches!(
             category,
             OperationCategory::PersonalCredentialAccess
                 | OperationCategory::TerminalSudo
                 | OperationCategory::GitMetadataWrite
+                | OperationCategory::UnixSocketAccess
         ) {
             return PolicyEvaluation {
                 category,
                 decision: PermissionDecision::Deny,
                 reason,
+                matched_rule: None,
             };
         }
 
@@ -423,7 +465,32 @@ impl WorkspacePolicyEvaluator {
             None => PermissionDecision::Ask,
         };
 
-        let effective = base_decision
+        // Evaluate immutable declarative `[permissions.rules]` (`deny > confirm > allow`).
+        let matched_rule = self.config.rules.evaluate(workspace_root, operation);
+        let (rule_adjusted_base, rule_note) = match &matched_rule {
+            Some(m) if m.decision == PermissionDecision::Deny => {
+                return PolicyEvaluation {
+                    category,
+                    decision: PermissionDecision::Deny,
+                    reason: format!("denied by rule '{}' ({})", m.rule_id, m.pattern),
+                    matched_rule,
+                };
+            }
+            Some(m) if m.decision == PermissionDecision::Ask => (
+                base_decision.intersect(PermissionDecision::Ask),
+                Some(format!(
+                    "confirm required by rule '{}' ({})",
+                    m.rule_id, m.pattern
+                )),
+            ),
+            Some(m) => (
+                PermissionDecision::Allow,
+                Some(format!("allowed by rule '{}' ({})", m.rule_id, m.pattern)),
+            ),
+            None => (base_decision, None),
+        };
+
+        let effective = rule_adjusted_base
             .intersect(trust_gate)
             .intersect(runtime_decision);
 
@@ -432,6 +499,15 @@ impl WorkspacePolicyEvaluator {
                 "workspace '{}' is explicitly denied",
                 workspace_root.as_str()
             )
+        } else if let Some(note) = rule_note {
+            if trust.is_none() && effective == PermissionDecision::Ask {
+                format!(
+                    "workspace '{}' is not yet trusted ({note})",
+                    workspace_root.as_str()
+                )
+            } else {
+                note
+            }
         } else if trust.is_none() && effective == PermissionDecision::Ask {
             format!(
                 "workspace '{}' is not yet trusted ({reason})",
@@ -445,6 +521,7 @@ impl WorkspacePolicyEvaluator {
             category,
             decision: effective,
             reason: final_reason,
+            matched_rule,
         }
     }
 
@@ -559,6 +636,17 @@ impl WorkspacePolicyEvaluator {
                 OperationCategory::PersonalCredentialAccess,
                 PermissionDecision::Deny,
                 format!("command '{base_cmd}' targets protected personal credential paths"),
+            );
+        }
+
+        // 2b. Arbitrary Unix domain socket (`AF_UNIX`) tools/flags are denied by default.
+        if targets_arbitrary_unix_socket(base_cmd, args) {
+            return (
+                OperationCategory::UnixSocketAccess,
+                PermissionDecision::Deny,
+                format!(
+                    "command '{base_cmd}' attempts arbitrary Unix domain socket (AF_UNIX) access"
+                ),
             );
         }
 

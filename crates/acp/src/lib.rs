@@ -19,6 +19,8 @@ mod permissions;
 mod server;
 mod session_lifecycle;
 mod terminal_stream;
+#[cfg(feature = "acp-unstable-v2")]
+mod unstable_v2;
 mod updates;
 
 pub use server::AcpServer;

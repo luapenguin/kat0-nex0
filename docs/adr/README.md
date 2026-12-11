@@ -10,3 +10,4 @@ Registro vivo de decisiones arquitectónicas relevantes del proyecto.
 | [ADR-0004](0004-workspace-permission-manager-y-cap-std.md) | Workspace Permission Manager, contención por descriptor (`cap-std`) y mediador bidireccional | Aceptada |
 | [ADR-0005](0005-context-optimization-y-evaluacion-llmlingua2.md) | Context Optimization Engine, telemetría desagregada y evaluación local de LLMLingua-2 (Go/No-Go #5) | Aceptada |
 | [ADR-0006](0006-esquema-final-nex0-toml-v010.md) | Esquema final de `kat0-nex0.toml` para MVP `v0.1.0` | Aceptada |
+| [ADR-0007](0007-declarative-permission-rules-and-config-v2.md) | Reglas declarativas `[permissions.rules]`, evolución retrocompatible de `kat0-nex0.toml` (`schema_version = 2`) y aislamiento `acp-unstable-v2` | Aceptada |

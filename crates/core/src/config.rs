@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::mcp::validate_local_http_url;
 use crate::permissions::PermissionDecision;
+use crate::rules::PermissionRuleSet;
 
-/// Supported `kat0-nex0.toml` schema version.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Minimum backward-compatible `kat0-nex0.toml` schema version.
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Latest supported `kat0-nex0.toml` schema version (ADR-0007).
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
 /// Root configuration loaded from `~/.config/kat0-nex0/kat0-nex0.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,9 +83,10 @@ impl Nex0Config {
 
     /// Validates cross-field invariants on a parsed configuration.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.schema_version != SUPPORTED_SCHEMA_VERSION {
+        if !(MIN_SUPPORTED_SCHEMA_VERSION..=SUPPORTED_SCHEMA_VERSION).contains(&self.schema_version)
+        {
             return Err(CoreError::InvalidConfig(format!(
-                "unsupported schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
+                "unsupported schema_version {} (supported: {MIN_SUPPORTED_SCHEMA_VERSION}..={SUPPORTED_SCHEMA_VERSION})",
                 self.schema_version
             )));
         }
@@ -195,6 +199,7 @@ impl Nex0Config {
         for (name, server) in &self.mcp.servers {
             server.validate(name)?;
         }
+        self.permissions.rules.validate()?;
         self.limits.validate()?;
         Ok(())
     }
@@ -882,6 +887,9 @@ pub struct PermissionsConfig {
     /// MCP tool authorization rules.
     #[serde(default)]
     pub mcp: McpPermissions,
+    /// Declarative, immutable permission rules (`deny > confirm > allow`, ADR-0007).
+    #[serde(default)]
+    pub rules: PermissionRuleSet,
 }
 
 impl Default for PermissionsConfig {
@@ -895,6 +903,7 @@ impl Default for PermissionsConfig {
             terminal: TerminalPermissions::default(),
             git: GitPermissions::default(),
             mcp: McpPermissions::default(),
+            rules: PermissionRuleSet::default(),
         }
     }
 }
@@ -1461,6 +1470,62 @@ announce_unknown_flag = true
         assert!(
             Nex0Config::from_toml_str(
                 "schema_version = 1\n\n[permissions]\nfs_backend = \"host-unrestricted\"\n"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_v2_parses_declarative_rules_and_keeps_v1_backward_compatible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Legacy v1 config remains 100% readable.
+        let v1 = Nex0Config::from_toml_str("schema_version = 1\n")?;
+        assert_eq!(v1.schema_version, 1);
+        assert!(v1.permissions.rules.deny.is_empty());
+
+        // Unsupported v0 or v3 must fail fast.
+        assert!(Nex0Config::from_toml_str("schema_version = 0\n").is_err());
+        assert!(Nex0Config::from_toml_str("schema_version = 3\n").is_err());
+
+        // v2 config with `[permissions.rules]` parses strictly and validates.
+        let v2 = Nex0Config::from_toml_str(
+            r#"
+schema_version = 2
+
+[[permissions.rules.deny]]
+id = "block-force-push"
+kind = "exec"
+program = "git"
+arg_patterns = ["push", "--force*", "**"]
+
+[[permissions.rules.confirm]]
+id = "confirm-lock"
+kind = "fs_write"
+glob = "**/Cargo.lock"
+
+[[permissions.rules.allow]]
+id = "allow-rust-code-mcp"
+kind = "mcp_tool"
+server = "rust-code"
+tool = "*"
+"#,
+        )?;
+        assert_eq!(v2.schema_version, 2);
+        assert_eq!(v2.permissions.rules.deny.len(), 1);
+        assert_eq!(v2.permissions.rules.confirm.len(), 1);
+        assert_eq!(v2.permissions.rules.allow.len(), 1);
+
+        // Unknown field inside rules must fail (`deny_unknown_fields`).
+        assert!(
+            Nex0Config::from_toml_str(
+                r#"
+schema_version = 2
+[[permissions.rules.allow]]
+kind = "fs_read"
+glob = "src/**"
+rogue_key = true
+"#,
             )
             .is_err()
         );

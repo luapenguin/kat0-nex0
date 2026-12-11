@@ -6,6 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in unstable ACP v2 protocol preparation (cursor_update, cursorId fork, v2 negotiation).
+# Disabled by default; never enables forbidden `unstable_llm_providers` or `unstable_quota`.
+acp-unstable-v2 = [
+    "agent-client-protocol/unstable_protocol_v2",
+    "agent-client-protocol/unstable_session_cursors",
+    "agent-client-protocol/unstable_session_fork",
+]
+
 [dependencies]
 agent-client-protocol.workspace = true
 getrandom.workspace = true
