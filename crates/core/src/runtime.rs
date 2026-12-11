@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::TraceParent;
 use crate::error::CoreError;
 use crate::mcp::McpServerInjection;
 use crate::permissions::{
@@ -375,6 +376,10 @@ pub struct PromptInput {
     /// Optional bidirectional host mediator handling runtime approval, `fs/*`,
     /// and `terminal/*` callbacks.
     pub host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    /// Optional validated W3C `traceparent` propagated from the client ACP
+    /// request `_meta.traceparent` for end-to-end span correlation (never
+    /// includes untrusted `_meta.baggage`).
+    pub traceparent: Option<TraceParent>,
 }
 
 impl std::fmt::Debug for PromptInput {
@@ -390,6 +395,7 @@ impl std::fmt::Debug for PromptInput {
             .field("has_handoff", &self.handoff_context.is_some())
             .field("image_count", &self.images.len())
             .field("has_host_mediator", &self.host_mediator.is_some())
+            .field("has_traceparent", &self.traceparent.is_some())
             .finish()
     }
 }

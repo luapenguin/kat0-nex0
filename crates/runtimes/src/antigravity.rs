@@ -426,9 +426,22 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             }
             let prompt_req =
                 PromptRequest::new(input.native_session.native_session_id.clone(), blocks);
-            let params = serde_json::to_value(&prompt_req).map_err(|err| {
+            let mut params = serde_json::to_value(&prompt_req).map_err(|err| {
                 CoreError::Runtime(format!("failed to serialize ACP session/prompt: {err}"))
             })?;
+            if let Some(ref traceparent) = input.traceparent
+                && let Some(obj) = params.as_object_mut()
+            {
+                let meta_entry = obj
+                    .entry("_meta".to_owned())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(meta_obj) = meta_entry.as_object_mut() {
+                    meta_obj.insert(
+                        "traceparent".to_owned(),
+                        Value::String(traceparent.as_str().to_owned()),
+                    );
+                }
+            }
 
             let session_id = input.session_id.clone();
             let workspace_root = input.workspace_root.clone();

@@ -384,6 +384,8 @@ pub struct RecordedMockPrompt {
     pub mode: Option<String>,
     /// User prompt text sent to the runtime.
     pub prompt: String,
+    /// Propagated W3C `traceparent`, if any.
+    pub traceparent: Option<String>,
 }
 
 /// Deterministic mock [`RuntimeAdapter`] supporting multi-model catalogs,
@@ -404,6 +406,7 @@ pub struct ConfigurableMockRuntime {
     release_cancelled_turn: Arc<Notify>,
     block_until_released: StdMutex<bool>,
     trigger_permission_path: StdMutex<Option<String>>,
+    trigger_permission_runtime_decision: StdMutex<PermissionDecision>,
     recorded_prompts: StdMutex<Vec<RecordedMockPrompt>>,
 }
 
@@ -433,6 +436,7 @@ impl ConfigurableMockRuntime {
             release_cancelled_turn: Arc::new(Notify::new()),
             block_until_released: StdMutex::new(false),
             trigger_permission_path: StdMutex::new(None),
+            trigger_permission_runtime_decision: StdMutex::new(PermissionDecision::Ask),
             recorded_prompts: StdMutex::new(Vec::new()),
         })
     }
@@ -448,6 +452,13 @@ impl ConfigurableMockRuntime {
     pub fn set_trigger_permission_path(&self, path: Option<String>) {
         if let Ok(mut guard) = self.trigger_permission_path.lock() {
             *guard = path;
+        }
+    }
+
+    /// Configures the simulated runtime-side decision passed into `authorize_operation`.
+    pub fn set_trigger_permission_runtime_decision(&self, decision: PermissionDecision) {
+        if let Ok(mut guard) = self.trigger_permission_runtime_decision.lock() {
+            *guard = decision;
         }
     }
 
@@ -576,6 +587,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 reasoning: input.reasoning_effort.clone(),
                 mode: input.mode_id.clone(),
                 prompt: input.prompt.clone(),
+                traceparent: input.traceparent.as_ref().map(|tp| tp.as_str().to_owned()),
             });
         }
 
@@ -589,6 +601,11 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             .lock()
             .ok()
             .and_then(|guard| guard.clone());
+        let permission_runtime_decision = self
+            .trigger_permission_runtime_decision
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(PermissionDecision::Ask);
         let turn_started = Arc::clone(&self.turn_started);
         let cancel_requested = Arc::clone(&self.cancel_requested);
         let release_cancelled_turn = Arc::clone(&self.release_cancelled_turn);
@@ -609,7 +626,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                         OperationKind::FilesystemWrite {
                             path: target_path.clone(),
                         },
-                        PermissionDecision::Ask,
+                        permission_runtime_decision,
                     )
                     .await?;
                 if decision != PermissionDecision::Allow {

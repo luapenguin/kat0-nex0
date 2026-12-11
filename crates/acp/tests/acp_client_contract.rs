@@ -19,7 +19,9 @@ use agent_client_protocol::v1::schema::{
     TextResourceContents, ToolCallContent, ToolCallLocation,
 };
 use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
+use kat0_nex0_core::config::{AgentConfig, ClientForwardedMcpPolicy, Nex0Config, RuntimeType};
+use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{ModeOption, ReasoningOption, RuntimeAdapter};
 use kat0_nex0_core::session::{RuntimeId, SessionId};
@@ -554,10 +556,23 @@ async fn acp_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_res
         .session_load(&session_id, workspace.path(), forwarded_mcp.clone())
         .await?;
 
-    // 1. Registered secrets are strictly masked by WireTracer before truncation.
+    // 1. Inbound scrubber + WireTracer strictly mask ALL client env/headers and registered secrets.
+    let inbound_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "session/new",
+        "params": {
+            "cwd": workspace.path().to_str().ok_or("utf8")?,
+            "mcpServers": forwarded_mcp
+        }
+    });
+    let raw_inbound = inbound_frame.to_string();
+    let scrubbed = scrub_inbound_acp_line_for_trace(&raw_inbound);
     let traced = tracer_check
-        .format_frame("acp", WireDirection::Inbound, &forwarded_mcp.to_string())
+        .format_frame("acp", WireDirection::Inbound, &scrubbed)
         .ok_or("enabled tracer must format frame")?;
+    assert!(!traced.contains(ENV_SENTINEL));
+    assert!(!traced.contains(HEADER_SENTINEL));
     assert!(!traced.contains(REGISTERED_SENTINEL));
     assert!(traced.contains("[REDACTED]"));
 
@@ -831,6 +846,552 @@ fn acp_5_7_schema_surface_empirical_probe() -> TestResult<()> {
         ]
     }))?;
     assert_eq!(new_req.mcp_servers.len(), 1);
+
+    Ok(())
+}
+
+/// Stage 1 Item 1: `initialize` negotiates `NegotiatedClientCapabilities`,
+/// advertises `agentCapabilities._meta.nex0.workspaceRevoke = 1`, does NOT
+/// advertise `mcpCapabilities.http`, and adapts notice emission between
+/// `FullV1` and `MinimalV1` clients.
+#[tokio::test]
+async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() -> TestResult<()> {
+    let forwarded = json!([
+        {
+            "name": "client-stdio-demo",
+            "command": "/usr/bin/env",
+            "args": ["demo"],
+            "env": [{ "name": "SECRET", "value": "sk_never_expose_in_notice" }]
+        }
+    ]);
+
+    // 1. FullV1 client negotiates `session.notices` -> receives structured `notice` update.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let server = build_test_server(
+            Nex0Config::default(),
+            store.clone(),
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let init = client.initialize().await?;
+        assert_eq!(
+            init["result"]["agentCapabilities"]["_meta"]["nex0"]["workspaceRevoke"],
+            1
+        );
+        assert_ne!(
+            init["result"]["agentCapabilities"]["mcpCapabilities"]["http"],
+            json!(true),
+            "must never advertise mcpCapabilities.http without secure header handling"
+        );
+
+        let workspace = TempDir::new()?;
+        let new_resp = client
+            .session_new(workspace.path(), forwarded.clone())
+            .await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+
+        // Post-response structured notice arrives after session/new response.
+        let notice = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(notice["method"], "session/update");
+        assert_eq!(notice["params"]["sessionId"], session_id);
+        assert_eq!(notice["params"]["update"]["sessionUpdate"], "notice");
+        assert_eq!(notice["params"]["update"]["severity"], "info");
+        let desc = notice["params"]["update"]["description"]
+            .as_str()
+            .ok_or("missing notice description")?;
+        assert!(desc.contains("client-stdio-demo"));
+        assert!(!desc.contains("sk_never_expose_in_notice"));
+
+        // Ephemeral notices must never pollute SQLite `session_events`.
+        assert!(
+            store
+                .list_events_after(SessionId::new(&session_id)?, None)
+                .await?
+                .is_empty()
+        );
+        client.close_and_join().await?;
+    }
+
+    // 2. MinimalV1 client does not advertise `session.notices` -> degrades to `agent_thought_chunk`.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let server = build_test_server(
+            Nex0Config::default(),
+            store,
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
+        let _init = client.initialize().await?;
+        let workspace = TempDir::new()?;
+        let _new_resp = client.session_new(workspace.path(), forwarded).await?;
+
+        let fallback = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(fallback["method"], "session/update");
+        assert_eq!(
+            fallback["params"]["update"]["sessionUpdate"],
+            "agent_thought_chunk"
+        );
+        let text = fallback["params"]["update"]["content"]["text"]
+            .as_str()
+            .ok_or("missing fallback text")?;
+        assert!(text.contains("client-stdio-demo"));
+        assert!(!text.contains("sk_never_expose_in_notice"));
+        client.close_and_join().await?;
+    }
+
+    Ok(())
+}
+
+/// Stage 1 Item 2: `_nex0/workspace/revoke` (and deprecated alias), `_meta.traceparent`
+/// extraction without forwarding `_meta.baggage`, and `current_mode_update` emission
+/// alongside `config_option_update`.
+#[tokio::test]
+async fn stage1_underscore_revoke_extension_traceparent_and_current_mode_update() -> TestResult<()>
+{
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    let (codex, agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+        ],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+
+    let workspace = TempDir::new()?;
+    let canon = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(workspace.path())?
+            .to_str()
+            .ok_or("utf8")?,
+    )?;
+    store
+        .set_workspace_trust(canon.clone(), TrustScope::Persistent, 1_700_000_000_000)
+        .await?;
+
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Switching mode via `session/set_config_option` emits both `config_option_update` and `current_mode_update`.
+    let (_resp, notifs) = client
+        .set_config_option(&session_id, "mode", "plan")
+        .await?;
+    assert!(
+        notifs
+            .iter()
+            .any(|n| n["params"]["update"]["sessionUpdate"] == "config_option_update")
+    );
+    assert!(notifs.iter().any(|n| {
+        n["params"]["update"]["sessionUpdate"] == "current_mode_update"
+            && n["params"]["update"]["currentModeId"] == "plan"
+    }));
+
+    // 2. Switching mode via legacy `session/set_mode` also emits `current_mode_update`.
+    let set_mode_id = client
+        .send_request_raw(
+            "session/set_mode",
+            json!({ "sessionId": session_id, "modeId": "default" }),
+        )
+        .await?;
+    let (_mode_resp, mode_notifs) = client
+        .read_until_response(set_mode_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(mode_notifs.iter().any(|n| {
+        n["params"]["update"]["sessionUpdate"] == "current_mode_update"
+            && n["params"]["update"]["currentModeId"] == "default"
+    }));
+
+    // 3. `_meta.traceparent` propagates to `PromptInput`, while `_meta.baggage` is discarded.
+    let prompt_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "trace me"}],
+                "_meta": {
+                    "traceparent": TRACEPARENT,
+                    "baggage": "user_secret=must_not_propagate"
+                }
+            }),
+        )
+        .await?;
+    let (prompt_resp, _) = client
+        .read_until_response(prompt_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+    let recorded = codex.recorded_prompts();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].traceparent.as_deref(), Some(TRACEPARENT));
+
+    // 4. Canonical `_nex0/workspace/revoke` revokes persisted workspace trust.
+    client
+        .send_notification(
+            "_nex0/workspace/revoke",
+            json!({ "workspaceRoot": canon.as_str() }),
+        )
+        .await?;
+    // Follow up with a sync request so the notification is guaranteed to be processed first.
+    let _ = client
+        .set_config_option(&session_id, "mode", "plan")
+        .await?;
+    assert!(store.get_workspace_trust(canon.clone()).await?.is_none());
+
+    // 5. Deprecated alias `nex0/workspace/revoke` still works cleanly during transition.
+    store
+        .set_workspace_trust(canon.clone(), TrustScope::Persistent, 1_700_000_000_001)
+        .await?;
+    client
+        .send_notification(
+            "nex0/workspace/revoke",
+            json!({ "workspaceRoot": canon.as_str() }),
+        )
+        .await?;
+    let _ = client
+        .set_config_option(&session_id, "mode", "default")
+        .await?;
+    assert!(store.get_workspace_trust(canon.clone()).await?.is_none());
+
+    let audits = store.list_permission_audit(Some(canon), 10).await?;
+    let revoke_count = audits
+        .iter()
+        .filter(|a| a.action == "workspace_hot_revoke")
+        .count();
+    assert!(revoke_count >= 2, "expected audit entries for both revokes");
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 1 Item 2 (wire check): `AntigravityAcpAdapter` forwards `_meta.traceparent`
+/// to the child ACP runtime without forwarding `_meta.baggage`.
+#[cfg(unix)]
+#[tokio::test]
+async fn stage1_traceparent_propagates_over_stdio_to_acp_child_without_baggage() -> TestResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TRACEPARENT: &str = "00-11223344556677889900aabbccddeeff-0123456789abcdef-01";
+    const BAGGAGE_SECRET: &str = "baggage_secret_must_never_reach_child";
+
+    let tmp = TempDir::new()?;
+    let captured_prompt = tmp.path().join("captured_prompt.json");
+    let script_path = tmp.path().join("mock_traceparent_acp_child.sh");
+
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "mock-acp-trace 1.0.0"
+  exit 0
+fi
+
+OUT_FILE="{out_file}"
+
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"native-trace-1","configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-3-pro","options":[{{"value":"gemini-3-pro","name":"Gemini 3 Pro"}}]}}],"models":{{"currentModelId":"gemini-3-pro","availableModels":[{{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}}]}} }}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "$OUT_FILE"
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"native-trace-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"traced-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        out_file = captured_prompt.display()
+    );
+
+    {
+        std::fs::write(&script_path, script)?;
+        let mut perms = std::fs::metadata(&script_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms)?;
+    }
+
+    let mut cfg = Nex0Config::default();
+    cfg.agents.clear();
+    cfg.orchestrator.default_agent = "antigravity".to_owned();
+    cfg.agents.insert(
+        "antigravity".to_owned(),
+        AgentConfig {
+            runtime_type: RuntimeType::Acp,
+            command: script_path.to_str().ok_or("utf8 script path")?.to_owned(),
+            args: vec!["acp".to_owned()],
+            enabled: true,
+            discover_models: true,
+        },
+    );
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
+    let server = AcpServer::new(cfg, store, registry, redactor, tracer);
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+
+    let workspace = TempDir::new()?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    let pid = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello traced child"}],
+                "_meta": {
+                    "traceparent": TRACEPARENT,
+                    "baggage": BAGGAGE_SECRET
+                }
+            }),
+        )
+        .await?;
+    let (prompt_resp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+
+    let child_frame: Value = serde_json::from_str(&std::fs::read_to_string(&captured_prompt)?)?;
+    assert_eq!(child_frame["params"]["_meta"]["traceparent"], TRACEPARENT);
+    assert!(child_frame["params"]["_meta"].get("baggage").is_none());
+    assert!(!child_frame.to_string().contains(BAGGAGE_SECRET));
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 1 Item 3: `WorkspacePermissionManager` hard-denies Trojan Source bidi
+/// controls (`U+202E`) without prompting, and escalates mixed-script homoglyphs
+/// (`U+0430`) even on a trusted workspace with explicit `U+XXXX` warnings.
+#[tokio::test]
+async fn stage1_unicode_confusables_hard_deny_bidi_and_warn_homoglyphs() -> TestResult<()> {
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let workspace = TempDir::new()?;
+    let canon = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(workspace.path())?
+            .to_str()
+            .ok_or("utf8")?,
+    )?;
+
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    store
+        .set_workspace_trust(canon.clone(), TrustScope::Persistent, 1_700_000_000_000)
+        .await?;
+
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Trojan Source bidi override U+202E must be hard-denied WITHOUT prompting the user.
+    let bidi_path = format!("{}/safe\u{202E}gpj.sh", canon.as_str());
+    codex.set_trigger_permission_runtime_decision(PermissionDecision::Allow);
+    codex.set_trigger_permission_path(Some(bidi_path));
+
+    let pid1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "attempt bidi write"}]
+            }),
+        )
+        .await?;
+    let (resp1, _) = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+    assert!(
+        resp1.get("error").is_some(),
+        "expected hard permission denial error for bidi path, got {resp1}"
+    );
+    assert!(
+        client.traffic().server_requests.is_empty(),
+        "Trojan Source bidi control must never trigger a user approval prompt"
+    );
+    let audits = store.list_permission_audit(Some(canon.clone()), 10).await?;
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action.contains("unicode_confusable_denied") && a.scope == "deny"),
+        "expected unicode_confusable_denied audit record, got {audits:?}"
+    );
+
+    // 2. Mixed-script Cyrillic homoglyph U+0430 inside an already-trusted workspace
+    //    must escalate to `session/request_permission` displaying `U+0430`.
+    let homoglyph_path = format!("{}/src/m\u{0430}in.rs", canon.as_str());
+    codex.set_trigger_permission_runtime_decision(PermissionDecision::Allow);
+    codex.set_trigger_permission_path(Some(homoglyph_path));
+
+    let pid2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "attempt homoglyph write"}]
+            }),
+        )
+        .await?;
+    let (resp2, _) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp2["result"]["stopReason"], "end_turn");
+
+    let perm_req = client
+        .traffic()
+        .server_requests
+        .iter()
+        .find(|req| req["method"] == "session/request_permission")
+        .ok_or("expected escalation prompt for mixed-script homoglyph")?;
+    let title = perm_req["params"]["toolCall"]["title"]
+        .as_str()
+        .ok_or("missing permission title")?;
+    assert!(
+        title.contains("U+0430"),
+        "expected explicit U+0430 warning in title, got '{title}'"
+    );
+    let warning = perm_req["params"]["toolCall"]["rawInput"]["unicodeWarning"]
+        .as_str()
+        .ok_or("missing unicodeWarning in rawInput")?;
+    assert!(warning.contains("U+0430"));
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 1 Item 4: verifies `mcp.client_forwarded = "ignore"` emits no notice,
+/// while `"import-with-consent"` emits a redacted consent notice without leaking
+/// `env`/`headers` or polluting `session_events`.
+#[tokio::test]
+async fn stage1_client_forwarded_mcp_policies_ignore_and_import_with_consent() -> TestResult<()> {
+    const SECRET_ENV: &str = "sk_stage1_policy_secret_env";
+    let forwarded = json!([
+        {
+            "name": "workspace-tool-mcp",
+            "command": "/usr/bin/env",
+            "args": ["tool"],
+            "env": [{ "name": "TOKEN", "value": SECRET_ENV }]
+        }
+    ]);
+
+    // 1. Policy `ignore`: emits zero notice frames after `session/new`.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let mut cfg = Nex0Config::default();
+        cfg.mcp.client_forwarded = ClientForwardedMcpPolicy::Ignore;
+        let server = build_test_server(
+            cfg,
+            store,
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let _init = client.initialize().await?;
+        let workspace = TempDir::new()?;
+        let new_resp = client
+            .session_new(workspace.path(), forwarded.clone())
+            .await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+        let (_resp, notifs) = client
+            .set_config_option(&session_id, "mode", "plan")
+            .await?;
+        assert!(
+            !notifs
+                .iter()
+                .any(|n| n["params"]["update"]["sessionUpdate"] == "notice"),
+            "ignore policy must not emit forwarded MCP notice"
+        );
+        client.close_and_join().await?;
+    }
+
+    // 2. Policy `import-with-consent`: emits consent notice containing only server name.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let mut cfg = Nex0Config::default();
+        cfg.mcp.client_forwarded = ClientForwardedMcpPolicy::ImportWithConsent;
+        let server = build_test_server(
+            cfg,
+            store.clone(),
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let _init = client.initialize().await?;
+        let workspace = TempDir::new()?;
+        let new_resp = client.session_new(workspace.path(), forwarded).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+
+        let notice = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(notice["params"]["update"]["sessionUpdate"], "notice");
+        let desc = notice["params"]["update"]["description"]
+            .as_str()
+            .ok_or("missing description")?;
+        assert!(desc.contains("workspace-tool-mcp"));
+        assert!(desc.contains("explicit consent"));
+        assert!(!desc.contains(SECRET_ENV));
+        assert!(
+            store
+                .list_events_after(SessionId::new(&session_id)?, None)
+                .await?
+                .is_empty()
+        );
+        client.close_and_join().await?;
+    }
 
     Ok(())
 }

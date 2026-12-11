@@ -27,6 +27,9 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nex0_core::unicode::{
+    UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
+};
 use kat0_nex0_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
@@ -171,14 +174,37 @@ impl WorkspacePermissionManager {
             return Ok(Some(existing));
         }
 
+        let root_unicode = audit_text_for_confusables(root.as_str());
+        if root_unicode.is_denied() {
+            let _ = self
+                .store
+                .record_permission_audit(PermissionAuditRecord {
+                    audit_id: None,
+                    workspace_root: root.clone(),
+                    action: format!(
+                        "{}:unicode_confusable_denied:workspace_root",
+                        runtime_id.as_str()
+                    ),
+                    scope: PermissionDecision::Deny.as_str().to_owned(),
+                    recorded_at_ms: now_epoch_ms(),
+                })
+                .await;
+            return Ok(Some(TrustScope::Denied));
+        }
+
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
+        let trust_title = match root_unicode.format_banner() {
+            Some(banner) => format!("Trust workspace '{}' [WARNING: {banner}]", root.as_str()),
+            None => format!("Trust workspace '{}'", root.as_str()),
+        };
         let fields = ToolCallUpdateFields::new()
-            .title(format!("Trust workspace '{}'", root.as_str()))
+            .title(trust_title)
             .kind(ToolKind::Other)
             .status(ToolCallStatus::Pending)
             .raw_input(serde_json::json!({
                 "workspaceRoot": root.as_str(),
                 "requestedBy": runtime_id.as_str(),
+                "unicodeWarning": root_unicode.format_banner(),
             }));
         let tool_call = ToolCallUpdate::new(ToolCallId::new(format!("ws-trust-{seq}")), fields);
 
@@ -277,9 +303,11 @@ impl WorkspacePermissionManager {
         runtime_id: &RuntimeId,
         operation: &OperationKind,
         reason: &str,
+        unicode_warning: Option<&str>,
     ) -> PermissionDecision {
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
-        let (title, kind, raw_input) = describe_operation(operation, runtime_id, reason);
+        let (title, kind, raw_input) =
+            describe_operation(operation, runtime_id, reason, unicode_warning);
         let fields = ToolCallUpdateFields::new()
             .title(title)
             .kind(kind)
@@ -363,10 +391,43 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         runtime_decision: PermissionDecision,
     ) -> BoxFuture<'_, Result<PermissionDecision, CoreError>> {
         Box::pin(async move {
+            // 0. Deterministic Unicode confusable / Trojan Source guard runs before any prompt.
+            let unicode_audit = audit_operation_for_confusables(&operation);
+            if unicode_audit.is_denied() {
+                tracing::warn!(
+                    runtime = %runtime_id,
+                    op = %short_op_label(&operation),
+                    banner = ?unicode_audit.format_banner(),
+                    "hard-denied operation containing Trojan Source bidi or invisible Unicode characters"
+                );
+                let _ = self
+                    .store
+                    .record_permission_audit(PermissionAuditRecord {
+                        audit_id: None,
+                        workspace_root,
+                        action: format!(
+                            "{}:unicode_confusable_denied:{}",
+                            runtime_id.as_str(),
+                            short_op_label(&operation)
+                        ),
+                        scope: PermissionDecision::Deny.as_str().to_owned(),
+                        recorded_at_ms: now_epoch_ms(),
+                    })
+                    .await;
+                return Ok(PermissionDecision::Deny);
+            }
+            let unicode_warning = unicode_audit.format_banner();
+
             let mut trust = self.effective_trust(&session_id, &workspace_root).await?;
             let mut eval =
                 self.evaluator
                     .evaluate(&workspace_root, trust, &operation, runtime_decision);
+            if unicode_audit.has_warnings() {
+                eval.decision = eval.decision.intersect(PermissionDecision::Ask);
+                if let Some(ref banner) = unicode_warning {
+                    eval.reason = format!("{}; {banner}", eval.reason);
+                }
+            }
 
             // Hard denials (sudo, personal credentials, explicitly denied workspace) are never escalated.
             if eval.decision == PermissionDecision::Deny {
@@ -391,6 +452,12 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 eval =
                     self.evaluator
                         .evaluate(&workspace_root, trust, &operation, runtime_decision);
+                if unicode_audit.has_warnings() {
+                    eval.decision = eval.decision.intersect(PermissionDecision::Ask);
+                    if let Some(ref banner) = unicode_warning {
+                        eval.reason = format!("{}; {banner}", eval.reason);
+                    }
+                }
             }
 
             let final_decision = match eval.decision {
@@ -407,6 +474,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                             &runtime_id,
                             &operation,
                             &eval.reason,
+                            unicode_warning.as_deref(),
                         )
                         .await
                     }
@@ -538,12 +606,29 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
     }
 }
 
+fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditReport {
+    match operation {
+        OperationKind::FilesystemRead { path } | OperationKind::FilesystemWrite { path } => {
+            audit_text_for_confusables(path)
+        }
+        OperationKind::TerminalCommand { command, args } => audit_segments_for_confusables(
+            std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)),
+        ),
+        OperationKind::McpTool {
+            server_name,
+            tool_name,
+            ..
+        } => audit_segments_for_confusables([server_name.as_str(), tool_name.as_str()]),
+    }
+}
+
 fn describe_operation(
     operation: &OperationKind,
     runtime_id: &RuntimeId,
     reason: &str,
+    unicode_warning: Option<&str>,
 ) -> (String, ToolKind, Value) {
-    match operation {
+    let (base_title, kind, mut raw_input) = match operation {
         OperationKind::FilesystemRead { path } => (
             format!("Read outside workspace: {path}"),
             ToolKind::Read,
@@ -568,7 +653,23 @@ fn describe_operation(
             ToolKind::Other,
             serde_json::json!({ "server": server_name, "tool": tool_name, "runtime": runtime_id.as_str(), "reason": reason }),
         ),
+    };
+
+    if let Some(warning) = unicode_warning {
+        if let Some(obj) = raw_input.as_object_mut() {
+            obj.insert(
+                "unicodeWarning".to_owned(),
+                Value::String(warning.to_owned()),
+            );
+        }
+        return (
+            format!("[WARNING: {warning}] {base_title}"),
+            kind,
+            raw_input,
+        );
     }
+
+    (base_title, kind, raw_input)
 }
 
 fn short_op_label(operation: &OperationKind) -> String {
