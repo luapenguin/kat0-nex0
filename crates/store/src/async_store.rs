@@ -12,8 +12,9 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
-    Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
-    TokenMetricRecord, WorkspaceSnapshot,
+    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId, SessionEvent,
+    SessionId, SessionListPage, SessionSummary, SessionTitle, TaskItem, TokenMetricRecord,
+    WorkspaceSnapshot,
 };
 use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +36,27 @@ enum StoreCommand {
     },
     ListSessions {
         reply: oneshot::Sender<Result<Vec<SessionId>, CoreError>>,
+    },
+    ListSessionSummaries {
+        workspace_filter: Option<CanonicalWorkspaceRoot>,
+        cursor: Option<OpaqueListCursor>,
+        limit: usize,
+        reply: oneshot::Sender<Result<SessionListPage, CoreError>>,
+    },
+    GetSessionSummary {
+        session_id: SessionId,
+        reply: oneshot::Sender<Result<Option<SessionSummary>, CoreError>>,
+    },
+    UpdateSessionTitle {
+        session_id: SessionId,
+        title: SessionTitle,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
+    TouchSessionUpdatedAt {
+        session_id: SessionId,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     AppendEvent {
         event: NewSessionEvent,
@@ -623,6 +645,62 @@ impl AsyncSqliteStore {
         self.request(|reply| StoreCommand::ListTokenMetrics { session_id, reply })
             .await
     }
+
+    /// Lists paginated logical session summaries filtered strictly by
+    /// `workspace_filter` when provided.
+    pub async fn list_session_summaries(
+        &self,
+        workspace_filter: Option<CanonicalWorkspaceRoot>,
+        cursor: Option<OpaqueListCursor>,
+        limit: usize,
+    ) -> Result<SessionListPage, CoreError> {
+        self.request(|reply| StoreCommand::ListSessionSummaries {
+            workspace_filter,
+            cursor,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    /// Fetches summary metadata for `session_id`, if present.
+    pub async fn get_session_summary(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionSummary>, CoreError> {
+        self.request(|reply| StoreCommand::GetSessionSummary { session_id, reply })
+            .await
+    }
+
+    /// Persists a validated title and advances `updated_at_ms` for `session_id`.
+    pub async fn update_session_title(
+        &self,
+        session_id: SessionId,
+        title: SessionTitle,
+        updated_at_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.request(|reply| StoreCommand::UpdateSessionTitle {
+            session_id,
+            title,
+            updated_at_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Monotonically advances `sessions.updated_at_ms` for `session_id`.
+    pub async fn touch_session_updated_at(
+        &self,
+        session_id: SessionId,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::TouchSessionUpdatedAt {
+            session_id,
+            updated_at_ms,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -644,6 +722,36 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
         }
         StoreCommand::ListSessions { reply } => {
             let _ = reply.send(store.list_sessions());
+        }
+        StoreCommand::ListSessionSummaries {
+            workspace_filter,
+            cursor,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(store.list_session_summaries(
+                workspace_filter.as_ref(),
+                cursor.as_ref(),
+                limit,
+            ));
+        }
+        StoreCommand::GetSessionSummary { session_id, reply } => {
+            let _ = reply.send(store.get_session_summary(&session_id));
+        }
+        StoreCommand::UpdateSessionTitle {
+            session_id,
+            title,
+            updated_at_ms,
+            reply,
+        } => {
+            let _ = reply.send(store.update_session_title(&session_id, &title, updated_at_ms));
+        }
+        StoreCommand::TouchSessionUpdatedAt {
+            session_id,
+            updated_at_ms,
+            reply,
+        } => {
+            let _ = reply.send(store.touch_session_updated_at(&session_id, updated_at_ms));
         }
         StoreCommand::AppendEvent { event, reply } => {
             let _ = reply.send(store.append_event(&event));

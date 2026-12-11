@@ -395,6 +395,21 @@ pub struct RecordedMockPrompt {
     pub handoff_context: Option<String>,
 }
 
+/// Optional mediated filesystem operation executed by [`ConfigurableMockRuntime`]
+/// during `run_turn` via `RuntimeHostMediator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockFsAction {
+    /// Calls `host_mediator.read_file` for the given path.
+    Read(String),
+    /// Calls `host_mediator.write_file` for the given path and content.
+    Write {
+        /// Target file path (absolute or workspace-relative).
+        path: String,
+        /// Text content to write.
+        content: String,
+    },
+}
+
 /// Deterministic mock [`RuntimeAdapter`] supporting multi-model catalogs,
 /// native modes, host permission mediation, and barrier-synchronized cancellation.
 pub struct ConfigurableMockRuntime {
@@ -414,6 +429,8 @@ pub struct ConfigurableMockRuntime {
     block_until_released: StdMutex<bool>,
     trigger_permission_path: StdMutex<Option<String>>,
     trigger_permission_runtime_decision: StdMutex<PermissionDecision>,
+    mediated_fs_action: StdMutex<Option<MockFsAction>>,
+    extra_turn_events: StdMutex<Vec<TurnEvent>>,
     real_input_tokens: StdMutex<Option<u64>>,
     forced_error: StdMutex<Option<CoreError>>,
     recorded_prompts: StdMutex<Vec<RecordedMockPrompt>>,
@@ -446,6 +463,8 @@ impl ConfigurableMockRuntime {
             block_until_released: StdMutex::new(false),
             trigger_permission_path: StdMutex::new(None),
             trigger_permission_runtime_decision: StdMutex::new(PermissionDecision::Ask),
+            mediated_fs_action: StdMutex::new(None),
+            extra_turn_events: StdMutex::new(Vec::new()),
             real_input_tokens: StdMutex::new(Some(42)),
             forced_error: StdMutex::new(None),
             recorded_prompts: StdMutex::new(Vec::new()),
@@ -485,6 +504,22 @@ impl ConfigurableMockRuntime {
     pub fn set_forced_error(&self, err: Option<CoreError>) {
         if let Ok(mut guard) = self.forced_error.lock() {
             *guard = err;
+        }
+    }
+
+    /// Configures a one-shot mediated filesystem read or write performed via
+    /// `RuntimeHostMediator` on the next `run_turn` call.
+    pub fn set_mediated_fs_action(&self, action: Option<MockFsAction>) {
+        if let Ok(mut guard) = self.mediated_fs_action.lock() {
+            *guard = action;
+        }
+    }
+
+    /// Enqueues extra [`TurnEvent`] values emitted through the turn sink on the
+    /// next `run_turn` call.
+    pub fn set_extra_turn_events(&self, events: Vec<TurnEvent>) {
+        if let Ok(mut guard) = self.extra_turn_events.lock() {
+            *guard = events;
         }
     }
 
@@ -620,6 +655,16 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             });
         }
         let forced_err = self.forced_error.lock().ok().and_then(|mut g| g.take());
+        let fs_action = self
+            .mediated_fs_action
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let extra_events: Vec<TurnEvent> = self
+            .extra_turn_events
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
         let reported_real_input = self.real_input_tokens.lock().ok().and_then(|g| *g);
 
         let block_until_released = self
@@ -657,7 +702,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                     .authorize_operation(
                         input.session_id.clone(),
                         input.workspace_root.clone(),
-                        runtime_id,
+                        runtime_id.clone(),
                         OperationKind::FilesystemWrite {
                             path: target_path.clone(),
                         },
@@ -669,6 +714,41 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                         "mock runtime denied write to '{target_path}'"
                     )));
                 }
+            }
+
+            let mut fs_suffix = String::new();
+            if let Some(action) = fs_action
+                && let Some(mediator) = input.host_mediator.as_ref()
+            {
+                match action {
+                    MockFsAction::Read(path) => {
+                        let content = mediator
+                            .read_file(
+                                input.session_id.clone(),
+                                input.workspace_root.clone(),
+                                runtime_id.clone(),
+                                path,
+                            )
+                            .await?;
+                        fs_suffix = format!(" | fs_read={content}");
+                    }
+                    MockFsAction::Write { path, content } => {
+                        mediator
+                            .write_file(
+                                input.session_id.clone(),
+                                input.workspace_root.clone(),
+                                runtime_id.clone(),
+                                path,
+                                content,
+                            )
+                            .await?;
+                        fs_suffix = " | fs_write=ok".to_owned();
+                    }
+                }
+            }
+
+            for ev in extra_events {
+                sink(ev);
             }
 
             if block_until_released {
@@ -684,7 +764,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             }
 
             let text = format!(
-                "{prefix}[{}|{}|{}]: {}",
+                "{prefix}[{}|{}|{}]: {}{fs_suffix}",
                 input.model_id,
                 input.reasoning_effort.as_deref().unwrap_or("none"),
                 input.mode_id.as_deref().unwrap_or("none"),

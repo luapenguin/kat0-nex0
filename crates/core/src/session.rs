@@ -101,6 +101,287 @@ impl TurnId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EventId(pub u64);
 
+/// Maximum UTF-8 byte length allowed for a logical session title.
+pub const MAX_SESSION_TITLE_BYTES: usize = 120;
+
+/// Hard upper bound on sessions returned per `session/list` page.
+pub const MAX_LIST_PAGE_SIZE: usize = 50;
+
+/// Maximum encoded byte length accepted for an [`OpaqueListCursor`].
+const MAX_OPAQUE_CURSOR_BYTES: usize = 256;
+
+/// Validated, single-line UTF-8 session title (`<= 120` bytes, no control characters).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionTitle(String);
+
+impl SessionTitle {
+    /// Validates an explicit user/client-supplied session title.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, CoreError> {
+        let cleaned = normalize_title_whitespace(raw.as_ref());
+        if cleaned.is_empty() {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "SessionTitle",
+                reason: "must not be empty",
+            });
+        }
+        if cleaned.len() > MAX_SESSION_TITLE_BYTES {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "SessionTitle",
+                reason: "must not exceed 120 UTF-8 bytes",
+            });
+        }
+        Ok(Self(cleaned))
+    }
+
+    /// Derives a safe truncated session title from an initial user prompt.
+    ///
+    /// Returns `None` if the prompt contains no visible characters after stripping
+    /// control characters and collapsing whitespace.
+    #[must_use]
+    pub fn from_prompt(raw: &str) -> Option<Self> {
+        let first_non_empty = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or(raw);
+        let cleaned = normalize_title_whitespace(first_non_empty);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let truncated = truncate_utf8_bytes(&cleaned, MAX_SESSION_TITLE_BYTES);
+        if truncated.is_empty() {
+            None
+        } else {
+            Some(Self(truncated))
+        }
+    }
+
+    /// Returns the validated title string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn normalize_title_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SESSION_TITLE_BYTES));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut slice = text[..end].trim_end().to_owned();
+    if slice.is_empty() && end > 0 {
+        slice = text[..end].to_owned();
+    }
+    slice
+}
+
+/// Summary metadata for a logical session returned by `session/list` and `session_info_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Logical session identifier.
+    pub session_id: SessionId,
+    /// Canonical absolute workspace root associated with the session, if known.
+    pub workspace_root: Option<crate::permissions::CanonicalWorkspaceRoot>,
+    /// Optional validated and redacted session title.
+    pub title: Option<String>,
+    /// Session creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+    /// Last activity or metadata update timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Validated opaque keyset pagination cursor for `session/list` ordered by
+/// `(updated_at_ms DESC, session_id DESC)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueListCursor {
+    /// Last seen `updated_at_ms` from the previous page.
+    pub updated_at_ms: i64,
+    /// Last seen `session_id` tie-breaker from the previous page.
+    pub session_id: SessionId,
+}
+
+impl OpaqueListCursor {
+    /// Encodes the cursor as URL-safe base64 (without padding).
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let payload = format!("v1:{}:{}", self.updated_at_ms, self.session_id.as_str());
+        base64url_encode(payload.as_bytes())
+    }
+
+    /// Strictly decodes and validates an opaque cursor string.
+    pub fn decode(raw: &str) -> Result<Self, CoreError> {
+        if raw.is_empty() || raw.len() > MAX_OPAQUE_CURSOR_BYTES {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "OpaqueListCursor",
+                reason: "cursor is empty or exceeds maximum length",
+            });
+        }
+        let decoded_bytes = base64url_decode(raw).ok_or(CoreError::InvalidIdentifier {
+            kind: "OpaqueListCursor",
+            reason: "cursor is not valid base64url",
+        })?;
+        let text = String::from_utf8(decoded_bytes).map_err(|_| CoreError::InvalidIdentifier {
+            kind: "OpaqueListCursor",
+            reason: "cursor payload is not valid UTF-8",
+        })?;
+        let rest = text
+            .strip_prefix("v1:")
+            .ok_or(CoreError::InvalidIdentifier {
+                kind: "OpaqueListCursor",
+                reason: "unsupported cursor version",
+            })?;
+        let (ts_raw, session_raw) = rest.split_once(':').ok_or(CoreError::InvalidIdentifier {
+            kind: "OpaqueListCursor",
+            reason: "malformed cursor structure",
+        })?;
+        let updated_at_ms = ts_raw
+            .parse::<i64>()
+            .map_err(|_| CoreError::InvalidIdentifier {
+                kind: "OpaqueListCursor",
+                reason: "invalid cursor timestamp",
+            })?;
+        let session_id = SessionId::new(session_raw)?;
+        Ok(Self {
+            updated_at_ms,
+            session_id,
+        })
+    }
+}
+
+/// Paginated slice of [`SessionSummary`] records returned by [`crate::traits::SessionStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListPage {
+    /// Sessions on the requested page.
+    pub sessions: Vec<SessionSummary>,
+    /// Opaque cursor for fetching the next page, if more sessions remain.
+    pub next_cursor: Option<OpaqueListCursor>,
+}
+
+/// Formats a Unix epoch millisecond timestamp as an RFC 3339 / ISO-8601 UTC
+/// string (`YYYY-MM-DDTHH:MM:SS.mmmZ`) without external date crates.
+#[must_use]
+pub fn format_epoch_ms_iso8601(epoch_ms: i64) -> String {
+    let clamped = epoch_ms.max(0);
+    let total_secs = clamped / 1_000;
+    let millis = clamped % 1_000;
+    let days = total_secs / 86_400;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Howard Hinnant's civil-from-days conversion (proleptic Gregorian calendar).
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+const BASE64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(
+            BASE64URL_ALPHABET[((triple >> 18) & 0x3F) as usize],
+        ));
+        out.push(char::from(
+            BASE64URL_ALPHABET[((triple >> 12) & 0x3F) as usize],
+        ));
+        if chunk.len() > 1 {
+            out.push(char::from(
+                BASE64URL_ALPHABET[((triple >> 6) & 0x3F) as usize],
+            ));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(BASE64URL_ALPHABET[(triple & 0x3F) as usize]));
+        }
+    }
+    out
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0_u32; 4];
+        for (idx, &b) in chunk.iter().enumerate() {
+            vals[idx] = match b {
+                b'A'..=b'Z' => u32::from(b - b'A'),
+                b'a'..=b'z' => u32::from(b - b'a') + 26,
+                b'0'..=b'9' => u32::from(b - b'0') + 52,
+                b'-' => 62,
+                b'_' => 63,
+                _ => return None,
+            };
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if chunk.len() >= 3 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if chunk.len() == 4 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Hex-encoded BLAKE3 digest used for deduplication and integrity checks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContentHash(String);
@@ -692,5 +973,51 @@ mod tests {
         let legacy: SessionEvent = serde_json::from_str(&legacy_json)?;
         assert_eq!(legacy.model_id, None);
         Ok(())
+    }
+
+    #[test]
+    fn session_title_validates_and_truncates_utf8_safely() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert!(SessionTitle::new("   \n\t  ").is_err());
+        assert!(SessionTitle::new("a".repeat(MAX_SESSION_TITLE_BYTES + 1)).is_err());
+
+        let valid = SessionTitle::new("  Fix\tSQLite\nmigration  ")?;
+        assert_eq!(valid.as_str(), "Fix SQLite migration");
+
+        let multibyte = "á".repeat(80); // 160 bytes
+        let derived = SessionTitle::from_prompt(&multibyte).ok_or("expected derived title")?;
+        assert!(derived.as_str().len() <= MAX_SESSION_TITLE_BYTES);
+        assert!(derived.as_str().chars().all(|c| c == 'á'));
+        assert!(SessionTitle::from_prompt("\x00\x07  ").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_list_cursor_round_trips_and_rejects_tampering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cursor = OpaqueListCursor {
+            updated_at_ms: 1_750_123_456_789,
+            session_id: SessionId::new("sess-page-1")?,
+        };
+        let encoded = cursor.encode();
+        assert_eq!(OpaqueListCursor::decode(&encoded)?, cursor);
+
+        assert!(OpaqueListCursor::decode("").is_err());
+        assert!(OpaqueListCursor::decode("not!valid!base64").is_err());
+        assert!(OpaqueListCursor::decode(&base64url_encode(b"v2:100:sess")).is_err());
+        assert!(OpaqueListCursor::decode(&base64url_encode(b"v1:nan:sess")).is_err());
+        assert!(OpaqueListCursor::decode(&base64url_encode(b"v1:100:bad/id")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn format_epoch_ms_iso8601_formats_known_utc_timestamps() {
+        assert_eq!(format_epoch_ms_iso8601(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_epoch_ms_iso8601(-5), "1970-01-01T00:00:00.000Z");
+        // 2024-02-29T12:34:56.789Z (leap day)
+        assert_eq!(
+            format_epoch_ms_iso8601(1_709_210_096_789),
+            "2024-02-29T12:34:56.789Z"
+        );
     }
 }

@@ -11,19 +11,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CurrentModeUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CurrentModeUpdate, Diff,
     EmbeddedResourceResource, Implementation, InitializeResponse, LoadSessionRequest,
     NewSessionRequest, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
     PromptRequest, PromptResponse, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use kat0_nex0_context::{
     HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
     read_peak_rss_kb,
 };
 use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
-use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config};
+use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp_server_names};
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
@@ -31,7 +31,8 @@ use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, NativeSessionHandle, PlanStep, PlanStepPriority,
     PromptImage, PromptInput, PromptResource, RuntimeHostMediator, SessionConfigRequest,
-    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, extract_file_uri_path,
+    ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation, TurnEvent, TurnEventSink,
+    extract_file_uri_path,
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
@@ -54,14 +55,21 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 
+use crate::commands::{
+    build_available_commands_notification, execute_local_command, parse_local_command,
+};
 use crate::config_options::{
     CONFIG_ID_COMPRESSION, CONFIG_ID_FRESH_HANDOFF, CONFIG_ID_MODE, SessionSelection,
     build_config_options_json,
 };
+use crate::fs_bridge::{ClientFsBridge, resolve_contained_workspace_path};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
 };
 use crate::permissions::WorkspacePermissionManager;
+use crate::session_lifecycle::{
+    handle_session_list, handle_session_resume, handle_session_set_title, maybe_auto_title_session,
+};
 use crate::updates::{
     build_ephemeral_notice, emit_compaction_completed, emit_compaction_failed,
     emit_compaction_in_progress, emit_notice_if_supported, emit_state_update, emit_usage_update,
@@ -74,50 +82,51 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 128;
 const RESOURCE_SPILL_THRESHOLD_BYTES: usize = 4_096;
 
 #[derive(Debug)]
-struct ActiveTurn {
-    runtime_id: RuntimeId,
-    native_session: NativeSessionHandle,
+pub(crate) struct ActiveTurn {
+    pub(crate) runtime_id: RuntimeId,
+    pub(crate) native_session: NativeSessionHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AnnouncedSessionState {
-    runtime_id: RuntimeId,
-    model_id: String,
-    reasoning: Option<String>,
-    mode: Option<String>,
+pub(crate) struct AnnouncedSessionState {
+    pub(crate) runtime_id: RuntimeId,
+    pub(crate) model_id: String,
+    pub(crate) reasoning: Option<String>,
+    pub(crate) mode: Option<String>,
 }
 
 #[derive(Debug)]
-struct LogicalSessionState {
-    cwd: CanonicalWorkspaceRoot,
-    selection: SessionSelection,
-    native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
-    last_announced_model: Option<AnnouncedSessionState>,
-    turn_in_progress: bool,
-    cancel_requested: bool,
-    active_turn: Option<ActiveTurn>,
+pub(crate) struct LogicalSessionState {
+    pub(crate) cwd: CanonicalWorkspaceRoot,
+    pub(crate) selection: SessionSelection,
+    pub(crate) native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
+    pub(crate) last_announced_model: Option<AnnouncedSessionState>,
+    pub(crate) title_set_by_client: bool,
+    pub(crate) turn_in_progress: bool,
+    pub(crate) cancel_requested: bool,
+    pub(crate) active_turn: Option<ActiveTurn>,
 }
 
 #[derive(Debug)]
-struct ServerState {
-    config: Nex0Config,
-    store: AsyncSqliteStore,
-    registry: AgentRegistry,
-    redactor: Arc<RwLock<SecretRedactor>>,
-    catalog: Mutex<Option<UnifiedCatalog>>,
-    sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
-    mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
-    permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
-    active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
-    client_capabilities: RwLock<NegotiatedClientCapabilities>,
-    client_identity: RwLock<Option<ClientIdentity>>,
-    initialized: AtomicBool,
-    pending_forwarded_mcp_consent: Mutex<HashMap<SessionId, Vec<String>>>,
-    config_path: Option<PathBuf>,
-    db_path: Option<PathBuf>,
-    next_session_seq: AtomicU64,
-    next_turn_seq: AtomicU64,
-    next_compaction_seq: AtomicU64,
+pub(crate) struct ServerState {
+    pub(crate) config: Nex0Config,
+    pub(crate) store: AsyncSqliteStore,
+    pub(crate) registry: AgentRegistry,
+    pub(crate) redactor: Arc<RwLock<SecretRedactor>>,
+    pub(crate) catalog: Mutex<Option<UnifiedCatalog>>,
+    pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
+    pub(crate) mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
+    pub(crate) permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
+    pub(crate) active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
+    pub(crate) client_identity: RwLock<Option<ClientIdentity>>,
+    pub(crate) initialized: AtomicBool,
+    pub(crate) pending_forwarded_mcp_consent: Mutex<HashMap<SessionId, Vec<String>>>,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) db_path: Option<PathBuf>,
+    pub(crate) next_session_seq: AtomicU64,
+    pub(crate) next_turn_seq: AtomicU64,
+    pub(crate) next_compaction_seq: AtomicU64,
 }
 
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nex0`'s
@@ -165,7 +174,7 @@ impl AcpServer {
                 mcp_manager: RwLock::new(None),
                 permission_manager: RwLock::new(None),
                 active_turn_attribution: Arc::new(RwLock::new(None)),
-                client_capabilities: RwLock::new(NegotiatedClientCapabilities::default()),
+                client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
                 client_identity: RwLock::new(None),
                 initialized: AtomicBool::new(false),
                 pending_forwarded_mcp_consent: Mutex::new(HashMap::new()),
@@ -210,6 +219,12 @@ impl AcpServer {
         });
 
         let outbound_rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let fs_bridge = Arc::new(ClientFsBridge::new(
+            Arc::clone(&outbound_rpc),
+            Arc::clone(&self.state.client_capabilities),
+            self.state.config.limits,
+            Arc::clone(&self.state.redactor),
+        ));
         let perm_manager = Arc::new(WorkspacePermissionManager::new(
             self.state.config.permissions.clone(),
             self.state.config.workspace.clone(),
@@ -217,6 +232,7 @@ impl AcpServer {
             self.state.store.clone(),
             Arc::clone(&self.state.redactor),
             Arc::clone(&outbound_rpc),
+            Some(fs_bridge),
         ));
         {
             let mut slot = self.state.permission_manager.write().await;
@@ -330,14 +346,19 @@ impl AcpServer {
                             handle_session_prompt(state, tx, id, params).await;
                         });
                     } else {
-                        let (response, post_notification) =
+                        let (response, post_notifications) =
                             self.handle_sync_request(&out_tx, id, &method, params).await;
                         if out_tx.send(response).await.is_err() {
                             break;
                         }
-                        if let Some(notif) = post_notification
-                            && out_tx.send(notif).await.is_err()
-                        {
+                        let mut write_failed = false;
+                        for notif in post_notifications {
+                            if out_tx.send(notif).await.is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if write_failed {
                             break;
                         }
                     }
@@ -383,25 +404,37 @@ impl AcpServer {
         id: Value,
         method: &str,
         params: Value,
-    ) -> (Value, Option<Value>) {
-        let mut post_notification = None;
+    ) -> (Value, Vec<Value>) {
+        let mut post_notifications = Vec::new();
         let outcome = match method {
             "initialize" => self.handle_initialize(&params).await,
             "auth/status" => self.handle_auth_status().await,
             "session/new" => match self.handle_session_new(params).await {
                 Ok((val, post)) => {
-                    post_notification = post;
+                    post_notifications = post;
                     Ok(val)
                 }
                 Err(err) => Err(err),
             },
             "session/load" => match self.handle_session_load(out_tx, params).await {
                 Ok((val, post)) => {
-                    post_notification = post;
+                    post_notifications = post;
                     Ok(val)
                 }
                 Err(err) => Err(err),
             },
+            "session/list" => handle_session_list(&self.state, params).await,
+            "session/resume" => {
+                let catalog = self.ensure_catalog().await;
+                match handle_session_resume(&self.state, out_tx, params, catalog).await {
+                    Ok((val, post)) => {
+                        post_notifications = post;
+                        Ok(val)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            "session/set_title" => handle_session_set_title(&self.state, out_tx, params).await,
             "session/set_config_option" => self.handle_set_config_option(out_tx, params).await,
             "session/set_mode" => self.handle_set_mode(out_tx, params).await,
             other => Err(JsonRpcError::new(
@@ -414,7 +447,7 @@ impl AcpServer {
             Ok(result) => build_response_ok(id, result),
             Err(err) => build_response_err(id, &err),
         };
-        (response, post_notification)
+        (response, post_notifications)
     }
 
     async fn handle_initialize(&self, params: &Value) -> Result<Value, JsonRpcError> {
@@ -450,6 +483,20 @@ impl AcpServer {
             .agent_capabilities(caps);
         let mut resp_val = serde_json::to_value(&resp)
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
+
+        if let Some(agent_caps) = resp_val
+            .get_mut("agentCapabilities")
+            .and_then(Value::as_object_mut)
+        {
+            agent_caps.insert(
+                "sessionCapabilities".to_owned(),
+                json!({
+                    "list": {},
+                    "resume": {},
+                    "title": {},
+                }),
+            );
+        }
 
         if negotiated.auth_terminal {
             let auth_methods = self.build_terminal_auth_methods();
@@ -545,10 +592,7 @@ impl AcpServer {
         discovered
     }
 
-    async fn handle_session_new(
-        &self,
-        params: Value,
-    ) -> Result<(Value, Option<Value>), JsonRpcError> {
+    async fn handle_session_new(&self, params: Value) -> Result<(Value, Vec<Value>), JsonRpcError> {
         let traceparent = TraceParent::from_meta_params(&params);
         let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
         enum InitialConfigVal {
@@ -640,6 +684,7 @@ impl AcpServer {
                     selection,
                     native_sessions: HashMap::new(),
                     last_announced_model: None,
+                    title_set_by_client: false,
                     turn_in_progress: false,
                     cancel_requested: false,
                     active_turn: None,
@@ -647,9 +692,12 @@ impl AcpServer {
             );
         }
 
-        let post_notif = self
-            .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
-            .await;
+        let mut post_notifs = vec![build_available_commands_notification(&session_id)];
+        if let Some(mcp_notif) =
+            process_client_forwarded_mcp_state(&self.state, &session_id, &forwarded_mcp_names).await
+        {
+            post_notifs.push(mcp_notif);
+        }
 
         let mut body = json!({
             "sessionId": session_id.as_str(),
@@ -659,14 +707,14 @@ impl AcpServer {
         {
             obj.insert("configOptions".to_owned(), Value::Array(config_options));
         }
-        Ok((body, post_notif))
+        Ok((body, post_notifs))
     }
 
     async fn handle_session_load(
         &self,
         out_tx: &mpsc::Sender<Value>,
         params: Value,
-    ) -> Result<(Value, Option<Value>), JsonRpcError> {
+    ) -> Result<(Value, Vec<Value>), JsonRpcError> {
         let traceparent = TraceParent::from_meta_params(&params);
         let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
         let req: LoadSessionRequest = serde_json::from_value(params).map_err(|err| {
@@ -737,6 +785,17 @@ impl AcpServer {
             mcp_mgr.bind_session(Some(session_id.clone())).await;
         }
 
+        let persisted_summary = self
+            .state
+            .store
+            .get_session_summary(session_id.clone())
+            .await
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        let has_existing_title = persisted_summary
+            .as_ref()
+            .and_then(|s| s.title.as_ref())
+            .is_some();
+
         let catalog = self.ensure_catalog().await;
         let negotiated_caps = *self.state.client_capabilities.read().await;
         let (config_options, active_model) = {
@@ -752,6 +811,7 @@ impl AcpServer {
                     ),
                     native_sessions: HashMap::new(),
                     last_announced_model: None,
+                    title_set_by_client: has_existing_title,
                     turn_in_progress: false,
                     cancel_requested: false,
                     active_turn: None,
@@ -789,9 +849,12 @@ impl AcpServer {
             emit_usage_update(out_tx, &session_id, real_used, window_size).await;
         }
 
-        let post_notif = self
-            .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
-            .await;
+        let mut post_notifs = vec![build_available_commands_notification(&session_id)];
+        if let Some(mcp_notif) =
+            process_client_forwarded_mcp_state(&self.state, &session_id, &forwarded_mcp_names).await
+        {
+            post_notifs.push(mcp_notif);
+        }
 
         let mut body = json!({});
         if !config_options.is_empty()
@@ -799,59 +862,7 @@ impl AcpServer {
         {
             obj.insert("configOptions".to_owned(), Value::Array(config_options));
         }
-        Ok((body, post_notif))
-    }
-
-    async fn process_client_forwarded_mcp(
-        &self,
-        session_id: &SessionId,
-        forwarded_names: &[String],
-    ) -> Option<Value> {
-        if forwarded_names.is_empty() {
-            return None;
-        }
-
-        let policy = self.state.config.mcp.client_forwarded;
-        let caps = *self.state.client_capabilities.read().await;
-        let redactor = self.state.redactor.read().await.clone();
-        let safe_names = redactor.redact(&forwarded_names.join(", "));
-
-        match policy {
-            ClientForwardedMcpPolicy::Ignore => None,
-            ClientForwardedMcpPolicy::Notify => {
-                let title = "Client-forwarded MCP servers ignored";
-                let description = format!(
-                    "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
-                );
-                Some(build_ephemeral_notice(
-                    caps,
-                    session_id,
-                    "info",
-                    title,
-                    &description,
-                    &redactor,
-                ))
-            }
-            ClientForwardedMcpPolicy::ImportWithConsent => {
-                self.state
-                    .pending_forwarded_mcp_consent
-                    .lock()
-                    .await
-                    .insert(session_id.clone(), forwarded_names.to_vec());
-                let title = "Client-forwarded MCP servers require explicit consent";
-                let description = format!(
-                    "Staged client-forwarded MCP server(s) awaiting explicit consent before local import: {safe_names}. Client env/headers are never persisted or logged."
-                );
-                Some(build_ephemeral_notice(
-                    caps,
-                    session_id,
-                    "info",
-                    title,
-                    &description,
-                    &redactor,
-                ))
-            }
-        }
+        Ok((body, post_notifs))
     }
 
     async fn handle_set_config_option(
@@ -1244,6 +1255,15 @@ async fn execute_session_prompt(
         .check_message_bytes(total_prompt_bytes)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
+    // Intercept local `/nex0-*` slash commands in 0 LLM tokens without touching
+    // `session_events`, checkpoints, or external runtime adapters.
+    if prompt_images.is_empty()
+        && prompt_resources.is_empty()
+        && let Some(local_cmd) = parse_local_command(&prompt_text)
+    {
+        return execute_local_command(state, out_tx, &session_id, local_cmd).await;
+    }
+
     let (cwd, model, reasoning, mode, compression_enabled, force_fresh_handoff, existing_native) = {
         let mut sessions = state.sessions.lock().await;
         let Some(session) = sessions.get_mut(&session_id) else {
@@ -1473,6 +1493,8 @@ async fn execute_reserved_prompt(
         })
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    maybe_auto_title_session(state, out_tx, &session_id, &prompt_text).await;
 
     // Bind local MCP manager to the active session workspace and turn attribution.
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
@@ -1734,7 +1756,14 @@ async fn execute_reserved_prompt(
     let outcome = match adapter
         .run_turn(
             input,
-            make_turn_sink(out_tx, &session_id, &turn_redactor, &activity),
+            make_turn_sink(
+                out_tx,
+                &session_id,
+                &cwd,
+                state.config.limits,
+                &turn_redactor,
+                &activity,
+            ),
         )
         .await
     {
@@ -1844,7 +1873,14 @@ async fn execute_reserved_prompt(
             adapter
                 .run_turn(
                     retry_input,
-                    make_turn_sink(out_tx, &session_id, &turn_redactor, &activity),
+                    make_turn_sink(
+                        out_tx,
+                        &session_id,
+                        &cwd,
+                        state.config.limits,
+                        &turn_redactor,
+                        &activity,
+                    ),
                 )
                 .await
                 .map_err(|err| {
@@ -2320,14 +2356,63 @@ fn map_task_status_to_acp_plan(status: TaskStatus) -> PlanEntryStatus {
     }
 }
 
+fn sanitize_tool_locations(
+    cwd: &CanonicalWorkspaceRoot,
+    locations: Vec<ToolLocation>,
+) -> Vec<ToolCallLocation> {
+    let mut out = Vec::with_capacity(locations.len());
+    for loc in locations {
+        if let Ok(resolved) = resolve_contained_workspace_path(cwd, &loc.path) {
+            let mut acp_loc = ToolCallLocation::new(resolved);
+            if let Some(line) = loc.line {
+                acp_loc = acp_loc.line(line);
+            }
+            out.push(acp_loc);
+        }
+    }
+    out
+}
+
+fn sanitize_tool_diff(
+    cwd: &CanonicalWorkspaceRoot,
+    limits: PayloadLimits,
+    redactor: &SecretRedactor,
+    diff: ToolDiff,
+) -> Option<ToolCallContent> {
+    let resolved = resolve_contained_workspace_path(cwd, &diff.path).ok()?;
+    let safe_old = diff.old_text.map(|old| redactor.redact(&old));
+    let safe_new = redactor.redact(&diff.new_text);
+    let total_bytes = safe_old
+        .as_ref()
+        .map_or(0, String::len)
+        .saturating_add(safe_new.len());
+    if total_bytes > limits.max_tool_output_bytes {
+        let summary = format!(
+            "[kat0-nex0] inline diff for '{resolved}' ({total_bytes} bytes) exceeded max_tool_output_bytes ({}); omitted inline diff payload.",
+            limits.max_tool_output_bytes
+        );
+        return Some(ToolCallContent::from(ContentBlock::Text(TextContent::new(
+            summary,
+        ))));
+    }
+    let mut acp_diff = Diff::new(resolved, safe_new);
+    if let Some(old) = safe_old {
+        acp_diff = acp_diff.old_text(old);
+    }
+    Some(ToolCallContent::Diff(acp_diff))
+}
+
 fn make_turn_sink(
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+    limits: PayloadLimits,
     redactor: &SecretRedactor,
     tracker: &TurnActivityTracker,
 ) -> TurnEventSink {
     let chunk_tx = out_tx.clone();
     let acp_session_id = AcpSessionId::new(session_id.as_str());
+    let sink_cwd = cwd.clone();
     let chunk_redactor = redactor.clone();
     let tracker = tracker.clone();
     Box::new(move |event: TurnEvent| {
@@ -2349,14 +2434,25 @@ fn make_turn_sink(
                 title,
                 kind,
                 status,
+                locations,
+                diff,
             } => {
                 let safe_title = chunk_redactor.redact(&title);
                 tracker.record_tool_started(call_id.clone(), safe_title.clone(), status);
-                SessionUpdate::ToolCall(
-                    ToolCall::new(call_id, safe_title)
-                        .kind(map_tool_kind_to_acp(kind))
-                        .status(map_tool_status_to_acp(status)),
-                )
+                let mut tc = ToolCall::new(call_id, safe_title)
+                    .kind(map_tool_kind_to_acp(kind))
+                    .status(map_tool_status_to_acp(status));
+                let safe_locs = sanitize_tool_locations(&sink_cwd, locations);
+                if !safe_locs.is_empty() {
+                    tc = tc.locations(safe_locs);
+                }
+                if let Some(d) = diff
+                    && let Some(content_item) =
+                        sanitize_tool_diff(&sink_cwd, limits, &chunk_redactor, d)
+                {
+                    tc = tc.content(vec![content_item]);
+                }
+                SessionUpdate::ToolCall(tc)
             }
             TurnEvent::ToolCallUpdated {
                 call_id,
@@ -2364,6 +2460,8 @@ fn make_turn_sink(
                 kind,
                 status,
                 output,
+                locations,
+                diff,
             } => {
                 let safe_title = title.map(|t| chunk_redactor.redact(&t));
                 let safe_output = output.map(|o| chunk_redactor.redact(&o));
@@ -2383,12 +2481,26 @@ fn make_turn_sink(
                 if let Some(s) = status {
                     fields = fields.status(map_tool_status_to_acp(s));
                 }
+                let safe_locs = sanitize_tool_locations(&sink_cwd, locations);
+                if !safe_locs.is_empty() {
+                    fields = fields.locations(safe_locs);
+                }
+                let mut content_items = Vec::new();
+                if let Some(d) = diff
+                    && let Some(content_item) =
+                        sanitize_tool_diff(&sink_cwd, limits, &chunk_redactor, d)
+                {
+                    content_items.push(content_item);
+                }
                 if let Some(o) = safe_output
                     && !o.trim().is_empty()
                 {
-                    fields = fields.content(vec![ToolCallContent::from(ContentBlock::Text(
+                    content_items.push(ToolCallContent::from(ContentBlock::Text(
                         TextContent::new(o),
-                    ))]);
+                    )));
+                }
+                if !content_items.is_empty() {
+                    fields = fields.content(content_items);
                 }
                 SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields))
             }
@@ -2942,7 +3054,59 @@ fn validate_resource_uri_inside_workspace(
     Ok(())
 }
 
-fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError> {
+pub(crate) async fn process_client_forwarded_mcp_state(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    forwarded_names: &[String],
+) -> Option<Value> {
+    if forwarded_names.is_empty() {
+        return None;
+    }
+
+    let policy = state.config.mcp.client_forwarded;
+    let caps = *state.client_capabilities.read().await;
+    let redactor = state.redactor.read().await.clone();
+    let safe_names = redactor.redact(&forwarded_names.join(", "));
+
+    match policy {
+        ClientForwardedMcpPolicy::Ignore => None,
+        ClientForwardedMcpPolicy::Notify => {
+            let title = "Client-forwarded MCP servers ignored";
+            let description = format!(
+                "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
+            );
+            Some(build_ephemeral_notice(
+                caps,
+                session_id,
+                "info",
+                title,
+                &description,
+                &redactor,
+            ))
+        }
+        ClientForwardedMcpPolicy::ImportWithConsent => {
+            state
+                .pending_forwarded_mcp_consent
+                .lock()
+                .await
+                .insert(session_id.clone(), forwarded_names.to_vec());
+            let title = "Client-forwarded MCP servers require explicit consent";
+            let description = format!(
+                "Staged client-forwarded MCP server(s) awaiting explicit consent before local import: {safe_names}. Client env/headers are never persisted or logged."
+            );
+            Some(build_ephemeral_notice(
+                caps,
+                session_id,
+                "info",
+                title,
+                &description,
+                &redactor,
+            ))
+        }
+    }
+}
+
+pub(crate) fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError> {
     if !path.is_absolute() {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
@@ -2977,7 +3141,7 @@ fn random_session_nonce() -> Result<String, CoreError> {
     Ok(out)
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

@@ -10,10 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+mod commands;
 mod config_options;
+mod fs_bridge;
 mod mcp_bridge;
 mod permissions;
 mod server;
+mod session_lifecycle;
 mod updates;
 
 pub use server::AcpServer;

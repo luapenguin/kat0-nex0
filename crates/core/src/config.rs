@@ -821,6 +821,27 @@ fn default_acp() -> String {
     "acp".to_owned()
 }
 
+/// Execution backend for mediated `fs/read_text_file` and `fs/write_text_file`
+/// requests originated by external runtimes.
+///
+/// Always evaluated strictly *after* [`crate::permissions::WorkspacePolicyEvaluator`]
+/// authorization and `.git` metadata protection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FsBackend {
+    /// Always execute filesystem operations through `kat0-nex0`'s local
+    /// `cap-std` workspace sandbox (secure default).
+    #[default]
+    Sandbox,
+    /// Opt-in: delegate authorized workspace `fs/read_text_file` and
+    /// `fs/write_text_file` operations to the connected ACP editor client
+    /// (exposing unsaved editor buffers and populating the editor's Action Log)
+    /// when the client negotiated `fs.readTextFile` / `fs.writeTextFile`.
+    /// Falls back to `cap-std` strictly when the client did not advertise `fs.*`,
+    /// never on permission denial or client rejection.
+    Client,
+}
+
 /// Centralized workspace permission defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -834,6 +855,9 @@ pub struct PermissionsConfig {
     /// Approval policy (`on-escalation`).
     #[serde(default = "default_approval")]
     pub approval: String,
+    /// Mediated filesystem backend (`sandbox` by default; opt-in `client`).
+    #[serde(default)]
+    pub fs_backend: FsBackend,
     /// Filesystem rules.
     #[serde(default)]
     pub filesystem: FilesystemPermissions,
@@ -854,6 +878,7 @@ impl Default for PermissionsConfig {
             profile: default_profile(),
             scope: default_scope(),
             approval: default_approval(),
+            fs_backend: FsBackend::default(),
             filesystem: FilesystemPermissions::default(),
             terminal: TerminalPermissions::default(),
             git: GitPermissions::default(),
@@ -1391,6 +1416,26 @@ announce_unknown_flag = true
         assert!(
             Nex0Config::from_toml_str(
                 "schema_version = 1\n\n[mcp]\nclient_forwarded = \"auto-import\"\n"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_fs_backend_defaults_to_sandbox_and_accepts_client_opt_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let default_cfg = Nex0Config::default();
+        assert_eq!(default_cfg.permissions.fs_backend, FsBackend::Sandbox);
+
+        let opt_in = Nex0Config::from_toml_str(
+            "schema_version = 1\n\n[permissions]\nfs_backend = \"client\"\n",
+        )?;
+        assert_eq!(opt_in.permissions.fs_backend, FsBackend::Client);
+
+        assert!(
+            Nex0Config::from_toml_str(
+                "schema_version = 1\n\n[permissions]\nfs_backend = \"host-unrestricted\"\n"
             )
             .is_err()
         );

@@ -165,6 +165,17 @@ impl CanonicalWorkspaceRoot {
     }
 }
 
+/// Returns `true` when `path` targets a `.git` metadata directory or any file
+/// inside it (such as `.git/hooks/pre-commit`, `.git/config`, or `.git` worktree
+/// pointer files).
+///
+/// Used to unconditionally block delegated or mediated writes to Git metadata.
+#[must_use]
+pub fn targets_git_metadata(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
+}
+
 /// Stored workspace authorization record (isolated from LLM context).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceTrustRecord {
@@ -984,5 +995,17 @@ mod tests {
         );
         assert_eq!(outside.decision, PermissionDecision::Ask);
         Ok(())
+    }
+
+    #[test]
+    fn targets_git_metadata_detects_dot_git_segments() {
+        assert!(targets_git_metadata(".git"));
+        assert!(targets_git_metadata(".git/hooks/pre-commit"));
+        assert!(targets_git_metadata("/repo/.git/config"));
+        assert!(targets_git_metadata("/repo/.GIT/HEAD"));
+        assert!(targets_git_metadata("sub\\.git\\hooks\\post-checkout"));
+        assert!(!targets_git_metadata("/repo/.gitignore"));
+        assert!(!targets_git_metadata("/repo/.github/workflows/ci.yml"));
+        assert!(!targets_git_metadata("src/git_helpers.rs"));
     }
 }

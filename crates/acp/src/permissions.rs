@@ -18,15 +18,16 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig, WorkspaceConfig};
+use kat0_nex0_core::config::{FsBackend, PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionAuditRecord,
-    PermissionDecision, TrustScope, WorkspacePolicyEvaluator,
+    PermissionDecision, TrustScope, WorkspacePolicyEvaluator, targets_git_metadata,
 };
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nex0_core::traits::ClientFsDelegate;
 use kat0_nex0_core::unicode::{
     UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
 };
@@ -49,6 +50,7 @@ pub struct WorkspacePermissionManager {
     store: AsyncSqliteStore,
     redactor: Arc<RwLock<SecretRedactor>>,
     rpc: Arc<OutboundClientRpc>,
+    client_fs: Option<Arc<dyn ClientFsDelegate>>,
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
     prompt_seq: AtomicU64,
 }
@@ -72,6 +74,7 @@ impl WorkspacePermissionManager {
         store: AsyncSqliteStore,
         redactor: Arc<RwLock<SecretRedactor>>,
         rpc: Arc<OutboundClientRpc>,
+        client_fs: Option<Arc<dyn ClientFsDelegate>>,
     ) -> Self {
         Self {
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone()),
@@ -81,6 +84,7 @@ impl WorkspacePermissionManager {
             store,
             redactor,
             rpc,
+            client_fs,
             session_trusts: RwLock::new(HashMap::new()),
             prompt_seq: AtomicU64::new(1),
         }
@@ -506,7 +510,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         Box::pin(async move {
             let decision = self
                 .authorize_operation(
-                    session_id,
+                    session_id.clone(),
                     workspace_root.clone(),
                     runtime_id,
                     OperationKind::FilesystemRead { path: path.clone() },
@@ -517,6 +521,15 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 return Err(CoreError::PermissionDenied(format!(
                     "read denied for '{path}'"
                 )));
+            }
+
+            if self.permissions_cfg.fs_backend == FsBackend::Client
+                && let Some(delegate) = &self.client_fs
+                && let Some(content) = delegate
+                    .try_read_text_file(session_id, workspace_root.clone(), path.clone())
+                    .await?
+            {
+                return Ok(content);
             }
 
             let max_bytes = self.limits.max_tool_output_bytes;
@@ -540,9 +553,25 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         content: String,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
+            if targets_git_metadata(&path) {
+                let _ = self
+                    .store
+                    .record_permission_audit(PermissionAuditRecord {
+                        audit_id: None,
+                        workspace_root,
+                        action: format!("{}:git_metadata_write_blocked", runtime_id.as_str()),
+                        scope: PermissionDecision::Deny.as_str().to_owned(),
+                        recorded_at_ms: now_epoch_ms(),
+                    })
+                    .await;
+                return Err(CoreError::PermissionDenied(format!(
+                    "write denied for protected Git metadata path '{path}'"
+                )));
+            }
+
             let decision = self
                 .authorize_operation(
-                    session_id,
+                    session_id.clone(),
                     workspace_root.clone(),
                     runtime_id,
                     OperationKind::FilesystemWrite { path: path.clone() },
@@ -553,6 +582,21 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 return Err(CoreError::PermissionDenied(format!(
                     "write denied for '{path}'"
                 )));
+            }
+
+            if self.permissions_cfg.fs_backend == FsBackend::Client
+                && let Some(delegate) = &self.client_fs
+                && delegate
+                    .try_write_text_file(
+                        session_id,
+                        workspace_root.clone(),
+                        path.clone(),
+                        content.clone(),
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Ok(());
             }
 
             let max_bytes = self.limits.max_message_bytes;

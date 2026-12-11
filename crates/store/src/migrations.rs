@@ -6,7 +6,7 @@ use kat0_nex0_core::error::CoreError;
 use rusqlite::{Connection, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 5;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 6;
 
 pub(crate) const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -189,6 +189,20 @@ ALTER TABLE session_events ADD COLUMN model_id TEXT;
 ALTER TABLE token_metrics ADD COLUMN model_id TEXT;
 "#;
 
+const MIGRATION_V6: &str = r#"
+ALTER TABLE sessions ADD COLUMN title TEXT;
+ALTER TABLE sessions ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;
+
+UPDATE sessions
+SET updated_at_ms = COALESCE(
+    (SELECT MAX(se.created_at_ms) FROM session_events se WHERE se.session_id = sessions.session_id),
+    created_at_ms
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated
+    ON sessions(workspace_root, updated_at_ms DESC, session_id DESC);
+"#;
+
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`].
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     conn.execute_batch(
@@ -227,6 +241,9 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     }
     if current_version < 5 {
         apply_step(conn, 5, MIGRATION_V5)?;
+    }
+    if current_version < 6 {
+        apply_step(conn, 6, MIGRATION_V6)?;
     }
 
     Ok(())

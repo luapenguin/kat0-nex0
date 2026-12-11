@@ -20,7 +20,8 @@ use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle, PlanStep,
     PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
     RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
-    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome, classify_runtime_error,
+    ToolCallEventStatus, ToolDiff, ToolLocation, TurnEvent, TurnEventSink, TurnOutcome,
+    classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -650,6 +651,11 @@ fn parse_codex_tool_started(params: &Value) -> Option<TurnEvent> {
         }
         _ => return None,
     };
+    let (locations, diff) = if item_type == "fileChange" {
+        extract_codex_file_change_details(item)
+    } else {
+        (Vec::new(), None)
+    };
     let call_id = extract_string_field(item, &["id", "callId"])
         .unwrap_or_else(|| format!("codex-{item_type}"));
     Some(TurnEvent::ToolCallStarted {
@@ -657,6 +663,8 @@ fn parse_codex_tool_started(params: &Value) -> Option<TurnEvent> {
         title,
         kind,
         status: ToolCallEventStatus::InProgress,
+        locations,
+        diff,
     })
 }
 
@@ -687,13 +695,85 @@ fn parse_codex_tool_completed(params: &Value) -> Option<TurnEvent> {
         ToolCallEventStatus::Completed
     };
     let output = extract_string_field(item, &["aggregatedOutput", "output", "error"]);
+    let (locations, diff) = if item_type == "fileChange" {
+        extract_codex_file_change_details(item)
+    } else {
+        (Vec::new(), None)
+    };
     Some(TurnEvent::ToolCallUpdated {
         call_id,
         title: None,
         kind: None,
         status: Some(status),
         output,
+        locations,
+        diff,
     })
+}
+
+fn extract_codex_file_change_details(item: &Value) -> (Vec<ToolLocation>, Option<ToolDiff>) {
+    let mut locations = Vec::new();
+    let mut diff = None;
+
+    if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            let Some(path) = extract_string_field(change, &["path", "filePath"]) else {
+                continue;
+            };
+            let line = change
+                .get("line")
+                .or_else(|| change.get("startLine"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            locations.push(ToolLocation {
+                path: path.clone(),
+                line,
+            });
+            if diff.is_none()
+                && let Some(new_text) = extract_string_field(
+                    change,
+                    &["newText", "after", "updatedContent", "content", "diff"],
+                )
+            {
+                let old_text =
+                    extract_string_field(change, &["oldText", "before", "originalContent"]);
+                diff = Some(ToolDiff {
+                    path,
+                    old_text,
+                    new_text,
+                });
+            }
+        }
+    }
+
+    if locations.is_empty()
+        && let Some(path) = extract_string_field(item, &["path", "filePath"])
+    {
+        let line = item
+            .get("line")
+            .or_else(|| item.get("startLine"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        locations.push(ToolLocation {
+            path: path.clone(),
+            line,
+        });
+        if diff.is_none()
+            && let Some(new_text) = extract_string_field(
+                item,
+                &["newText", "after", "updatedContent", "content", "diff"],
+            )
+        {
+            let old_text = extract_string_field(item, &["oldText", "before", "originalContent"]);
+            diff = Some(ToolDiff {
+                path,
+                old_text,
+                new_text,
+            });
+        }
+    }
+
+    (locations, diff)
 }
 
 fn parse_codex_plan_steps(params: &Value) -> Option<Vec<PlanStep>> {
@@ -1397,5 +1477,52 @@ mod tests {
         );
         assert!(without_mode.get("collaborationMode").is_none());
         assert!(without_mode.get("effort").is_none());
+    }
+
+    #[test]
+    fn parse_codex_file_change_extracts_locations_and_structured_diff() {
+        let mut accumulated = String::new();
+        let mut completion = None;
+        let mut events = Vec::new();
+        let mut sink = |ev: TurnEvent| events.push(ev);
+
+        handle_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "fc-42",
+                    "type": "fileChange",
+                    "status": "completed",
+                    "changes": [
+                        {
+                            "path": "/workspace/src/main.rs",
+                            "line": 7,
+                            "oldText": "fn main() {}\n",
+                            "newText": "fn main() { println!(\"ok\"); }\n"
+                        }
+                    ]
+                }
+            }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+
+        assert!(matches!(
+            events.first(),
+            Some(TurnEvent::ToolCallUpdated {
+                call_id,
+                status: Some(ToolCallEventStatus::Completed),
+                locations,
+                diff: Some(diff),
+                ..
+            }) if call_id == "fc-42"
+                && locations.len() == 1
+                && locations[0].path == "/workspace/src/main.rs"
+                && locations[0].line == Some(7)
+                && diff.path == "/workspace/src/main.rs"
+                && diff.old_text.as_deref() == Some("fn main() {}\n")
+                && diff.new_text == "fn main() { println!(\"ok\"); }\n"
+        ));
     }
 }
