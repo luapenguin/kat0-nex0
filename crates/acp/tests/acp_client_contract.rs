@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Stage 0 Zed-style ACP contract suite.
+//! Stage 0 ACP client contract suite.
 //!
-//! Uses [`support::fake_zed_client::FakeZedClient`] to cover the 5 real Zed
-//! wire sequences documented in `docs/ideas-acp-zed-oficial.md` §2 and to
-//! empirically probe the `agent-client-protocol = "5.7.0"` schema surface
-//! before Stages 1–6 add new ACP capabilities.
+//! Uses [`support::fake_acp_client::FakeAcpClient`] to cover the 5 real ACP
+//! editor wire sequences (observed in Zed and applicable to any ACP client)
+//! and to empirically probe the `agent-client-protocol = "5.7.0"` schema
+//! surface before Stages 1–6 add new ACP capabilities.
 
 mod support;
 
@@ -28,8 +28,8 @@ use kat0_nex0_runtimes::jsonrpc::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND};
 use kat0_nex0_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use support::fake_zed_client::{
-    ClientProfile, ConfigurableMockRuntime, DEFAULT_IO_TIMEOUT, FakeZedClient, MockModelSpec,
+use support::fake_acp_client::{
+    ClientProfile, ConfigurableMockRuntime, DEFAULT_IO_TIMEOUT, FakeAcpClient, MockModelSpec,
     TestResult,
 };
 use tempfile::TempDir;
@@ -115,7 +115,8 @@ fn extract_config_value<'a>(resp: &'a Value, config_id: &str) -> Option<&'a str>
 }
 
 #[tokio::test]
-async fn zed_handshake_minimal_and_full_profiles_and_permission_mediation() -> TestResult<()> {
+async fn acp_client_handshake_minimal_and_full_profiles_and_permission_mediation() -> TestResult<()>
+{
     // 1. Minimal ACP v1 handshake degrades cleanly.
     {
         let (codex, _agy) = build_multi_runtime_adapters()?;
@@ -129,7 +130,7 @@ async fn zed_handshake_minimal_and_full_profiles_and_permission_mediation() -> T
         )
         .await?;
 
-        let mut client = FakeZedClient::connect(server, ClientProfile::MinimalV1);
+        let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
         let init = client.initialize().await?;
         assert_eq!(init["result"]["protocolVersion"], 1);
         assert_eq!(init["result"]["agentInfo"]["name"], "kat0-nex0");
@@ -144,7 +145,7 @@ async fn zed_handshake_minimal_and_full_profiles_and_permission_mediation() -> T
         assert_eq!(codex.shutdown_calls(), 1);
     }
 
-    // 2. Full Zed profile handshake + bidirectional permission mediation via responder.
+    // 2. Full ACP v1 profile handshake + bidirectional permission mediation via responder.
     {
         let (codex, _agy) = build_multi_runtime_adapters()?;
         let workspace = TempDir::new()?;
@@ -162,7 +163,7 @@ async fn zed_handshake_minimal_and_full_profiles_and_permission_mediation() -> T
         )
         .await?;
 
-        let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull)
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
             .with_server_request_responder(Box::new(|method, params| match method {
                 "session/request_permission" => {
                     let option_id = params
@@ -218,11 +219,11 @@ async fn zed_handshake_minimal_and_full_profiles_and_permission_mediation() -> T
     Ok(())
 }
 
-/// Zed real sequence S1: rapid burst of `session/set_config_option` calls right
-/// after `session/new` to apply `default_config_options`, mixing valid
+/// Real ACP client sequence S1: rapid burst of `session/set_config_option` calls
+/// right after `session/new` to apply `default_config_options`, mixing valid
 /// cross-runtime dependent options with obsolete/invalid defaults.
 #[tokio::test]
-async fn zed_sequence_s1_default_config_options_burst_after_session_new() -> TestResult<()> {
+async fn acp_sequence_s1_default_config_options_burst_after_session_new() -> TestResult<()> {
     let (codex, agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
     let server = build_test_server(
@@ -237,7 +238,7 @@ async fn zed_sequence_s1_default_config_options_burst_after_session_new() -> Tes
     )
     .await?;
 
-    let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
 
     let workspace = TempDir::new()?;
@@ -312,15 +313,15 @@ async fn zed_sequence_s1_default_config_options_burst_after_session_new() -> Tes
     Ok(())
 }
 
-/// Zed real sequence S2 ("Send now"): `session/cancel` followed immediately by
-/// `session/prompt` before the cancelling turn has finished releasing
+/// Real ACP client sequence S2 ("Send now"): `session/cancel` followed immediately
+/// by `session/prompt` before the cancelling turn has finished releasing
 /// `turn_in_progress`.
 ///
 /// Establishes the Stage 0 baseline (deterministic `ERR_INVALID_PARAMS` while
 /// the prior turn is still draining + conservative checkpoint). Stage 4 Item 17
 /// will upgrade this contract to a bounded wait-for-drain acceptance path.
 #[tokio::test]
-async fn zed_sequence_s2_send_now_cancel_followed_immediately_by_prompt_baseline() -> TestResult<()>
+async fn acp_sequence_s2_send_now_cancel_followed_immediately_by_prompt_baseline() -> TestResult<()>
 {
     let (codex, _agy) = build_multi_runtime_adapters()?;
     codex.set_block_until_released(true);
@@ -336,7 +337,7 @@ async fn zed_sequence_s2_send_now_cancel_followed_immediately_by_prompt_baseline
     )
     .await?;
 
-    let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
 
     let workspace = TempDir::new()?;
@@ -358,7 +359,7 @@ async fn zed_sequence_s2_send_now_cancel_followed_immediately_by_prompt_baseline
         .await?;
     tokio::time::timeout(DEFAULT_IO_TIMEOUT, turn_started.notified()).await?;
 
-    // Zed "Send now": cancel Turn 1 and immediately dispatch Turn 2 before Turn 1 drains.
+    // "Send now": cancel Turn 1 and immediately dispatch Turn 2 before Turn 1 drains.
     client
         .send_notification("session/cancel", json!({ "sessionId": session_id }))
         .await?;
@@ -415,11 +416,11 @@ async fn zed_sequence_s2_send_now_cancel_followed_immediately_by_prompt_baseline
     Ok(())
 }
 
-/// Zed real sequence S3: opening and cycling across many sessions over a single
-/// connection, verifying `session/load` isolation and establishing the baseline
-/// before `session/close` is implemented in Stage 5 Item 19.
+/// Real ACP client sequence S3: opening and cycling across many sessions over a
+/// single connection, verifying `session/load` isolation and establishing the
+/// baseline before `session/close` is implemented in Stage 5 Item 19.
 #[tokio::test]
-async fn zed_sequence_s3_open_many_sessions_lifecycle_baseline() -> TestResult<()> {
+async fn acp_sequence_s3_open_many_sessions_lifecycle_baseline() -> TestResult<()> {
     const SESSION_COUNT: usize = 24;
 
     let (codex, _agy) = build_multi_runtime_adapters()?;
@@ -433,7 +434,7 @@ async fn zed_sequence_s3_open_many_sessions_lifecycle_baseline() -> TestResult<(
     )
     .await?;
 
-    let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
 
     let workspace = TempDir::new()?;
@@ -486,17 +487,17 @@ async fn zed_sequence_s3_open_many_sessions_lifecycle_baseline() -> TestResult<(
     Ok(())
 }
 
-/// Zed real sequence S4: Zed forwards project `mcpServers` with sensitive `env`
-/// and `headers` in `session/new` and `session/load`.
+/// Real ACP client sequence S4: client forwards project `mcpServers` with
+/// sensitive `env` and `headers` in `session/new` and `session/load`.
 ///
 /// Verifies zero leakage into JSON-RPC responses and zero leakage across the
 /// entire on-disk SQLite database/WAL, and asserts `WireTracer` redaction of
 /// registered secrets while documenting Stage 1 Item 4's inbound scrubbing goal.
 #[tokio::test]
-async fn zed_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_responses()
+async fn acp_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_responses()
 -> TestResult<()> {
-    const ENV_SENTINEL: &str = "sk_zed_env_sentinel_9f8e7d6c5b4a";
-    const HEADER_SENTINEL: &str = "tok_zed_hdr_sentinel_1a2b3c4d5e6f";
+    const ENV_SENTINEL: &str = "sk_client_env_sentinel_9f8e7d6c5b4a";
+    const HEADER_SENTINEL: &str = "tok_client_hdr_sentinel_1a2b3c4d5e6f";
     const REGISTERED_SENTINEL: &str = "tok_registered_broker_sentinel_55aa";
 
     let db_dir = TempDir::new()?;
@@ -517,23 +518,23 @@ async fn zed_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_res
     )
     .await?;
 
-    let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
 
     let workspace = TempDir::new()?;
     let forwarded_mcp = json!([
         {
-            "name": "zed-local-stdio",
+            "name": "client-local-stdio",
             "command": "/usr/bin/env",
             "args": ["mcp-demo"],
             "env": [
-                { "name": "ZED_API_KEY", "value": ENV_SENTINEL },
+                { "name": "CLIENT_API_KEY", "value": ENV_SENTINEL },
                 { "name": "BROKER_TOKEN", "value": REGISTERED_SENTINEL }
             ]
         },
         {
             "type": "http",
-            "name": "zed-http-mcp",
+            "name": "client-http-mcp",
             "url": "http://127.0.0.1:9999/mcp",
             "headers": [
                 { "name": "Authorization", "value": format!("Bearer {HEADER_SENTINEL}") }
@@ -598,12 +599,12 @@ async fn zed_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_res
     Ok(())
 }
 
-/// Zed real sequence S5: client drops `stdin` (`EOF`) mid-turn while a real
-/// supervised ACP child process has spawned a background grandchild in its
+/// Real ACP client sequence S5: client drops `stdin` (`EOF`) mid-turn while a
+/// real supervised ACP child process has spawned a background grandchild in its
 /// process group. Verifies zero orphaned child or grandchild processes remain.
 #[cfg(unix)]
 #[tokio::test]
-async fn zed_sequence_s5_eof_mid_turn_terminates_real_child_process_group() -> TestResult<()> {
+async fn acp_sequence_s5_eof_mid_turn_terminates_real_child_process_group() -> TestResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new()?;
@@ -669,7 +670,7 @@ done
     let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
     let server = AcpServer::new(cfg, store, registry, redactor, tracer);
 
-    let mut client = FakeZedClient::connect(server, ClientProfile::ZedFull);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
     let _init = client.initialize().await?;
 
     let workspace = TempDir::new()?;
@@ -761,16 +762,16 @@ fn process_is_alive(pid: i32) -> bool {
 /// confirming what Stages 1–4 can use directly before the Stage 5 bump to `5.8.x`.
 #[test]
 fn acp_5_7_schema_surface_empirical_probe() -> TestResult<()> {
-    // 1. InitializeRequest parses Zed's full `clientCapabilities`, `clientInfo`, and `_meta`.
+    // 1. InitializeRequest parses full `clientCapabilities`, `clientInfo`, and `_meta`.
     let init_req: InitializeRequest =
-        serde_json::from_value(ClientProfile::ZedFull.initialize_params())?;
+        serde_json::from_value(ClientProfile::FullV1.initialize_params())?;
     assert_eq!(init_req.protocol_version, ProtocolVersion::V1);
     assert!(init_req.client_capabilities.fs.read_text_file);
     assert!(init_req.client_capabilities.fs.write_text_file);
     assert!(init_req.client_capabilities.terminal);
     assert_eq!(
         init_req.client_info.as_ref().map(|info| info.name.as_str()),
-        Some("zed-fake-client")
+        Some("acp-fake-client")
     );
     assert_eq!(
         init_req
@@ -817,7 +818,7 @@ fn acp_5_7_schema_surface_empirical_probe() -> TestResult<()> {
     let loc = ToolCallLocation::new("/workspace/src/lib.rs").line(42);
     assert_eq!(serde_json::to_value(&loc)?["line"], 42);
 
-    // 4. NewSessionRequest preserves Zed-forwarded `mcpServers` entries.
+    // 4. NewSessionRequest preserves client-forwarded `mcpServers` entries.
     let new_req: NewSessionRequest = serde_json::from_value(json!({
         "cwd": "/workspace",
         "mcpServers": [

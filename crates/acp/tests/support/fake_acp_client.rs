@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Fake Zed ACP client harness and deterministic mock runtime for contract tests.
+//! Fake ACP client harness and deterministic mock runtime for contract tests.
 //!
-//! Mirrors Zed's real ACP v1 handshake (`clientCapabilities`, `clientInfo`),
+//! Mirrors real ACP v1 editor handshakes (`clientCapabilities`, `clientInfo`),
 //! bidirectional server-to-client request handling, and full JSON-RPC wire
 //! recording so Stages 0–6 can verify protocol behavior without sleeping or
 //! spawning external LLM runtimes.
@@ -35,15 +35,15 @@ pub type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Default bounded timeout for waiting on JSON-RPC frames in contract tests.
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Capability profile advertised by [`FakeZedClient`] during `initialize`.
+/// Capability profile advertised by [`FakeAcpClient`] during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientProfile {
     /// Minimal ACP v1 client advertising no optional capabilities.
     MinimalV1,
-    /// Full Zed-style ACP client advertising `fs`, `terminal`, `auth.terminal`,
+    /// Full-featured ACP client advertising `fs`, `terminal`, `auth.terminal`,
     /// boolean config options, compaction, notices, cursors, elicitation,
     /// subagents, plan, and `_meta.{terminal_output, terminal-auth}`.
-    ZedFull,
+    FullV1,
 }
 
 impl ClientProfile {
@@ -54,7 +54,7 @@ impl ClientProfile {
             Self::MinimalV1 => json!({
                 "protocolVersion": 1
             }),
-            Self::ZedFull => json!({
+            Self::FullV1 => json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {
@@ -85,15 +85,15 @@ impl ClientProfile {
                     }
                 },
                 "clientInfo": {
-                    "name": "zed-fake-client",
-                    "version": "0.180.0-test"
+                    "name": "acp-fake-client",
+                    "version": "1.0.0-test"
                 }
             }),
         }
     }
 }
 
-/// Callback used by [`FakeZedClient`] to answer server-initiated JSON-RPC
+/// Callback used by [`FakeAcpClient`] to answer server-initiated JSON-RPC
 /// requests (`session/request_permission`, `fs/*`, `elicitation/create`, etc.).
 pub type ServerRequestResponder =
     Box<dyn FnMut(&str, &Value) -> Result<Value, (i64, String)> + Send>;
@@ -101,17 +101,17 @@ pub type ServerRequestResponder =
 /// Recorded wire frames observed from the client's perspective.
 #[derive(Debug, Default)]
 pub struct RecordedTraffic {
-    /// Frames transmitted from [`FakeZedClient`] to `kat0-nex0`.
+    /// Frames transmitted from [`FakeAcpClient`] to `kat0-nex0`.
     pub outbound_frames: Vec<Value>,
-    /// Frames received by [`FakeZedClient`] from `kat0-nex0` (responses,
+    /// Frames received by [`FakeAcpClient`] from `kat0-nex0` (responses,
     /// notifications, and server-initiated requests).
     pub inbound_frames: Vec<Value>,
     /// Server-initiated JSON-RPC requests handled during the session.
     pub server_requests: Vec<Value>,
 }
 
-/// Deterministic in-process ACP client mirroring Zed's wire sequences.
-pub struct FakeZedClient {
+/// Deterministic in-process ACP client mirroring real editor wire sequences.
+pub struct FakeAcpClient {
     profile: ClientProfile,
     writer: Option<DuplexStream>,
     reader: BufReader<DuplexStream>,
@@ -121,8 +121,8 @@ pub struct FakeZedClient {
     traffic: RecordedTraffic,
 }
 
-impl FakeZedClient {
-    /// Connects a new [`FakeZedClient`] to `server` over an in-memory duplex
+impl FakeAcpClient {
+    /// Connects a new [`FakeAcpClient`] to `server` over an in-memory duplex
     /// transport using `profile`.
     #[must_use]
     pub fn connect(server: AcpServer, profile: ClientProfile) -> Self {
@@ -358,7 +358,7 @@ fn default_server_request_responder(method: &str, params: &Value) -> Result<Valu
                 }
             }))
         }
-        other => Err((-32601, format!("fake Zed client does not handle '{other}'"))),
+        other => Err((-32601, format!("fake ACP client does not handle '{other}'"))),
     }
 }
 
@@ -490,7 +490,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
     }
 
     fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
-        Box::pin(async move { Ok("zed-mock-1.0".to_owned()) })
+        Box::pin(async move { Ok("acp-mock-1.0".to_owned()) })
     }
 
     fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
@@ -513,7 +513,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
         Box::pin(async move {
             Ok(RuntimeCatalog {
                 runtime_id: self.runtime_id.clone(),
-                binary_version: "zed-mock-1.0".to_owned(),
+                binary_version: "acp-mock-1.0".to_owned(),
                 capabilities: RuntimeCapabilities {
                     load_session: true,
                     resume_session: true,
