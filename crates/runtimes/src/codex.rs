@@ -574,12 +574,31 @@ fn handle_codex_notification(
                 sink(TurnEvent::ThoughtDelta(delta));
             }
         }
+        "item/commandExecution/outputDelta"
+        | "commandExecution/outputDelta"
+        | "item/command/outputDelta" => {
+            if let Some(delta) = extract_string_field(params, &["delta", "output", "text"])
+                && !delta.is_empty()
+            {
+                let call_id = extract_string_field(params, &["itemId", "callId", "id"])
+                    .unwrap_or_else(|| "codex-commandExecution".to_owned());
+                let terminal_id = format!("term-{call_id}");
+                sink(TurnEvent::TerminalOutputDelta {
+                    call_id,
+                    terminal_id,
+                    chunk: delta,
+                });
+            }
+        }
         "item/started" => {
             if let Some(ev) = parse_codex_tool_started(params) {
                 sink(ev);
             }
         }
         "item/completed" => {
+            if let Some(exit_ev) = parse_codex_terminal_exited(params) {
+                sink(exit_ev);
+            }
             if let Some(ev) = parse_codex_tool_completed(params) {
                 sink(ev);
             }
@@ -665,6 +684,26 @@ fn parse_codex_tool_started(params: &Value) -> Option<TurnEvent> {
         status: ToolCallEventStatus::InProgress,
         locations,
         diff,
+    })
+}
+
+fn parse_codex_terminal_exited(params: &Value) -> Option<TurnEvent> {
+    let item = params.get("item").unwrap_or(params);
+    let item_type = extract_string_field(item, &["type"])?;
+    if item_type != "commandExecution" {
+        return None;
+    }
+    let call_id = extract_string_field(item, &["id", "callId"])
+        .unwrap_or_else(|| "codex-commandExecution".to_owned());
+    let exit_code = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
+    Some(TurnEvent::TerminalExited {
+        terminal_id: format!("term-{call_id}"),
+        call_id,
+        exit_code,
+        truncated: false,
     })
 }
 
@@ -1366,6 +1405,13 @@ mod tests {
             &mut sink,
         );
         handle_codex_notification(
+            "item/commandExecution/outputDelta",
+            &json!({ "itemId": "cmd-1", "delta": "running 1 test...\n" }),
+            &mut accumulated,
+            &mut completion,
+            &mut sink,
+        );
+        handle_codex_notification(
             "item/completed",
             &json!({ "item": { "id": "cmd-1", "type": "commandExecution", "exitCode": 101, "aggregatedOutput": "test failed" } }),
             &mut accumulated,
@@ -1400,6 +1446,22 @@ mod tests {
         ));
         assert!(matches!(
             events.get(2),
+            Some(TurnEvent::TerminalOutputDelta {
+                call_id,
+                terminal_id,
+                chunk,
+            }) if call_id == "cmd-1" && terminal_id == "term-cmd-1" && chunk.contains("running 1 test")
+        ));
+        assert!(matches!(
+            events.get(3),
+            Some(TurnEvent::TerminalExited {
+                call_id,
+                exit_code: Some(101),
+                ..
+            }) if call_id == "cmd-1"
+        ));
+        assert!(matches!(
+            events.get(4),
             Some(TurnEvent::ToolCallUpdated {
                 call_id,
                 status: Some(ToolCallEventStatus::Failed),
@@ -1408,7 +1470,7 @@ mod tests {
             }) if call_id == "cmd-1" && out == "test failed"
         ));
         assert!(matches!(
-            events.get(3),
+            events.get(5),
             Some(TurnEvent::PlanUpdated(steps))
                 if steps.len() == 2
                     && steps[0].status == TaskStatus::Completed

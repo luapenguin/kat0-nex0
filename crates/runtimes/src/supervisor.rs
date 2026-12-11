@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 
 /// Default grace period between `SIGTERM` and `SIGKILL` escalation.
 pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -161,19 +162,35 @@ impl ManagedProcess {
     /// timeout. On timeout, executes `SIGTERM -> grace -> SIGKILL` on the whole
     /// process group.
     pub(crate) async fn wait_with_output_timeout(
-        mut self,
+        self,
         timeout: Duration,
         grace: Duration,
         max_output_bytes: usize,
     ) -> Result<CapturedOutput, ProcessRunError> {
+        self.wait_with_streaming_output_timeout(timeout, grace, max_output_bytes, None)
+            .await
+    }
+
+    /// Awaits process completion while streaming incremental stdout/stderr UTF-8
+    /// chunks to an optional bounded channel `chunk_tx`, enforcing
+    /// `max_output_bytes` and a hard timeout with `SIGTERM -> grace -> SIGKILL`.
+    pub(crate) async fn wait_with_streaming_output_timeout(
+        mut self,
+        timeout: Duration,
+        grace: Duration,
+        max_output_bytes: usize,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<CapturedOutput, ProcessRunError> {
         let stdout_pipe = self.child.stdout.take();
         let stderr_pipe = self.child.stderr.take();
+        let stdout_tx = chunk_tx.clone();
+        let stderr_tx = chunk_tx;
 
         let run_future = async {
             let (status, stdout, stderr) = tokio::try_join!(
                 self.child.wait(),
-                read_bounded(stdout_pipe, max_output_bytes),
-                read_bounded(stderr_pipe, max_output_bytes),
+                read_bounded_streaming(stdout_pipe, max_output_bytes, stdout_tx),
+                read_bounded_streaming(stderr_pipe, max_output_bytes, stderr_tx),
             )?;
             Ok::<CapturedOutput, std::io::Error>(CapturedOutput {
                 status,
@@ -262,18 +279,43 @@ impl Drop for ManagedProcess {
     }
 }
 
-async fn read_bounded<R>(reader: Option<R>, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>
+async fn read_bounded_streaming<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+    chunk_tx: Option<mpsc::Sender<String>>,
+) -> Result<Vec<u8>, std::io::Error>
 where
     R: AsyncRead + Unpin,
 {
-    let Some(reader) = reader else {
+    let Some(mut reader) = reader else {
         return Ok(Vec::new());
     };
-    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut limited = reader.take(cap);
-    let mut buf = Vec::new();
-    limited.read_to_end(&mut buf).await?;
-    Ok(buf)
+    let mut collected = Vec::new();
+    let mut scratch = [0_u8; 4096];
+    let mut total_seen = 0_usize;
+
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(total_seen);
+        if remaining > 0 {
+            let take = n.min(remaining);
+            let slice = &scratch[..take];
+            collected.extend_from_slice(slice);
+            total_seen = total_seen.saturating_add(take);
+            if let Some(tx) = &chunk_tx {
+                let text = String::from_utf8_lossy(slice).into_owned();
+                if !text.is_empty() {
+                    let _ = tx.send(text).await;
+                }
+            }
+        }
+        // Keep draining pipe after cap so the child process does not block on
+        // a full OS pipe buffer before exiting cleanly.
+    }
+    Ok(collected)
 }
 
 #[cfg(unix)]

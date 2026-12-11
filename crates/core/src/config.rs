@@ -111,6 +111,12 @@ impl Nex0Config {
                     .to_owned(),
             ));
         }
+        if self.session.max_queued_prompts > 4 {
+            return Err(CoreError::InvalidConfig(format!(
+                "session.max_queued_prompts must be in 0..=4, got {}",
+                self.session.max_queued_prompts
+            )));
+        }
         if self.context.max_handoff_tokens == 0 || self.context.max_handoff_tokens > 128_000 {
             return Err(CoreError::InvalidConfig(
                 "context.max_handoff_tokens must be in 1..=128000".to_owned(),
@@ -342,6 +348,11 @@ pub struct SessionConfig {
     /// when starting or switching `(runtime_id, model_id)`.
     #[serde(default = "default_true")]
     pub announce_active_model: bool,
+    /// Optional bounded FIFO prompt queue depth (`0..=4`, default `0`) for ACP
+    /// clients without a built-in UI queue. Editors like Zed manage their own
+    /// queue and should keep this at `0`.
+    #[serde(default)]
+    pub max_queued_prompts: usize,
 }
 
 impl Default for SessionConfig {
@@ -352,6 +363,7 @@ impl Default for SessionConfig {
             context_handoff: true,
             checkpoint: true,
             announce_active_model: true,
+            max_queued_prompts: 0,
         }
     }
 }
@@ -1074,6 +1086,9 @@ pub struct PayloadLimits {
     /// Maximum byte length emitted per `--trace-wire` diagnostic line.
     #[serde(default = "default_max_trace_line_bytes")]
     pub max_trace_line_bytes: usize,
+    /// Maximum total UTF-8 bytes streamed live for a single agent-owned terminal.
+    #[serde(default = "default_max_terminal_stream_bytes")]
+    pub max_terminal_stream_bytes: usize,
 }
 
 impl Default for PayloadLimits {
@@ -1082,6 +1097,7 @@ impl Default for PayloadLimits {
             max_message_bytes: default_max_message_bytes(),
             max_tool_output_bytes: default_max_tool_output_bytes(),
             max_trace_line_bytes: default_max_trace_line_bytes(),
+            max_terminal_stream_bytes: default_max_terminal_stream_bytes(),
         }
     }
 }
@@ -1102,6 +1118,11 @@ impl PayloadLimits {
         if self.max_trace_line_bytes == 0 {
             return Err(CoreError::InvalidConfig(
                 "limits.max_trace_line_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.max_terminal_stream_bytes == 0 {
+            return Err(CoreError::InvalidConfig(
+                "limits.max_terminal_stream_bytes must be > 0".to_owned(),
             ));
         }
         Ok(())
@@ -1135,6 +1156,10 @@ const fn default_max_message_bytes() -> usize {
 }
 
 const fn default_max_tool_output_bytes() -> usize {
+    524_288
+}
+
+const fn default_max_terminal_stream_bytes() -> usize {
     524_288
 }
 

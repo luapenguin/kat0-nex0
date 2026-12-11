@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -48,11 +48,12 @@ use kat0_nex0_runtimes::jsonrpc::{
 };
 use kat0_nex0_runtimes::{
     AgentRegistry, UnifiedCatalog, capture_workspace_snapshot, probe_configured_runtimes,
+    resolve_linked_git_worktree,
 };
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio::task::JoinSet;
 
 use crate::commands::{
@@ -62,6 +63,7 @@ use crate::config_options::{
     CONFIG_ID_COMPRESSION, CONFIG_ID_FRESH_HANDOFF, CONFIG_ID_MODE, SessionSelection,
     build_config_options_json,
 };
+use crate::elicitation::ElicitationBroker;
 use crate::fs_bridge::{ClientFsBridge, resolve_contained_workspace_path};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
@@ -70,6 +72,7 @@ use crate::permissions::WorkspacePermissionManager;
 use crate::session_lifecycle::{
     handle_session_list, handle_session_resume, handle_session_set_title, maybe_auto_title_session,
 };
+use crate::terminal_stream::AgentTerminalStreamer;
 use crate::updates::{
     build_ephemeral_notice, emit_compaction_completed, emit_compaction_failed,
     emit_compaction_in_progress, emit_notice_if_supported, emit_state_update, emit_usage_update,
@@ -77,6 +80,8 @@ use crate::updates::{
 
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
+/// Bounded drain window for "Send now" (`session/cancel` -> immediate `session/prompt`).
+const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Embedded text resources larger than this threshold are spilled to
 /// `payload_blobs` (`blake3`) when persisting `UserPrompt` in `session_events`.
 const RESOURCE_SPILL_THRESHOLD_BYTES: usize = 4_096;
@@ -95,6 +100,38 @@ pub(crate) struct AnnouncedSessionState {
     pub(crate) mode: Option<String>,
 }
 
+/// Explicit per-session turn execution lifecycle supporting bounded "Send now"
+/// cancel-drain transitions (`Running -> Cancelling -> Idle`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnLifecycle {
+    /// No turn is executing; prompt or config updates may proceed immediately.
+    Idle,
+    /// A turn is actively running.
+    Running { turn_id: TurnId },
+    /// Cancellation was requested for the active turn; awaiting clean drain.
+    Cancelling { turn_id: TurnId },
+}
+
+impl TurnLifecycle {
+    #[must_use]
+    pub(crate) const fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    #[must_use]
+    pub(crate) const fn is_cancelling(&self) -> bool {
+        matches!(self, Self::Cancelling { .. })
+    }
+
+    pub(crate) fn mark_cancelling(&mut self) {
+        if let Self::Running { turn_id } = self {
+            *self = Self::Cancelling {
+                turn_id: turn_id.clone(),
+            };
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LogicalSessionState {
     pub(crate) cwd: CanonicalWorkspaceRoot,
@@ -102,9 +139,31 @@ pub(crate) struct LogicalSessionState {
     pub(crate) native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
     pub(crate) last_announced_model: Option<AnnouncedSessionState>,
     pub(crate) title_set_by_client: bool,
-    pub(crate) turn_in_progress: bool,
-    pub(crate) cancel_requested: bool,
+    pub(crate) lifecycle: TurnLifecycle,
+    pub(crate) turn_released: Arc<Notify>,
+    pub(crate) queued_prompts: usize,
     pub(crate) active_turn: Option<ActiveTurn>,
+}
+
+impl LogicalSessionState {
+    #[must_use]
+    pub(crate) fn new(
+        cwd: CanonicalWorkspaceRoot,
+        selection: SessionSelection,
+        title_set_by_client: bool,
+    ) -> Self {
+        Self {
+            cwd,
+            selection,
+            native_sessions: HashMap::new(),
+            last_announced_model: None,
+            title_set_by_client,
+            lifecycle: TurnLifecycle::Idle,
+            turn_released: Arc::new(Notify::new()),
+            queued_prompts: 0,
+            active_turn: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +176,7 @@ pub(crate) struct ServerState {
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     pub(crate) mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
     pub(crate) permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
+    pub(crate) elicitation_broker: RwLock<Option<Arc<ElicitationBroker>>>,
     pub(crate) active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_identity: RwLock<Option<ClientIdentity>>,
@@ -173,6 +233,7 @@ impl AcpServer {
                 sessions: Mutex::new(HashMap::new()),
                 mcp_manager: RwLock::new(None),
                 permission_manager: RwLock::new(None),
+                elicitation_broker: RwLock::new(None),
                 active_turn_attribution: Arc::new(RwLock::new(None)),
                 client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
                 client_identity: RwLock::new(None),
@@ -219,6 +280,16 @@ impl AcpServer {
         });
 
         let outbound_rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let elicitation_broker = Arc::new(ElicitationBroker::new(
+            Arc::clone(&outbound_rpc),
+            out_tx.clone(),
+            Arc::clone(&self.state.client_capabilities),
+            Arc::clone(&self.state.redactor),
+        ));
+        {
+            let mut slot = self.state.elicitation_broker.write().await;
+            *slot = Some(Arc::clone(&elicitation_broker));
+        }
         let fs_bridge = Arc::new(ClientFsBridge::new(
             Arc::clone(&outbound_rpc),
             Arc::clone(&self.state.client_capabilities),
@@ -232,7 +303,10 @@ impl AcpServer {
             self.state.store.clone(),
             Arc::clone(&self.state.redactor),
             Arc::clone(&outbound_rpc),
+            out_tx.clone(),
+            Arc::clone(&self.state.client_capabilities),
             Some(fs_bridge),
+            elicitation_broker,
         ));
         {
             let mut slot = self.state.permission_manager.write().await;
@@ -390,6 +464,7 @@ impl AcpServer {
             drop(mcp_mgr);
         }
         let _ = self.state.permission_manager.write().await.take();
+        let _ = self.state.elicitation_broker.write().await.take();
         self.state.registry.shutdown_all().await;
 
         drop(outbound_rpc);
@@ -631,6 +706,13 @@ impl AcpServer {
         })?;
 
         let cwd = canonicalize_cwd(&req.cwd)?;
+        if let Some(worktree) = resolve_linked_git_worktree(&cwd) {
+            tracing::debug!(
+                worktree = worktree.worktree_root.as_str(),
+                gitdir_readonly = worktree.gitdir_readonly.as_str(),
+                "detected linked Git worktree with strictly read-only gitdir"
+            );
+        }
         let catalog = self.ensure_catalog().await;
         let mut selection = SessionSelection::initial(
             &catalog,
@@ -679,16 +761,7 @@ impl AcpServer {
             let mut sessions = self.state.sessions.lock().await;
             sessions.insert(
                 session_id.clone(),
-                LogicalSessionState {
-                    cwd,
-                    selection,
-                    native_sessions: HashMap::new(),
-                    last_announced_model: None,
-                    title_set_by_client: false,
-                    turn_in_progress: false,
-                    cancel_requested: false,
-                    active_turn: None,
-                },
+                LogicalSessionState::new(cwd, selection, false),
             );
         }
 
@@ -724,6 +797,13 @@ impl AcpServer {
         let session_id = SessionId::new(req.session_id.0.as_ref())
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let cwd = canonicalize_cwd(&req.cwd)?;
+        if let Some(worktree) = resolve_linked_git_worktree(&cwd) {
+            tracing::debug!(
+                worktree = worktree.worktree_root.as_str(),
+                gitdir_readonly = worktree.gitdir_readonly.as_str(),
+                "detected linked Git worktree with strictly read-only gitdir"
+            );
+        }
         if let Some(ref tp) = traceparent {
             tracing::debug!(
                 session_id = %session_id,
@@ -800,22 +880,17 @@ impl AcpServer {
         let negotiated_caps = *self.state.client_capabilities.read().await;
         let (config_options, active_model) = {
             let mut sessions = self.state.sessions.lock().await;
-            let entry = sessions
-                .entry(session_id.clone())
-                .or_insert_with(|| LogicalSessionState {
-                    cwd: cwd.clone(),
-                    selection: SessionSelection::initial(
+            let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
+                LogicalSessionState::new(
+                    cwd.clone(),
+                    SessionSelection::initial(
                         &catalog,
                         &self.state.config.orchestrator.default_agent,
                         self.state.config.context.compression.enabled,
                     ),
-                    native_sessions: HashMap::new(),
-                    last_announced_model: None,
-                    title_set_by_client: has_existing_title,
-                    turn_in_progress: false,
-                    cancel_requested: false,
-                    active_turn: None,
-                });
+                    has_existing_title,
+                )
+            });
             entry.cwd = cwd;
             for (handle, status) in persisted_runtime_sessions {
                 if status == "active" {
@@ -950,7 +1025,7 @@ impl AcpServer {
                     format!("unknown sessionId '{session_id}'"),
                 ));
             };
-            if session.turn_in_progress || session.active_turn.is_some() {
+            if session.lifecycle.is_active() || session.active_turn.is_some() {
                 return Err(JsonRpcError::new(
                     ERR_INVALID_PARAMS,
                     "cannot switch model, mode, or runtime while a turn is active; cancel first",
@@ -1040,7 +1115,7 @@ impl AcpServer {
                     format!("unknown sessionId '{session_id}'"),
                 ));
             };
-            if session.turn_in_progress || session.active_turn.is_some() {
+            if session.lifecycle.is_active() || session.active_turn.is_some() {
                 return Err(JsonRpcError::new(
                     ERR_INVALID_PARAMS,
                     "cannot switch model, mode, or runtime while a turn is active; cancel first",
@@ -1116,14 +1191,16 @@ impl AcpServer {
         let active_handle = {
             let mut sessions = self.state.sessions.lock().await;
             sessions.get_mut(&session_id).and_then(|s| {
-                if s.turn_in_progress {
-                    s.cancel_requested = true;
-                }
+                s.lifecycle.mark_cancelling();
                 s.active_turn
                     .as_ref()
                     .map(|t| (t.runtime_id.clone(), t.native_session.clone()))
             })
         };
+
+        if let Some(broker) = self.state.elicitation_broker.read().await.clone() {
+            broker.cancel_session_elicitations(&session_id).await;
+        }
 
         if let Some((runtime_id, native_session)) = active_handle
             && let Some(adapter) = self.state.registry.adapter(&runtime_id)
@@ -1161,22 +1238,31 @@ impl AcpServer {
             let _ = mcp_mgr.revoke_all(Some(root)).await;
         }
 
-        // Cancel every active or starting turn bound to the revoked workspace immediately.
-        let active_handles: Vec<(RuntimeId, NativeSessionHandle)> = {
+        // Cancel every active or starting turn and any pending elicitations bound
+        // to the revoked workspace immediately.
+        let (revoked_sessions, active_handles): (
+            Vec<SessionId>,
+            Vec<(RuntimeId, NativeSessionHandle)>,
+        ) = {
             let mut sessions = self.state.sessions.lock().await;
-            sessions
-                .values_mut()
-                .filter(|s| &s.cwd == root)
-                .filter_map(|s| {
-                    if s.turn_in_progress {
-                        s.cancel_requested = true;
+            let mut sids = Vec::new();
+            let mut handles = Vec::new();
+            for (sid, s) in sessions.iter_mut() {
+                if &s.cwd == root {
+                    sids.push(sid.clone());
+                    s.lifecycle.mark_cancelling();
+                    if let Some(t) = s.active_turn.as_ref() {
+                        handles.push((t.runtime_id.clone(), t.native_session.clone()));
                     }
-                    s.active_turn
-                        .as_ref()
-                        .map(|t| (t.runtime_id.clone(), t.native_session.clone()))
-                })
-                .collect()
+                }
+            }
+            (sids, handles)
         };
+        if let Some(broker) = self.state.elicitation_broker.read().await.clone() {
+            for sid in &revoked_sessions {
+                broker.cancel_session_elicitations(sid).await;
+            }
+        }
         for (runtime_id, native_session) in active_handles {
             if let Some(adapter) = self.state.registry.adapter(&runtime_id) {
                 let _ = adapter.cancel_turn(&native_session).await;
@@ -1264,41 +1350,12 @@ async fn execute_session_prompt(
         return execute_local_command(state, out_tx, &session_id, local_cmd).await;
     }
 
-    let (cwd, model, reasoning, mode, compression_enabled, force_fresh_handoff, existing_native) = {
-        let mut sessions = state.sessions.lock().await;
-        let Some(session) = sessions.get_mut(&session_id) else {
-            return Err(JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                format!("unknown sessionId '{session_id}'"),
-            ));
-        };
-        if session.turn_in_progress || session.active_turn.is_some() {
-            return Err(JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                "a turn is already running for this session",
-            ));
-        }
-        let Some(model) = session.selection.model.clone() else {
-            return Err(JsonRpcError::new(
-                ERR_INTERNAL,
-                "no available runtime models discovered for this session",
-            ));
-        };
-        session.turn_in_progress = true;
-        session.cancel_requested = false;
-        let existing = session.native_sessions.get(&model.runtime_id).cloned();
-        let fresh = session.selection.force_fresh_handoff;
-        session.selection.force_fresh_handoff = false;
-        (
-            session.cwd.clone(),
-            model,
-            session.selection.reasoning.clone(),
-            session.selection.mode.clone(),
-            session.selection.compression_enabled,
-            fresh,
-            existing,
-        )
-    };
+    let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
+    let turn_id = TurnId::new(format!("turn-{turn_seq}"))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    let (cwd, model, reasoning, mode, compression_enabled, force_fresh_handoff, existing_native) =
+        reserve_turn_slot(state, &session_id, &turn_id).await?;
 
     let negotiated_caps = *state.client_capabilities.read().await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
@@ -1307,6 +1364,7 @@ async fn execute_session_prompt(
         state,
         out_tx,
         session_id.clone(),
+        turn_id,
         cwd,
         model,
         reasoning,
@@ -1321,13 +1379,14 @@ async fn execute_session_prompt(
     )
     .await;
 
-    // Always release the per-session turn lock and emit `idle` state on every exit path.
+    // Always release the per-session turn lock, wake any bounded waiter
+    // ("Send now" or FIFO queue), and emit `idle` state on every exit path.
     {
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
-            session.turn_in_progress = false;
-            session.cancel_requested = false;
+            session.lifecycle = TurnLifecycle::Idle;
             session.active_turn = None;
+            session.turn_released.notify_waiters();
         }
     }
     emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
@@ -1335,11 +1394,134 @@ async fn execute_session_prompt(
     result
 }
 
+type ReservedTurnContext = (
+    CanonicalWorkspaceRoot,
+    kat0_nex0_core::runtime::ModelDescriptor,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    Option<NativeSessionHandle>,
+);
+
+/// Acquires the exclusive turn slot for `session_id` with bounded "Send now"
+/// cancel-drain waiting (`CANCEL_DRAIN_TIMEOUT`) and optional bounded FIFO
+/// prompt queuing (`session.max_queued_prompts`).
+async fn reserve_turn_slot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<ReservedTurnContext, JsonRpcError> {
+    let max_queued = state.config.session.max_queued_prompts;
+    let queue_timeout = Duration::from_secs(state.config.orchestrator.turn_max_timeout_secs);
+    let mut queued_slot_held = false;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let (wait_notify, wait_deadline) = {
+            let mut sessions = state.sessions.lock().await;
+            let Some(session) = sessions.get_mut(session_id) else {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!("unknown sessionId '{session_id}'"),
+                ));
+            };
+
+            if !session.lifecycle.is_active() && session.active_turn.is_none() {
+                if queued_slot_held {
+                    session.queued_prompts = session.queued_prompts.saturating_sub(1);
+                }
+                let Some(model) = session.selection.model.clone() else {
+                    return Err(JsonRpcError::new(
+                        ERR_INTERNAL,
+                        "no available runtime models discovered for this session",
+                    ));
+                };
+                session.lifecycle = TurnLifecycle::Running {
+                    turn_id: turn_id.clone(),
+                };
+                let existing = session.native_sessions.get(&model.runtime_id).cloned();
+                let fresh = session.selection.force_fresh_handoff;
+                session.selection.force_fresh_handoff = false;
+                return Ok((
+                    session.cwd.clone(),
+                    model,
+                    session.selection.reasoning.clone(),
+                    session.selection.mode.clone(),
+                    session.selection.compression_enabled,
+                    fresh,
+                    existing,
+                ));
+            }
+
+            if session.lifecycle.is_cancelling() {
+                let deadline = *drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + CANCEL_DRAIN_TIMEOUT);
+                (Arc::clone(&session.turn_released), deadline)
+            } else if max_queued > 0 {
+                if !queued_slot_held {
+                    if session.queued_prompts >= max_queued {
+                        return Err(JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "session prompt queue is full (max_queued_prompts = {max_queued})"
+                            ),
+                        ));
+                    }
+                    session.queued_prompts = session.queued_prompts.saturating_add(1);
+                    queued_slot_held = true;
+                }
+                let deadline = *drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + queue_timeout);
+                (Arc::clone(&session.turn_released), deadline)
+            } else {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "a turn is already running for this session",
+                ));
+            }
+        };
+
+        let notified = wait_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        // Re-check immediately after registering the Notify waiter so a release
+        // that raced between dropping the lock and `enable()` is never missed.
+        let already_idle = {
+            let sessions = state.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .is_some_and(|s| !s.lifecycle.is_active() && s.active_turn.is_none())
+        };
+        if already_idle {
+            continue;
+        }
+
+        if tokio::time::timeout_at(wait_deadline, notified)
+            .await
+            .is_err()
+        {
+            if queued_slot_held {
+                let mut sessions = state.sessions.lock().await;
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.queued_prompts = session.queued_prompts.saturating_sub(1);
+                }
+            }
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "previous turn did not finish draining before timeout; please retry",
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_reserved_prompt(
     state: &Arc<ServerState>,
     out_tx: &mpsc::Sender<Value>,
     session_id: SessionId,
+    turn_id: TurnId,
     cwd: CanonicalWorkspaceRoot,
     model: kat0_nex0_core::runtime::ModelDescriptor,
     reasoning: Option<String>,
@@ -1359,9 +1541,6 @@ async fn execute_reserved_prompt(
         ));
     };
 
-    let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
-    let turn_id = TurnId::new(format!("turn-{turn_seq}"))
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     if let Some(ref tp) = traceparent {
         tracing::debug!(
             session_id = %session_id,
@@ -1757,6 +1936,7 @@ async fn execute_reserved_prompt(
         .run_turn(
             input,
             make_turn_sink(
+                negotiated_caps,
                 out_tx,
                 &session_id,
                 &cwd,
@@ -1874,6 +2054,7 @@ async fn execute_reserved_prompt(
                 .run_turn(
                     retry_input,
                     make_turn_sink(
+                        negotiated_caps,
                         out_tx,
                         &session_id,
                         &cwd,
@@ -2190,7 +2371,7 @@ async fn set_active_turn(
             runtime_id: runtime_id.clone(),
             native_session: native_session.clone(),
         });
-        return session.cancel_requested;
+        return session.lifecycle.is_cancelling();
     }
     false
 }
@@ -2403,6 +2584,7 @@ fn sanitize_tool_diff(
 }
 
 fn make_turn_sink(
+    caps: NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     cwd: &CanonicalWorkspaceRoot,
@@ -2415,6 +2597,14 @@ fn make_turn_sink(
     let sink_cwd = cwd.clone();
     let chunk_redactor = redactor.clone();
     let tracker = tracker.clone();
+    let mut terminal_streamer = AgentTerminalStreamer::new(
+        caps,
+        session_id.clone(),
+        cwd.clone(),
+        limits.max_terminal_stream_bytes,
+        redactor.clone(),
+        out_tx.clone(),
+    );
     Box::new(move |event: TurnEvent| {
         let update = match event {
             TurnEvent::TextDelta(text) => {
@@ -2503,6 +2693,23 @@ fn make_turn_sink(
                     fields = fields.content(content_items);
                 }
                 SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields))
+            }
+            TurnEvent::TerminalOutputDelta {
+                call_id,
+                terminal_id,
+                chunk,
+            } => {
+                terminal_streamer.on_chunk(&call_id, &terminal_id, &chunk);
+                return;
+            }
+            TurnEvent::TerminalExited {
+                call_id,
+                terminal_id,
+                exit_code,
+                truncated,
+            } => {
+                terminal_streamer.on_exit(&call_id, &terminal_id, exit_code, truncated);
+                return;
             }
             TurnEvent::PlanUpdated(steps) => {
                 let safe_steps: Vec<PlanStep> = steps

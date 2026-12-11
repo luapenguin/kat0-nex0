@@ -14,8 +14,11 @@ use std::time::Duration;
 
 use cap_std::fs::Dir;
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, targets_personal_credentials};
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, targets_git_metadata, targets_personal_credentials,
+};
 use kat0_nex0_core::runtime::MediatedCommandOutput;
+use tokio::sync::mpsc;
 
 use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
 
@@ -161,6 +164,11 @@ impl WorkspaceSandbox {
         content: &str,
         max_bytes: usize,
     ) -> Result<(), CoreError> {
+        if targets_git_metadata(raw_path) {
+            return Err(CoreError::PermissionDenied(format!(
+                "sandbox refused writing protected Git metadata path '{raw_path}'"
+            )));
+        }
         if content.len() > max_bytes {
             return Err(CoreError::BudgetExceeded {
                 requested: content.len(),
@@ -197,6 +205,22 @@ impl WorkspaceSandbox {
         timeout: Duration,
         max_output_bytes: usize,
     ) -> Result<MediatedCommandOutput, CoreError> {
+        Self::run_command_streaming(root, command, args, timeout, max_output_bytes, None).await
+    }
+
+    /// Executes `command` with separated `args` inside `root` while streaming
+    /// bounded stdout/stderr chunks to an optional bounded channel `chunk_tx`.
+    ///
+    /// Execution always remains strictly inside `WorkspaceSandbox` (never
+    /// delegated to client `terminal/create`).
+    pub async fn run_command_streaming(
+        root: &CanonicalWorkspaceRoot,
+        command: &str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+        chunk_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<MediatedCommandOutput, CoreError> {
         let proc = ManagedProcess::spawn_in_dir(
             command,
             args,
@@ -212,7 +236,12 @@ impl WorkspaceSandbox {
         })?;
 
         match proc
-            .wait_with_output_timeout(timeout, DEFAULT_SHUTDOWN_GRACE, max_output_bytes)
+            .wait_with_streaming_output_timeout(
+                timeout,
+                DEFAULT_SHUTDOWN_GRACE,
+                max_output_bytes,
+                chunk_tx,
+            )
             .await
         {
             Ok(captured) => {
@@ -342,6 +371,42 @@ mod tests {
             );
             assert!(!outside_dir.path().join("pwn.txt").exists());
         }
+
+        // Writes to `.git` metadata inside the workspace are unconditionally blocked.
+        assert!(
+            sandbox
+                .write_text_file(".git/hooks/pre-commit", "#!/bin/sh\necho pwn\n", 65_536)
+                .is_err(),
+            "cap-std sandbox must refuse writing to .git metadata"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sandbox_run_command_streaming_forwards_bounded_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonical_root(&dir)?;
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+
+        let args = vec!["hello-stream-chunk".to_owned()];
+        let out = WorkspaceSandbox::run_command_streaming(
+            &root,
+            "echo",
+            &args,
+            Duration::from_secs(5),
+            1024,
+            Some(tx),
+        )
+        .await?;
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.output.contains("hello-stream-chunk"));
+
+        let mut streamed = String::new();
+        while let Some(chunk) = rx.recv().await {
+            streamed.push_str(&chunk);
+        }
+        assert!(streamed.contains("hello-stream-chunk"));
         Ok(())
     }
 }

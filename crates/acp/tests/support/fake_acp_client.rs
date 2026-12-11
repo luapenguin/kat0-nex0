@@ -282,6 +282,25 @@ impl FakeAcpClient {
         }
     }
 
+    /// Reads frames until a server-initiated JSON-RPC request matching `method`
+    /// arrives and returns it **without** sending a reply (useful for testing
+    /// `session/cancel` while a permission or elicitation prompt is in flight).
+    pub async fn read_until_server_request_unanswered(
+        &mut self,
+        expected_method: &str,
+        timeout: Duration,
+    ) -> TestResult<Value> {
+        loop {
+            let frame = self.read_raw_frame(timeout).await?;
+            if frame.get("method").and_then(Value::as_str) == Some(expected_method)
+                && frame.get("id").is_some()
+            {
+                self.traffic.server_requests.push(frame.clone());
+                return Ok(frame);
+            }
+        }
+    }
+
     /// Closes client stdin (`EOF`) and awaits clean server shutdown within a
     /// bounded timeout.
     pub async fn close_and_join(mut self) -> TestResult<()> {
@@ -430,6 +449,8 @@ pub struct ConfigurableMockRuntime {
     trigger_permission_path: StdMutex<Option<String>>,
     trigger_permission_runtime_decision: StdMutex<PermissionDecision>,
     mediated_fs_action: StdMutex<Option<MockFsAction>>,
+    mediated_command_action: StdMutex<Option<(String, Vec<String>)>>,
+    mediated_elicitation_action: StdMutex<Option<Value>>,
     extra_turn_events: StdMutex<Vec<TurnEvent>>,
     real_input_tokens: StdMutex<Option<u64>>,
     forced_error: StdMutex<Option<CoreError>>,
@@ -464,6 +485,8 @@ impl ConfigurableMockRuntime {
             trigger_permission_path: StdMutex::new(None),
             trigger_permission_runtime_decision: StdMutex::new(PermissionDecision::Ask),
             mediated_fs_action: StdMutex::new(None),
+            mediated_command_action: StdMutex::new(None),
+            mediated_elicitation_action: StdMutex::new(None),
             extra_turn_events: StdMutex::new(Vec::new()),
             real_input_tokens: StdMutex::new(Some(42)),
             forced_error: StdMutex::new(None),
@@ -515,6 +538,22 @@ impl ConfigurableMockRuntime {
         }
     }
 
+    /// Configures a one-shot mediated sandbox command executed via
+    /// `RuntimeHostMediator::run_command` on the next `run_turn` call.
+    pub fn set_mediated_command(&self, cmd: Option<(String, Vec<String>)>) {
+        if let Ok(mut guard) = self.mediated_command_action.lock() {
+            *guard = cmd;
+        }
+    }
+
+    /// Configures a one-shot mediated `elicitation/create` call performed via
+    /// `RuntimeHostMediator::request_elicitation` on the next `run_turn` call.
+    pub fn set_mediated_elicitation(&self, params: Option<Value>) {
+        if let Ok(mut guard) = self.mediated_elicitation_action.lock() {
+            *guard = params;
+        }
+    }
+
     /// Enqueues extra [`TurnEvent`] values emitted through the turn sink on the
     /// next `run_turn` call.
     pub fn set_extra_turn_events(&self, events: Vec<TurnEvent>) {
@@ -531,7 +570,7 @@ impl ConfigurableMockRuntime {
 
     /// Releases a blocked cancelling turn so it returns `TurnState::Cancelled`.
     pub fn release_cancelled_turn(&self) {
-        self.release_cancelled_turn.notify_waiters();
+        self.release_cancelled_turn.notify_one();
     }
 
     /// Returns the number of `cancel_turn` invocations observed.
@@ -660,6 +699,16 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
+        let cmd_action = self
+            .mediated_command_action
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let elicitation_action = self
+            .mediated_elicitation_action
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
         let extra_events: Vec<TurnEvent> = self
             .extra_turn_events
             .lock()
@@ -747,6 +796,34 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 }
             }
 
+            if let Some((cmd, args)) = cmd_action
+                && let Some(mediator) = input.host_mediator.as_ref()
+            {
+                let out = mediator
+                    .run_command(
+                        input.session_id.clone(),
+                        input.workspace_root.clone(),
+                        runtime_id.clone(),
+                        cmd,
+                        args,
+                    )
+                    .await?;
+                fs_suffix.push_str(&format!(" | cmd_out={}", out.output.trim()));
+            }
+
+            if let Some(elicit_params) = elicitation_action
+                && let Some(mediator) = input.host_mediator.as_ref()
+            {
+                let resp = mediator
+                    .request_elicitation(
+                        input.session_id.clone(),
+                        runtime_id.clone(),
+                        elicit_params,
+                    )
+                    .await?;
+                fs_suffix.push_str(&format!(" | elicit={resp}"));
+            }
+
             for ev in extra_events {
                 sink(ev);
             }
@@ -788,7 +865,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
         let cancel_requested = Arc::clone(&self.cancel_requested);
         Box::pin(async move {
             self.cancel_calls.fetch_add(1, Ordering::SeqCst);
-            cancel_requested.notify_waiters();
+            cancel_requested.notify_one();
             Ok(())
         })
     }

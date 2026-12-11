@@ -241,6 +241,22 @@ pub trait RuntimeHostMediator: Send + Sync {
         command: String,
         args: Vec<String>,
     ) -> BoxFuture<'_, Result<MediatedCommandOutput, CoreError>>;
+
+    /// Mediates an `elicitation/create` (`form` or `url`) request originated by
+    /// a child runtime to the frontend ACP client after schema, size, URL, and
+    /// secret-field validation.
+    fn request_elicitation(
+        &self,
+        _session_id: SessionId,
+        _runtime_id: RuntimeId,
+        _params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value, CoreError>> {
+        Box::pin(async move {
+            Err(CoreError::PermissionDenied(
+                "elicitation is not supported by this host mediator".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Maximum number of image blocks accepted in a single ACP `session/prompt` turn.
@@ -779,6 +795,28 @@ pub enum TurnEvent {
         locations: Vec<ToolLocation>,
         /// Optional structured inline file diff emitted by this update.
         diff: Option<ToolDiff>,
+    },
+    /// Incremental redacted terminal output chunk emitted by an agent-owned
+    /// command execution (for example Codex `commandExecution` output delta or
+    /// `WorkspaceSandbox` streaming).
+    TerminalOutputDelta {
+        /// Tool call identifier associated with this command execution.
+        call_id: String,
+        /// Stable terminal identifier bound to this execution.
+        terminal_id: String,
+        /// Raw output chunk (redacted via `StreamingRedactor` before wire emission).
+        chunk: String,
+    },
+    /// Completion status for an agent-owned streaming terminal.
+    TerminalExited {
+        /// Tool call identifier associated with this command execution.
+        call_id: String,
+        /// Stable terminal identifier bound to this execution.
+        terminal_id: String,
+        /// Exit code reported by the process, if terminated normally.
+        exit_code: Option<i32>,
+        /// `true` when stream output was truncated by `PayloadLimits`.
+        truncated: bool,
     },
     /// Full replacement of the agent's current execution plan (`plan`).
     PlanUpdated(Vec<PlanStep>),

@@ -3,7 +3,6 @@
 //! Native ACP session lifecycle handlers: `session/list`, `session/resume`,
 //! `session/set_title`, `session_info_update`, and redacted auto-titling.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -263,22 +262,17 @@ pub(crate) async fn handle_session_resume(
     let negotiated_caps = *state.client_capabilities.read().await;
     let (config_options, active_model) = {
         let mut sessions = state.sessions.lock().await;
-        let entry = sessions
-            .entry(session_id.clone())
-            .or_insert_with(|| LogicalSessionState {
-                cwd: cwd.clone(),
-                selection: SessionSelection::initial(
+        let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
+            LogicalSessionState::new(
+                cwd.clone(),
+                SessionSelection::initial(
                     &catalog,
                     &state.config.orchestrator.default_agent,
                     state.config.context.compression.enabled,
                 ),
-                native_sessions: HashMap::new(),
-                last_announced_model: None,
-                title_set_by_client: summary.title.is_some(),
-                turn_in_progress: false,
-                cancel_requested: false,
-                active_turn: None,
-            });
+                summary.title.is_some(),
+            )
+        });
         entry.cwd = cwd;
         for (handle, status) in persisted_runtime_sessions {
             if status == "active" {

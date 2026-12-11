@@ -10,6 +10,7 @@
 
 pub mod capabilities;
 pub mod config;
+pub mod elicitation;
 pub mod error;
 pub mod mcp;
 pub mod permissions;

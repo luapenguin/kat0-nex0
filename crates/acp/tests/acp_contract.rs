@@ -648,6 +648,7 @@ async fn oversized_frame_is_rejected_without_breaking_connection()
             max_message_bytes: 512,
             max_tool_output_bytes: 1024,
             max_trace_line_bytes: 512,
+            ..PayloadLimits::default()
         },
         ..Nex0Config::default()
     };

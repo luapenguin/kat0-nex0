@@ -18,6 +18,7 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionId as AcpSessionId, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
+use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::config::{FsBackend, PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{
@@ -34,9 +35,11 @@ use kat0_nex0_core::unicode::{
 use kat0_nex0_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 
+use crate::elicitation::ElicitationBroker;
 use crate::mcp_bridge::OutboundClientRpc;
+use crate::terminal_stream::run_sandbox_command_with_live_terminal;
 
 const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -50,7 +53,10 @@ pub struct WorkspacePermissionManager {
     store: AsyncSqliteStore,
     redactor: Arc<RwLock<SecretRedactor>>,
     rpc: Arc<OutboundClientRpc>,
+    out_tx: mpsc::Sender<Value>,
+    client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
+    elicitation_broker: Arc<ElicitationBroker>,
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
     prompt_seq: AtomicU64,
 }
@@ -66,6 +72,7 @@ impl std::fmt::Debug for WorkspacePermissionManager {
 
 impl WorkspacePermissionManager {
     /// Creates a new [`WorkspacePermissionManager`] backed by `store` and `rpc`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub(crate) fn new(
         permissions_cfg: PermissionsConfig,
@@ -74,7 +81,10 @@ impl WorkspacePermissionManager {
         store: AsyncSqliteStore,
         redactor: Arc<RwLock<SecretRedactor>>,
         rpc: Arc<OutboundClientRpc>,
+        out_tx: mpsc::Sender<Value>,
+        client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
         client_fs: Option<Arc<dyn ClientFsDelegate>>,
+        elicitation_broker: Arc<ElicitationBroker>,
     ) -> Self {
         Self {
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone()),
@@ -84,7 +94,10 @@ impl WorkspacePermissionManager {
             store,
             redactor,
             rpc,
+            out_tx,
+            client_capabilities,
             client_fs,
+            elicitation_broker,
             session_trusts: RwLock::new(HashMap::new()),
             prompt_seq: AtomicU64::new(1),
         }
@@ -620,7 +633,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         Box::pin(async move {
             let decision = self
                 .authorize_operation(
-                    session_id,
+                    session_id.clone(),
                     workspace_root.clone(),
                     runtime_id,
                     OperationKind::TerminalCommand {
@@ -636,16 +649,42 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 )));
             }
 
-            let mut out = WorkspaceSandbox::run_command(
+            let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
+            let call_id = format!("sandbox-cmd-{seq}");
+            let terminal_id = format!("nex0-term-{seq}");
+            let caps = *self.client_capabilities.read().await;
+            let redactor = self.redactor.read().await.clone();
+
+            let mut out = run_sandbox_command_with_live_terminal(
+                caps,
+                &self.out_tx,
+                &session_id,
                 &workspace_root,
+                &call_id,
+                &terminal_id,
                 &command,
                 &args,
                 DEFAULT_COMMAND_TIMEOUT,
                 self.limits.max_tool_output_bytes,
+                self.limits.max_terminal_stream_bytes,
+                &redactor,
             )
             .await?;
-            out.output = self.redactor.read().await.redact(&out.output);
+            out.output = redactor.redact(&out.output);
             Ok(out)
+        })
+    }
+
+    fn request_elicitation(
+        &self,
+        session_id: SessionId,
+        _runtime_id: RuntimeId,
+        params: Value,
+    ) -> BoxFuture<'_, Result<Value, CoreError>> {
+        Box::pin(async move {
+            self.elicitation_broker
+                .create_elicitation(&session_id, params)
+                .await
         })
     }
 }
