@@ -58,6 +58,14 @@ enum StoreCommand {
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    ForkSession {
+        source_session_id: SessionId,
+        new_session_id: SessionId,
+        up_to_event_id: Option<EventId>,
+        new_workspace_root: Option<CanonicalWorkspaceRoot>,
+        created_at_ms: i64,
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
     AppendEvent {
         event: NewSessionEvent,
         reply: oneshot::Sender<Result<SessionEvent, CoreError>>,
@@ -701,6 +709,28 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Atomically forks `source_session_id` into `new_session_id`, preserving
+    /// immutable `payload_blobs` references and omitting `runtime_sessions`
+    /// and `checkpoints`.
+    pub async fn fork_session(
+        &self,
+        source_session_id: SessionId,
+        new_session_id: SessionId,
+        up_to_event_id: Option<EventId>,
+        new_workspace_root: Option<CanonicalWorkspaceRoot>,
+        created_at_ms: i64,
+    ) -> Result<usize, CoreError> {
+        self.request(|reply| StoreCommand::ForkSession {
+            source_session_id,
+            new_session_id,
+            up_to_event_id,
+            new_workspace_root,
+            created_at_ms,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -752,6 +782,22 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             reply,
         } => {
             let _ = reply.send(store.touch_session_updated_at(&session_id, updated_at_ms));
+        }
+        StoreCommand::ForkSession {
+            source_session_id,
+            new_session_id,
+            up_to_event_id,
+            new_workspace_root,
+            created_at_ms,
+            reply,
+        } => {
+            let _ = reply.send(store.fork_session(
+                &source_session_id,
+                &new_session_id,
+                up_to_event_id,
+                new_workspace_root.as_ref(),
+                created_at_ms,
+            ));
         }
         StoreCommand::AppendEvent { event, reply } => {
             let _ = reply.send(store.append_event(&event));

@@ -10,6 +10,10 @@ license.workspace = true
 name = "kat0-nex0"
 path = "src/main.rs"
 
+[features]
+default = []
+acp-unstable-v2 = ["kat0-nex0-acp/acp-unstable-v2"]
+
 [dependencies]
 clap.workspace = true
 directories.workspace = true

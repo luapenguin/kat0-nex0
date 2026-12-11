@@ -514,6 +514,101 @@ impl SessionStore for SqliteStore {
         Ok(())
     }
 
+    fn fork_session(
+        &self,
+        source_session_id: &SessionId,
+        new_session_id: &SessionId,
+        up_to_event_id: Option<EventId>,
+        new_workspace_root: Option<&CanonicalWorkspaceRoot>,
+        created_at_ms: i64,
+    ) -> Result<usize, CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|err| {
+            CoreError::Storage(format!("failed to begin fork transaction: {err}"))
+        })?;
+
+        let source_row: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT workspace_root, title FROM sessions WHERE session_id = ?1",
+                params![source_session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| CoreError::Storage(format!("failed to lookup source session: {err}")))?;
+
+        let Some((source_ws, source_title)) = source_row else {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "SessionId",
+                reason: "source session does not exist",
+            });
+        };
+
+        let target_ws = new_workspace_root
+            .map(|r| r.as_str().to_owned())
+            .or(source_ws);
+        let fork_title = source_title
+            .as_deref()
+            .and_then(|t| SessionTitle::from_prompt(&format!("Fork: {t}")))
+            .map(|t| t.as_str().to_owned());
+
+        tx.execute(
+            "INSERT INTO sessions (session_id, workspace_root, title, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![
+                new_session_id.as_str(),
+                target_ws.as_deref(),
+                fork_title.as_deref(),
+                created_at_ms,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to insert forked session: {err}")))?;
+
+        let copied_events = match up_to_event_id {
+            Some(max_id) => {
+                let bound = i64::try_from(max_id.0)
+                    .map_err(|_| CoreError::Storage("up_to_event_id overflow".to_owned()))?;
+                tx.execute(
+                    "INSERT INTO session_events
+                        (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
+                     SELECT ?1, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms
+                     FROM session_events
+                     WHERE session_id = ?2 AND event_id <= ?3
+                     ORDER BY event_id ASC",
+                    params![new_session_id.as_str(), source_session_id.as_str(), bound],
+                )
+                .map_err(|err| CoreError::Storage(format!("failed to copy forked events: {err}")))?
+            }
+            None => tx
+                .execute(
+                    "INSERT INTO session_events
+                        (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
+                     SELECT ?1, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms
+                     FROM session_events
+                     WHERE session_id = ?2
+                     ORDER BY event_id ASC",
+                    params![new_session_id.as_str(), source_session_id.as_str()],
+                )
+                .map_err(|err| CoreError::Storage(format!("failed to copy forked events: {err}")))?,
+        };
+
+        // Copy structured `task_state` while intentionally NOT cloning
+        // `runtime_sessions` or `checkpoints` (clean conservative handoff).
+        tx.execute(
+            "INSERT INTO task_state (task_id, session_id, title, status, updated_at_ms)
+             SELECT task_id, ?1, title, status, updated_at_ms
+             FROM task_state
+             WHERE session_id = ?2",
+            params![new_session_id.as_str(), source_session_id.as_str()],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed to copy forked task_state: {err}")))?;
+
+        tx.commit().map_err(|err| {
+            CoreError::Storage(format!("failed to commit fork transaction: {err}"))
+        })?;
+
+        Ok(copied_events)
+    }
+
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError> {
         let conn = self.lock_conn()?;
         let content_hash = ContentHash::from_bytes(event.content.as_bytes());

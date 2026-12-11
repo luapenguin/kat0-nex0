@@ -61,6 +61,24 @@ impl WorkspaceSandbox {
         &self.root
     }
 
+    fn reject_unix_socket_node(&self, rel: &Path) -> Result<(), CoreError> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::FileTypeExt;
+            if let Ok(meta) = self.dir.symlink_metadata(rel)
+                && meta.file_type().is_socket()
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "sandbox refused access to Unix domain socket '{}'",
+                    rel.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = rel;
+        Ok(())
+    }
+
     /// Resolves `raw_path` (absolute or workspace-relative) into a strictly
     /// relative path inside `self.root`, rejecting traversal (`..`), sibling
     /// prefixes, home expansion (`~`), NUL bytes, and personal credential paths.
@@ -129,6 +147,7 @@ impl WorkspaceSandbox {
     /// blocking symlink escapes, traversal, TOCTOU, and files larger than `max_bytes`.
     pub fn read_text_file(&self, raw_path: &str, max_bytes: usize) -> Result<String, CoreError> {
         let rel = self.normalize_relative_path(raw_path)?;
+        self.reject_unix_socket_node(&rel)?;
         let file = self.dir.open(&rel).map_err(|err| {
             CoreError::PermissionDenied(format!(
                 "sandbox refused reading '{}': {err}",
@@ -176,6 +195,7 @@ impl WorkspaceSandbox {
             });
         }
         let rel = self.normalize_relative_path(raw_path)?;
+        self.reject_unix_socket_node(&rel)?;
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
         {

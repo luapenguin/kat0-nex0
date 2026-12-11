@@ -83,6 +83,19 @@ pub trait SessionStore {
         updated_at_ms: i64,
     ) -> Result<(), CoreError>;
 
+    /// Atomically forks `source_session_id` into `new_session_id`, copying
+    /// `session_events` (up to `up_to_event_id` inclusive when provided) and
+    /// `task_state` while reusing immutable `payload_blobs` and intentionally
+    /// omitting `runtime_sessions` and `checkpoints`.
+    fn fork_session(
+        &self,
+        source_session_id: &SessionId,
+        new_session_id: &SessionId,
+        up_to_event_id: Option<EventId>,
+        new_workspace_root: Option<&CanonicalWorkspaceRoot>,
+        created_at_ms: i64,
+    ) -> Result<usize, CoreError>;
+
     /// Appends an event and returns the persisted event with its monotonic `EventId`.
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError>;
 

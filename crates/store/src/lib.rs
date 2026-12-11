@@ -935,4 +935,97 @@ mod tests {
         assert_eq!(untouched.updated_at_ms, 9_000);
         Ok(())
     }
+
+    #[test]
+    fn fork_session_copies_events_tasks_and_blob_refs_without_cloning_runtime_sessions_or_checkpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let parent = SessionId::new("parent-sess")?;
+        let child = SessionId::new("child-fork")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace/fork-demo")?;
+        let codex = RuntimeId::new("codex")?;
+
+        store.ensure_session(&parent, Some(&root), 1_000)?;
+        let title = SessionTitle::new("Original thread")?;
+        store.update_session_title(&parent, &title, 1_001)?;
+
+        let blob = PayloadBlob::from_bytes(b"large diff payload".to_vec(), 1_002);
+        let blob_hash = blob.blob_hash.clone();
+        store.put_payload_blob(&blob)?;
+
+        let ev1 = store.append_event(&NewSessionEvent {
+            session_id: parent.clone(),
+            turn_id: TurnId::new("t-1")?,
+            runtime_id: codex.clone(),
+            model_id: Some("gpt-5.3".to_owned()),
+            kind: EventKind::UserPrompt,
+            criticality: Criticality::Critical,
+            content: format!("First prompt payload_ref:{}", blob_hash.as_str()),
+            created_at_ms: 1_003,
+        })?;
+        let ev2 = store.append_event(&NewSessionEvent {
+            session_id: parent.clone(),
+            turn_id: TurnId::new("t-2")?,
+            runtime_id: codex.clone(),
+            model_id: Some("gpt-5.3".to_owned()),
+            kind: EventKind::AssistantMessage,
+            criticality: Criticality::Compressible,
+            content: "Second reply after cutoff".to_owned(),
+            created_at_ms: 1_004,
+        })?;
+        store.upsert_task(&TaskItem {
+            task_id: "task-1".to_owned(),
+            session_id: parent.clone(),
+            title: "Verify fork".to_owned(),
+            status: TaskStatus::InProgress,
+            updated_at_ms: 1_005,
+        })?;
+        store.upsert_runtime_session(
+            &parent,
+            &NativeSessionHandle {
+                runtime_id: codex.clone(),
+                native_session_id: "native-parent-1".to_owned(),
+            },
+            "active",
+            1_006,
+        )?;
+        store.set_checkpoint(&Checkpoint {
+            session_id: parent.clone(),
+            runtime_id: codex.clone(),
+            last_confirmed_event_id: ev2.event_id,
+            updated_at_ms: 1_007,
+        })?;
+
+        let copied = store.fork_session(&parent, &child, Some(ev1.event_id), None, 2_000)?;
+        assert_eq!(copied, 1);
+
+        // Child has ev1 only, FTS5 indexed, shared payload_blob accessible, task_state copied,
+        // and ZERO runtime_sessions or checkpoints cloned!
+        let child_events = store.list_events_after(&child, None)?;
+        assert_eq!(child_events.len(), 1);
+        assert!(child_events[0].content.contains("First prompt"));
+        assert!(store.session_references_blob(&child, &blob_hash)?);
+        assert_eq!(
+            store.search_events(&child, "First prompt", 5, None)?.len(),
+            1
+        );
+        assert_eq!(store.list_tasks(&child)?.len(), 1);
+        assert!(store.list_runtime_sessions(&child)?.is_empty());
+        assert!(store.list_checkpoints(&child)?.is_empty());
+
+        // Appending to child never mutates parent.
+        store.append_event(&NewSessionEvent {
+            session_id: child.clone(),
+            turn_id: TurnId::new("t-child")?,
+            runtime_id: codex,
+            model_id: None,
+            kind: EventKind::UserPrompt,
+            criticality: Criticality::Critical,
+            content: "Child-only divergence".to_owned(),
+            created_at_ms: 2_001,
+        })?;
+        assert_eq!(store.list_events_after(&parent, None)?.len(), 2);
+        assert_eq!(store.list_events_after(&child, None)?.len(), 2);
+        Ok(())
+    }
 }

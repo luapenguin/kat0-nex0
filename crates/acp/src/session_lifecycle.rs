@@ -5,12 +5,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use kat0_nex0_core::capabilities::TraceParent;
 use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::session::{
-    MAX_LIST_PAGE_SIZE, OpaqueListCursor, SessionId, SessionTitle, format_epoch_ms_iso8601,
+    EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, SessionId, SessionTitle, format_epoch_ms_iso8601,
 };
 use kat0_nex0_runtimes::UnifiedCatalog;
 use kat0_nex0_runtimes::jsonrpc::{
@@ -23,7 +24,7 @@ use crate::commands::build_available_commands_notification;
 use crate::config_options::{SessionSelection, build_config_options_json};
 use crate::server::{
     LogicalSessionState, ServerState, canonicalize_cwd, now_epoch_ms,
-    process_client_forwarded_mcp_state,
+    process_client_forwarded_mcp_state, random_session_nonce,
 };
 use crate::updates::emit_usage_update;
 
@@ -308,6 +309,210 @@ pub(crate) async fn handle_session_resume(
     }
 
     let mut body = json!({});
+    if !config_options.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("configOptions".to_owned(), Value::Array(config_options));
+    }
+    Ok((body, post_notifications))
+}
+
+/// Handles ACP `session/close`: cancels any active turn or pending elicitation
+/// for `sessionId`, evicts `LogicalSessionState` and ephemeral trusts from
+/// memory without deleting persisted SQLite history, and leaves all other
+/// sessions untouched.
+pub(crate) async fn handle_session_close(
+    state: &Arc<ServerState>,
+    params: Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(raw_session_id) = params.get("sessionId").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "missing string 'sessionId'",
+        ));
+    };
+    let session_id = SessionId::new(raw_session_id)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+
+    let removed = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.remove(&session_id)
+    };
+
+    if let Some(mut closed) = removed {
+        closed.lifecycle.mark_cancelling();
+        closed.turn_released.notify_waiters();
+        if let Some(active) = closed.active_turn
+            && let Some(adapter) = state.registry.adapter(&active.runtime_id)
+        {
+            let _ = adapter.cancel_turn(&active.native_session).await;
+        }
+    }
+
+    if let Some(broker) = state.elicitation_broker.read().await.clone() {
+        broker.cancel_session_elicitations(&session_id).await;
+    }
+    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+        perm_mgr.clear_session_trust(&session_id).await;
+    }
+    state
+        .pending_forwarded_mcp_consent
+        .lock()
+        .await
+        .remove(&session_id);
+
+    Ok(json!({}))
+}
+
+/// Handles ACP `session/fork`: atomically copies persisted `session_events`
+/// (optionally up to `upToEventId` or, under `acp-unstable-v2`, `cursorId`)
+/// and `task_state` into a brand-new `SessionId`, sharing immutable
+/// `payload_blobs` and intentionally omitting `runtime_sessions` and
+/// `checkpoints` so the first turn on the fork builds a clean conservative
+/// handoff.
+pub(crate) async fn handle_session_fork(
+    state: &Arc<ServerState>,
+    params: Value,
+    catalog: UnifiedCatalog,
+) -> Result<(Value, Vec<Value>), JsonRpcError> {
+    let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
+    let Some(raw_source_id) = params.get("sessionId").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "missing string 'sessionId'",
+        ));
+    };
+    let source_id = SessionId::new(raw_source_id)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+
+    let Some(source_summary) = state
+        .store
+        .get_session_summary(source_id.clone())
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+    else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown sessionId '{source_id}'"),
+        ));
+    };
+
+    let target_cwd = match params.get("cwd") {
+        Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd))?,
+        None | Some(Value::Null) => source_summary.workspace_root.ok_or_else(|| {
+            JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "session/fork requires 'cwd' because source session has no workspace root",
+            )
+        })?,
+        Some(_) => {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "session/fork 'cwd' must be a string",
+            ));
+        }
+    };
+
+    let explicit_cutoff = match params.get("upToEventId") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let Some(n) = val.as_u64() else {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "session/fork 'upToEventId' must be a non-negative integer",
+                ));
+            };
+            Some(EventId(n))
+        }
+    };
+
+    #[cfg(feature = "acp-unstable-v2")]
+    let cursor_cutoff = {
+        let sessions = state.sessions.lock().await;
+        let empty = std::collections::HashMap::new();
+        let known = sessions
+            .get(&source_id)
+            .map(|s| &s.fork_cursors)
+            .unwrap_or(&empty);
+        crate::unstable_v2::resolve_fork_cursor_event_id(&params, known)?
+    };
+    #[cfg(not(feature = "acp-unstable-v2"))]
+    let cursor_cutoff: Option<EventId> = None;
+
+    let up_to_event_id = cursor_cutoff.or(explicit_cutoff);
+
+    let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
+    let nonce =
+        random_session_nonce().map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let new_session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    let copied_events = state
+        .store
+        .fork_session(
+            source_id.clone(),
+            new_session_id.clone(),
+            up_to_event_id,
+            Some(target_cwd.clone()),
+            now_epoch_ms(),
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+    tracing::debug!(
+        source = %source_id,
+        forked = %new_session_id,
+        copied_events,
+        "forked logical session atomically without cloning runtime_sessions or checkpoints"
+    );
+
+    let negotiated_caps = *state.client_capabilities.read().await;
+    let initial_selection = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(&source_id)
+            .map(|s| {
+                let mut sel = s.selection.clone();
+                sel.force_fresh_handoff = false;
+                sel
+            })
+            .unwrap_or_else(|| {
+                SessionSelection::initial(
+                    &catalog,
+                    &state.config.orchestrator.default_agent,
+                    state.config.context.compression.enabled,
+                )
+            })
+    };
+    let config_options = build_config_options_json(&catalog, &initial_selection, negotiated_caps);
+
+    {
+        let mut sessions = state.sessions.lock().await;
+        sessions.insert(
+            new_session_id.clone(),
+            LogicalSessionState::new(
+                target_cwd.clone(),
+                initial_selection,
+                source_summary.title.is_some(),
+            ),
+        );
+    }
+
+    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+        mcp_mgr.bind_workspace(Some(target_cwd)).await;
+        mcp_mgr.bind_session(Some(new_session_id.clone())).await;
+    }
+
+    let mut post_notifications = vec![build_available_commands_notification(&new_session_id)];
+    if let Some(mcp_notice) =
+        process_client_forwarded_mcp_state(state, &new_session_id, &forwarded_mcp_names).await
+    {
+        post_notifications.push(mcp_notice);
+    }
+
+    let mut body = json!({
+        "sessionId": new_session_id.as_str(),
+    });
     if !config_options.is_empty()
         && let Some(obj) = body.as_object_mut()
     {

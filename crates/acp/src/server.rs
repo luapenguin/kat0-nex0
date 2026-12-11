@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(feature = "acp-unstable-v2"))]
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CurrentModeUpdate, Diff,
@@ -70,7 +71,8 @@ use crate::mcp_bridge::{
 };
 use crate::permissions::WorkspacePermissionManager;
 use crate::session_lifecycle::{
-    handle_session_list, handle_session_resume, handle_session_set_title, maybe_auto_title_session,
+    handle_session_close, handle_session_fork, handle_session_list, handle_session_resume,
+    handle_session_set_title, maybe_auto_title_session,
 };
 use crate::terminal_stream::AgentTerminalStreamer;
 use crate::updates::{
@@ -143,6 +145,8 @@ pub(crate) struct LogicalSessionState {
     pub(crate) turn_released: Arc<Notify>,
     pub(crate) queued_prompts: usize,
     pub(crate) active_turn: Option<ActiveTurn>,
+    #[cfg(feature = "acp-unstable-v2")]
+    pub(crate) fork_cursors: HashMap<String, EventId>,
 }
 
 impl LogicalSessionState {
@@ -162,6 +166,8 @@ impl LogicalSessionState {
             turn_released: Arc::new(Notify::new()),
             queued_prompts: 0,
             active_turn: None,
+            #[cfg(feature = "acp-unstable-v2")]
+            fork_cursors: HashMap::new(),
         }
     }
 }
@@ -509,6 +515,17 @@ impl AcpServer {
                     Err(err) => Err(err),
                 }
             }
+            "session/close" => handle_session_close(&self.state, params).await,
+            "session/fork" => {
+                let catalog = self.ensure_catalog().await;
+                match handle_session_fork(&self.state, params, catalog).await {
+                    Ok((val, post)) => {
+                        post_notifications = post;
+                        Ok(val)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             "session/set_title" => handle_session_set_title(&self.state, out_tx, params).await,
             "session/set_config_option" => self.handle_set_config_option(out_tx, params).await,
             "session/set_mode" => self.handle_set_mode(out_tx, params).await,
@@ -553,7 +570,12 @@ impl AcpServer {
             .load_session(true)
             .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
             .meta(agent_meta);
-        let resp = InitializeResponse::new(ProtocolVersion::V1)
+        #[cfg(feature = "acp-unstable-v2")]
+        let protocol_version = crate::unstable_v2::negotiate_protocol_version(params);
+        #[cfg(not(feature = "acp-unstable-v2"))]
+        let protocol_version = ProtocolVersion::V1;
+
+        let resp = InitializeResponse::new(protocol_version)
             .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
             .agent_capabilities(caps);
         let mut resp_val = serde_json::to_value(&resp)
@@ -569,6 +591,8 @@ impl AcpServer {
                     "list": {},
                     "resume": {},
                     "title": {},
+                    "close": {},
+                    "fork": {},
                 }),
             );
         }
@@ -1674,6 +1698,28 @@ async fn execute_reserved_prompt(
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     maybe_auto_title_session(state, out_tx, &session_id, &prompt_text).await;
+    let stream_message_id = format!("msg-ev-{}", user_prompt_event.event_id.0);
+
+    #[cfg(feature = "acp-unstable-v2")]
+    {
+        let caps = *state.client_capabilities.read().await;
+        if let Some(cursor_id) = crate::unstable_v2::emit_fork_cursor_update(
+            caps,
+            out_tx,
+            &session_id,
+            user_prompt_event.event_id,
+            &stream_message_id,
+        )
+        .await
+        {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(&session_id) {
+                session
+                    .fork_cursors
+                    .insert(cursor_id, user_prompt_event.event_id);
+            }
+        }
+    }
 
     // Bind local MCP manager to the active session workspace and turn attribution.
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
@@ -1943,6 +1989,7 @@ async fn execute_reserved_prompt(
                 state.config.limits,
                 &turn_redactor,
                 &activity,
+                stream_message_id.clone(),
             ),
         )
         .await
@@ -2061,6 +2108,7 @@ async fn execute_reserved_prompt(
                         state.config.limits,
                         &turn_redactor,
                         &activity,
+                        stream_message_id.clone(),
                     ),
                 )
                 .await
@@ -2583,6 +2631,7 @@ fn sanitize_tool_diff(
     Some(ToolCallContent::Diff(acp_diff))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_turn_sink(
     caps: NegotiatedClientCapabilities,
     out_tx: &mpsc::Sender<Value>,
@@ -2591,6 +2640,7 @@ fn make_turn_sink(
     limits: PayloadLimits,
     redactor: &SecretRedactor,
     tracker: &TurnActivityTracker,
+    message_id: String,
 ) -> TurnEventSink {
     let chunk_tx = out_tx.clone();
     let acp_session_id = AcpSessionId::new(session_id.as_str());
@@ -2606,8 +2656,10 @@ fn make_turn_sink(
         out_tx.clone(),
     );
     Box::new(move |event: TurnEvent| {
+        let mut attach_message_id = false;
         let update = match event {
             TurnEvent::TextDelta(text) => {
+                attach_message_id = true;
                 let safe_text = chunk_redactor.redact(&text);
                 SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
                     TextContent::new(safe_text),
@@ -2734,7 +2786,12 @@ fn make_turn_sink(
             }
         };
         let notif = SessionNotification::new(acp_session_id.clone(), update);
-        if let Ok(notif_val) = serde_json::to_value(&notif) {
+        if let Ok(mut notif_val) = serde_json::to_value(&notif) {
+            if attach_message_id
+                && let Some(upd_obj) = notif_val.get_mut("update").and_then(Value::as_object_mut)
+            {
+                upd_obj.insert("messageId".to_owned(), Value::String(message_id.clone()));
+            }
             let _ = chunk_tx.try_send(build_notification("session/update", notif_val));
         }
     })
@@ -3337,7 +3394,7 @@ pub(crate) fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, Js
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))
 }
 
-fn random_session_nonce() -> Result<String, CoreError> {
+pub(crate) fn random_session_nonce() -> Result<String, CoreError> {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes)
         .map_err(|err| CoreError::Runtime(format!("CSPRNG failed for session id: {err}")))?;

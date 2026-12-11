@@ -174,8 +174,18 @@ async fn render_status(
     state: &Arc<ServerState>,
     session_id: &SessionId,
 ) -> Result<String, JsonRpcError> {
-    let (cwd, runtime_label, model_label, reasoning, mode, compression, fresh_handoff) = {
+    let (
+        cwd,
+        runtime_label,
+        model_label,
+        reasoning,
+        mode,
+        compression,
+        fresh_handoff,
+        active_sessions,
+    ) = {
         let sessions = state.sessions.lock().await;
+        let active_count = sessions.len();
         let Some(session) = sessions.get(session_id) else {
             return Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
@@ -202,6 +212,7 @@ async fn render_status(
                 .unwrap_or_else(|| "none".to_owned()),
             session.selection.compression_enabled,
             session.selection.force_fresh_handoff,
+            active_count,
         )
     };
 
@@ -218,7 +229,7 @@ async fn render_status(
 
     let mut out = format!(
         "[kat0-nex0 status]\n\
-         - session: {session_id}\n\
+         - session: {session_id} (active_in_memory={active_sessions})\n\
          - workspace: {cwd}\n\
          - active runtime/model: {runtime_label}:{model_label} (reasoning={reasoning}, mode={mode})\n\
          - toggles: compression={compression}, fresh_handoff={fresh_handoff}\n"
