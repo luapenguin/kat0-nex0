@@ -391,6 +391,8 @@ mod tests {
                             reasoning_options: vec![],
                             default_reasoning: None,
                         }],
+                        modes: Vec::new(),
+                        default_mode: None,
                         discovered_at_ms: 1_700_000_000_000,
                     })
                 })
@@ -638,6 +640,7 @@ done
                     native_session: codex_sess,
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: Some("high".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "ping".to_owned(),
                     images: Vec::new(),
@@ -698,6 +701,7 @@ done
                     native_session: agy_sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: Some("medium".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "ping".to_owned(),
                     images: Vec::new(),
@@ -1142,6 +1146,7 @@ done
                     native_session: codex_sess,
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "run tests".to_owned(),
                     images: Vec::new(),
@@ -1188,6 +1193,7 @@ done
                     native_session: agy_sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "edit notes".to_owned(),
                     images: Vec::new(),
@@ -1318,6 +1324,7 @@ done
                     native_session: codex_sess,
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "Describe screenshot".to_owned(),
                     images: vec![img.clone()],
@@ -1364,6 +1371,7 @@ done
                     native_session: agy_sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: String::new(),
                     images: vec![img],
@@ -1495,6 +1503,7 @@ done
                     native_session: sess.clone(),
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "active".to_owned(),
                     images: Vec::new(),
@@ -1543,6 +1552,7 @@ done
                     native_session: sess,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "hang".to_owned(),
                     images: Vec::new(),
@@ -1580,6 +1590,7 @@ done
                     native_session: sess2,
                     model_id: "gemini-3-pro".to_owned(),
                     reasoning_effort: None,
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "after-recycle".to_owned(),
                     images: Vec::new(),
@@ -1609,7 +1620,7 @@ done
         use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
         use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
         use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter, SessionConfigRequest};
         use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
         use tempfile::TempDir;
 
@@ -1727,6 +1738,7 @@ done
                     native_session: sess.clone(),
                     model_id: "claude-opus-5-5".to_owned(),
                     reasoning_effort: Some("high".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "who are you".to_owned(),
                     images: Vec::new(),
@@ -1749,6 +1761,7 @@ done
                     native_session: sess.clone(),
                     model_id: "gemini-4-neon".to_owned(),
                     reasoning_effort: Some("xhigh".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "now who are you".to_owned(),
                     images: Vec::new(),
@@ -1764,7 +1777,14 @@ done
         // Switch from gemini-4-neon (xhigh) -> gemini-4-carbon (caps at high):
         // must apply model first and clamp reasoning to runtime's `high` without failing.
         let confirmed = agy
-            .configure_session(&sess, "gemini-4-carbon", Some("xhigh"))
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "gemini-4-carbon",
+                    reasoning_effort: Some("xhigh"),
+                    mode_id: None,
+                },
+            )
             .await?;
         assert_eq!(confirmed.model_id, "gemini-4-carbon");
         assert_eq!(confirmed.reasoning_effort.as_deref(), Some("high"));
@@ -1779,6 +1799,7 @@ done
                     native_session: sess.clone(),
                     model_id: "gemini-4-carbon".to_owned(),
                     reasoning_effort: Some("xhigh".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "confirm clamped".to_owned(),
                     images: Vec::new(),
@@ -1792,7 +1813,14 @@ done
 
         // Negative 1: unknown model returns explicit error (never silently swallowed).
         let err_unknown = agy
-            .configure_session(&sess, "nonexistent-model-xyz", None)
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "nonexistent-model-xyz",
+                    reasoning_effort: None,
+                    mode_id: None,
+                },
+            )
             .await;
         assert!(err_unknown.is_err());
         assert!(
@@ -1805,7 +1833,14 @@ done
 
         // Negative 2: server returning Ok while keeping previous model MUST fail closed.
         let err_unconfirmed = agy
-            .configure_session(&sess, "silent-ignore-model", None)
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "silent-ignore-model",
+                    reasoning_effort: None,
+                    mode_id: None,
+                },
+            )
             .await;
         assert!(err_unconfirmed.is_err());
         assert!(
@@ -1829,7 +1864,7 @@ done
         use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
         use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
         use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
-        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter, SessionConfigRequest};
         use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
         use tempfile::TempDir;
 
@@ -1904,6 +1939,7 @@ done
                     native_session: sess.clone(),
                     model_id: "gpt-5.3-codex".to_owned(),
                     reasoning_effort: Some("high".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "first".to_owned(),
                     images: Vec::new(),
@@ -1917,7 +1953,14 @@ done
         assert_eq!(out1.confirmed_model_id.as_deref(), Some("gpt-5.3-codex"));
 
         let cfg = codex
-            .configure_session(&sess, "gpt-6.2-sol", Some("low"))
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "gpt-6.2-sol",
+                    reasoning_effort: Some("low"),
+                    mode_id: None,
+                },
+            )
             .await?;
         assert_eq!(cfg.model_id, "gpt-6.2-sol");
         assert_eq!(cfg.reasoning_effort.as_deref(), Some("low"));
@@ -1931,6 +1974,7 @@ done
                     native_session: sess,
                     model_id: "gpt-6.2-sol".to_owned(),
                     reasoning_effort: Some("low".to_owned()),
+                    mode_id: None,
                     handoff_context: None,
                     prompt: "second".to_owned(),
                     images: Vec::new(),

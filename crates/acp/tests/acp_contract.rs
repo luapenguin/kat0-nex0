@@ -142,6 +142,8 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     reasoning_options: self.reasoning.clone(),
                     default_reasoning: self.reasoning.first().map(|r| r.id.clone()),
                 }],
+                modes: Vec::new(),
+                default_mode: None,
                 discovered_at_ms: 1_700_000_000_000,
             })
         })
@@ -1537,6 +1539,8 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
                     }],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_700_000_000_000,
                 })
             })
@@ -1851,6 +1855,8 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
                     }],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_700_000_000_000,
                 })
             })
@@ -2791,6 +2797,8 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
                     }],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_700_000_000_000,
                 })
             })
@@ -3029,7 +3037,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
 #[tokio::test]
 async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_model_id_and_fails_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::runtime::ConfirmedSessionConfig;
+    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
 
     struct StatefulModelSwitchAdapter {
         runtime_id: RuntimeId,
@@ -3106,6 +3114,8 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                             default_reasoning: None,
                         },
                     ],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_750_000_000_000,
                 })
             })
@@ -3135,11 +3145,11 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
         fn configure_session(
             &self,
             _native_session: &NativeSessionHandle,
-            model_id: &str,
-            reasoning_effort: Option<&str>,
+            config: SessionConfigRequest<'_>,
         ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
-            let model_owned = model_id.to_owned();
-            let reasoning_owned = reasoning_effort.map(str::to_owned);
+            let model_owned = config.model_id.to_owned();
+            let reasoning_owned = config.reasoning_effort.map(str::to_owned);
+            let mode_owned = config.mode_id.map(str::to_owned);
             if let Ok(mut calls) = self.configure_calls.lock() {
                 calls.push((model_owned.clone(), reasoning_owned.clone()));
             }
@@ -3157,6 +3167,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                 Ok(ConfirmedSessionConfig {
                     model_id: model_owned,
                     reasoning_effort: reasoning_owned,
+                    confirmed_mode_id: mode_owned,
                     verified_by_runtime: true,
                 })
             })
@@ -3427,7 +3438,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
 #[tokio::test]
 async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kat0_nex0_core::runtime::ConfirmedSessionConfig;
+    use kat0_nex0_core::runtime::{ConfirmedSessionConfig, SessionConfigRequest};
 
     struct EphemeralNativeAdapter {
         runtime_id: RuntimeId,
@@ -3492,6 +3503,8 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                             default_reasoning: Some("high".to_owned()),
                         },
                     ],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_750_000_000_000,
                 })
             })
@@ -3528,8 +3541,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
         fn configure_session(
             &self,
             native_session: &NativeSessionHandle,
-            model_id: &str,
-            reasoning_effort: Option<&str>,
+            config: SessionConfigRequest<'_>,
         ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
             let is_live = self
                 .live_sessions
@@ -3544,8 +3556,9 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                     )))
                 });
             }
-            let model_owned = model_id.to_owned();
-            let reasoning_owned = reasoning_effort.map(str::to_owned);
+            let model_owned = config.model_id.to_owned();
+            let reasoning_owned = config.reasoning_effort.map(str::to_owned);
+            let mode_owned = config.mode_id.map(str::to_owned);
             if let Ok(mut guard) = self.active_model.lock() {
                 *guard = model_owned.clone();
             }
@@ -3553,6 +3566,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                 Ok(ConfirmedSessionConfig {
                     model_id: model_owned,
                     reasoning_effort: reasoning_owned,
+                    confirmed_mode_id: mode_owned,
                     verified_by_runtime: true,
                 })
             })

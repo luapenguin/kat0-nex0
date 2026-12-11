@@ -93,6 +93,8 @@ impl RuntimeAdapter for ResilienceMockAdapter {
                     reasoning_options: Vec::new(),
                     default_reasoning: None,
                 }],
+                modes: Vec::new(),
+                default_mode: None,
                 discovered_at_ms: 1_700_000_000_000,
             })
         })
@@ -620,6 +622,8 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
                     }],
+                    modes: Vec::new(),
+                    default_mode: None,
                     discovered_at_ms: 1_700_000_000_000,
                 })
             })
