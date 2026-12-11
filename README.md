@@ -79,7 +79,25 @@ Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_versi
 
 Rather than asking the LLM to self-report its identity, `kat0-nex0` verifies model and mode selection at the protocol boundary:
 
-- **In Zed:** `kat0-nex0` exposes native `Model`, `Reasoning`, and `Mode` (`category: "mode"`, via `session/set_config_option` and `session/set_mode`) selectors strictly reflecting what each active runtime advertises (omitting unsupported options without synthesizing fake ones, while keeping `WorkspacePermissionManager` permissions strictly enforced as `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`). When starting a session or switching `(runtime, model, reasoning, mode)`, `kat0-nex0` emits a concise, runtime-confirmed thought banner (`[kat0-nex0] active: <runtime> · <model> (confirmed by runtime, ...)` or `[kat0-nex0] handoff: ...`), controlled by `session.announce_active_model` (default `true`) and never written into `session_events`.
+- **In Zed:** `kat0-nex0` exposes native `Model`, `Reasoning`, and `Mode` (`category: "mode"`, via `session/set_config_option` and `session/set_mode`) selectors strictly reflecting what each active runtime advertises (omitting unsupported options without synthesizing fake ones, while keeping `WorkspacePermissionManager` permissions strictly enforced as `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`), plus session composer toggles `nex0_compression` (local LLMLingua-2 compression) and `nex0_fresh_handoff` (one-shot full handoff reconstruction) using native ACP booleans when negotiated (degrading to `select` `on`/`off` on older clients). When starting a session or switching `(runtime, model, reasoning, mode)`, `kat0-nex0` emits a concise, runtime-confirmed thought banner (`[kat0-nex0] active: <runtime> · <model> (confirmed by runtime, ...)` or `[kat0-nex0] handoff: ...`), controlled by `session.announce_active_model` (default `true`) and never written into `session_events`.
+- **Recommended Zed `settings.json` snippet (`default_config_options`):**
+
+```json
+{
+  "agent_servers": {
+    "kat0-nex0": {
+      "command": "/path/to/kat0-nex0",
+      "args": ["acp"],
+      "default_config_options": {
+        "model": "codex:gpt-5.3-codex",
+        "mode": "default",
+        "nex0_compression": true
+      }
+    }
+  }
+}
+```
+
 - **In the CLI:** `kat0-nex0 session show <session_id>` displays `@ <runtime>/<model>` for every persisted event and token-metric row (falling back to `@ <runtime>` on legacy pre-v5 rows).
 - **On the wire:** launch with `kat0-nex0 --trace-wire acp` to inspect secret-redacted JSON-RPC exchanges (`session/set_config_option`, `session/set_mode`, `turn/start`, `session/prompt`) directly.
 

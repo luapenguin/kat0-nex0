@@ -14,5 +14,6 @@ mod config_options;
 mod mcp_bridge;
 mod permissions;
 mod server;
+mod updates;
 
 pub use server::AcpServer;

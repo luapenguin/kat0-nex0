@@ -11,11 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
-    CurrentModeUpdate, Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    PromptCapabilities, PromptRequest, PromptResponse, SessionConfigOption,
-    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CurrentModeUpdate,
+    EmbeddedResourceResource, Implementation, InitializeResponse, LoadSessionRequest,
+    NewSessionRequest, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
+    PromptRequest, PromptResponse, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
     StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
@@ -30,9 +29,9 @@ use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
-    MAX_PROMPT_IMAGES, NativeSessionHandle, PlanStep, PlanStepPriority, PromptImage, PromptInput,
-    RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
-    TurnEventSink,
+    MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, NativeSessionHandle, PlanStep, PlanStepPriority,
+    PromptImage, PromptInput, PromptResource, RuntimeHostMediator, SessionConfigRequest,
+    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, extract_file_uri_path,
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
@@ -46,21 +45,33 @@ use kat0_nex0_runtimes::jsonrpc::{
     build_notification, build_response_err, build_response_ok, parse_frame, read_bounded_line,
     write_bounded_frame,
 };
-use kat0_nex0_runtimes::{AgentRegistry, UnifiedCatalog, capture_workspace_snapshot};
+use kat0_nex0_runtimes::{
+    AgentRegistry, UnifiedCatalog, capture_workspace_snapshot, probe_configured_runtimes,
+};
 use kat0_nex0_store::AsyncSqliteStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use crate::config_options::{CONFIG_ID_MODE, SessionSelection, build_config_options};
+use crate::config_options::{
+    CONFIG_ID_COMPRESSION, CONFIG_ID_FRESH_HANDOFF, CONFIG_ID_MODE, SessionSelection,
+    build_config_options_json,
+};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
 };
 use crate::permissions::WorkspacePermissionManager;
+use crate::updates::{
+    build_ephemeral_notice, emit_compaction_completed, emit_compaction_failed,
+    emit_compaction_in_progress, emit_notice_if_supported, emit_state_update, emit_usage_update,
+};
 
 /// Upper bound on queued outbound ACP frames to provide backpressure.
 const OUTBOUND_QUEUE_CAPACITY: usize = 128;
+/// Embedded text resources larger than this threshold are spilled to
+/// `payload_blobs` (`blake3`) when persisting `UserPrompt` in `session_events`.
+const RESOURCE_SPILL_THRESHOLD_BYTES: usize = 4_096;
 
 #[derive(Debug)]
 struct ActiveTurn {
@@ -106,6 +117,7 @@ struct ServerState {
     db_path: Option<PathBuf>,
     next_session_seq: AtomicU64,
     next_turn_seq: AtomicU64,
+    next_compaction_seq: AtomicU64,
 }
 
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nex0`'s
@@ -161,6 +173,7 @@ impl AcpServer {
                 db_path,
                 next_session_seq: AtomicU64::new(1),
                 next_turn_seq: AtomicU64::new(1),
+                next_compaction_seq: AtomicU64::new(1),
             }),
             tracer,
         }
@@ -374,6 +387,7 @@ impl AcpServer {
         let mut post_notification = None;
         let outcome = match method {
             "initialize" => self.handle_initialize(&params).await,
+            "auth/status" => self.handle_auth_status().await,
             "session/new" => match self.handle_session_new(params).await {
                 Ok((val, post)) => {
                     post_notification = post;
@@ -420,24 +434,104 @@ impl AcpServer {
                 notices = negotiated.session_notices,
                 compaction = negotiated.session_compaction,
                 auth_terminal = negotiated.auth_terminal,
+                boolean_opts = negotiated.config_options_boolean,
                 "negotiated ACP client capabilities"
             );
         }
 
         let mut agent_meta = serde_json::Map::new();
-        agent_meta.insert(
-            "nex0".to_owned(),
-            serde_json::json!({ "workspaceRevoke": 1 }),
-        );
+        agent_meta.insert("nex0".to_owned(), json!({ "workspaceRevoke": 1 }));
         let caps = AgentCapabilities::new()
             .load_session(true)
-            .prompt_capabilities(PromptCapabilities::new().image(true))
+            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
             .meta(agent_meta);
         let resp = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
             .agent_capabilities(caps);
-        serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+        let mut resp_val = serde_json::to_value(&resp)
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
+
+        if negotiated.auth_terminal {
+            let auth_methods = self.build_terminal_auth_methods();
+            if !auth_methods.is_empty()
+                && let Some(obj) = resp_val.as_object_mut()
+            {
+                obj.insert("authMethods".to_owned(), Value::Array(auth_methods));
+            }
+        }
+        Ok(resp_val)
+    }
+
+    fn build_terminal_auth_methods(&self) -> Vec<Value> {
+        let mut methods = Vec::new();
+        for (name, cfg) in &self.state.config.agents {
+            if !cfg.enabled {
+                continue;
+            }
+            let method_id = format!("{name}-login");
+            let label = format!("Log in to {name} ({} login)", cfg.command);
+            methods.push(json!({
+                "id": method_id,
+                "name": label,
+                "description": format!(
+                    "Run official '{} login' directly in the editor terminal (kat0-nex0 never reads OAuth tokens)",
+                    cfg.command
+                ),
+                "type": "terminal",
+                "args": ["login"],
+                "_meta": {
+                    "terminal-auth": {
+                        "command": cfg.command,
+                        "args": ["login"],
+                        "label": label,
+                    }
+                }
+            }));
+        }
+        methods
+    }
+
+    async fn handle_auth_status(&self) -> Result<Value, JsonRpcError> {
+        let probes = probe_configured_runtimes(&self.state.config).await;
+        let cached_catalog = self.state.catalog.lock().await.clone();
+        let redactor = self.state.redactor.read().await.clone();
+
+        let mut runtimes = Vec::with_capacity(probes.len());
+        let mut any_ready = false;
+        for probe in probes {
+            if !probe.enabled {
+                continue;
+            }
+            let discovery_failure = cached_catalog.as_ref().and_then(|cat| {
+                cat.failures
+                    .iter()
+                    .find(|f| f.runtime_id.as_str() == probe.name)
+                    .map(|f| redactor.redact(&f.reason))
+            });
+            let auth_failed = discovery_failure.as_deref().is_some_and(|reason| {
+                let lower = reason.to_ascii_lowercase();
+                lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized")
+            });
+            let authenticated = probe.available && !auth_failed;
+            if authenticated {
+                any_ready = true;
+            }
+            let detail = discovery_failure.or_else(|| probe.detail.map(|d| redactor.redact(&d)));
+            runtimes.push(json!({
+                "runtimeId": probe.name,
+                "available": probe.available,
+                "authenticated": authenticated,
+                "version": probe.version,
+                "loginMethodId": format!("{}-login", probe.name),
+                "loginCommand": format!("{} login", probe.command),
+                "detail": detail,
+            }));
+        }
+
+        Ok(json!({
+            "authenticated": any_ready,
+            "runtimes": runtimes,
+        }))
     }
 
     async fn ensure_catalog(&self) -> UnifiedCatalog {
@@ -457,7 +551,11 @@ impl AcpServer {
     ) -> Result<(Value, Option<Value>), JsonRpcError> {
         let traceparent = TraceParent::from_meta_params(&params);
         let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
-        let initial_opts: Vec<(String, String)> = match params.get("configOptions") {
+        enum InitialConfigVal {
+            Str(String),
+            Bool(bool),
+        }
+        let initial_opts: Vec<(String, InitialConfigVal)> = match params.get("configOptions") {
             Some(Value::Array(arr)) => {
                 let mut parsed = Vec::with_capacity(arr.len());
                 for entry in arr {
@@ -467,13 +565,17 @@ impl AcpServer {
                             "configOptions entry missing string 'configId'",
                         ));
                     };
-                    let Some(value) = entry.get("value").and_then(Value::as_str) else {
-                        return Err(JsonRpcError::new(
-                            ERR_INVALID_PARAMS,
-                            "configOptions entry missing string 'value'",
-                        ));
+                    let val = match entry.get("value") {
+                        Some(Value::String(s)) => InitialConfigVal::Str(s.clone()),
+                        Some(Value::Bool(b)) => InitialConfigVal::Bool(*b),
+                        _ => {
+                            return Err(JsonRpcError::new(
+                                ERR_INVALID_PARAMS,
+                                "configOptions entry missing string or boolean 'value'",
+                            ));
+                        }
                     };
-                    parsed.push((config_id.to_owned(), value.to_owned()));
+                    parsed.push((config_id.to_owned(), val));
                 }
                 parsed
             }
@@ -486,13 +588,19 @@ impl AcpServer {
 
         let cwd = canonicalize_cwd(&req.cwd)?;
         let catalog = self.ensure_catalog().await;
-        let mut selection =
-            SessionSelection::initial(&catalog, &self.state.config.orchestrator.default_agent);
+        let mut selection = SessionSelection::initial(
+            &catalog,
+            &self.state.config.orchestrator.default_agent,
+            self.state.config.context.compression.enabled,
+        );
 
         // Apply optional initial configOptions entries if provided.
-        for (config_id, value) in &initial_opts {
+        for (config_id, val) in &initial_opts {
             // Per ACP session-options spec: well-formed unknown values are ignored on setup.
-            let _ = selection.apply(&catalog, config_id, value);
+            let _ = match val {
+                InitialConfigVal::Str(s) => selection.apply(&catalog, config_id, s),
+                InitialConfigVal::Bool(b) => selection.apply_bool(config_id, *b),
+            };
         }
 
         let seq = self.state.next_session_seq.fetch_add(1, Ordering::Relaxed);
@@ -515,7 +623,8 @@ impl AcpServer {
             .await
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
-        let config_options = build_config_options(&catalog, &selection);
+        let negotiated_caps = *self.state.client_capabilities.read().await;
+        let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
 
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
             mcp_mgr.bind_workspace(Some(cwd.clone())).await;
@@ -542,12 +651,14 @@ impl AcpServer {
             .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
             .await;
 
-        let mut resp = NewSessionResponse::new(AcpSessionId::new(session_id.as_str()));
-        if !config_options.is_empty() {
-            resp = resp.config_options(config_options);
+        let mut body = json!({
+            "sessionId": session_id.as_str(),
+        });
+        if !config_options.is_empty()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("configOptions".to_owned(), Value::Array(config_options));
         }
-        let body = serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
         Ok((body, post_notif))
     }
 
@@ -627,7 +738,8 @@ impl AcpServer {
         }
 
         let catalog = self.ensure_catalog().await;
-        let config_options = {
+        let negotiated_caps = *self.state.client_capabilities.read().await;
+        let (config_options, active_model) = {
             let mut sessions = self.state.sessions.lock().await;
             let entry = sessions
                 .entry(session_id.clone())
@@ -636,6 +748,7 @@ impl AcpServer {
                     selection: SessionSelection::initial(
                         &catalog,
                         &self.state.config.orchestrator.default_agent,
+                        self.state.config.context.compression.enabled,
                     ),
                     native_sessions: HashMap::new(),
                     last_announced_model: None,
@@ -652,19 +765,40 @@ impl AcpServer {
                         .or_insert(handle);
                 }
             }
-            build_config_options(&catalog, &entry.selection)
+            (
+                build_config_options_json(&catalog, &entry.selection, negotiated_caps),
+                entry.selection.model.clone(),
+            )
         };
+
+        // Emit `usage_update` on session/load strictly when real runtime token
+        // usage and a known positive model context window are available.
+        if let Some(model) = active_model
+            && let Some(window_size) = model.context_window_tokens.filter(|s| *s > 0)
+            && let Ok(metrics) = self
+                .state
+                .store
+                .list_token_metrics(session_id.clone())
+                .await
+            && let Some(real_used) = metrics
+                .iter()
+                .rev()
+                .find(|m| m.runtime_id == model.runtime_id && m.real_input_tokens.is_some())
+                .and_then(|m| m.real_input_tokens)
+        {
+            emit_usage_update(out_tx, &session_id, real_used, window_size).await;
+        }
 
         let post_notif = self
             .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
             .await;
 
-        let mut resp = LoadSessionResponse::new();
-        if !config_options.is_empty() {
-            resp = resp.config_options(config_options);
+        let mut body = json!({});
+        if !config_options.is_empty()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("configOptions".to_owned(), Value::Array(config_options));
         }
-        let body = serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
         Ok((body, post_notif))
     }
 
@@ -678,8 +812,9 @@ impl AcpServer {
         }
 
         let policy = self.state.config.mcp.client_forwarded;
-        let names_joined = forwarded_names.join(", ");
-        let safe_names = self.state.redactor.read().await.redact(&names_joined);
+        let caps = *self.state.client_capabilities.read().await;
+        let redactor = self.state.redactor.read().await.clone();
+        let safe_names = redactor.redact(&forwarded_names.join(", "));
 
         match policy {
             ClientForwardedMcpPolicy::Ignore => None,
@@ -688,10 +823,14 @@ impl AcpServer {
                 let description = format!(
                     "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
                 );
-                Some(
-                    self.build_ephemeral_notice(session_id, title, &description)
-                        .await,
-                )
+                Some(build_ephemeral_notice(
+                    caps,
+                    session_id,
+                    "info",
+                    title,
+                    &description,
+                    &redactor,
+                ))
             }
             ClientForwardedMcpPolicy::ImportWithConsent => {
                 self.state
@@ -703,48 +842,15 @@ impl AcpServer {
                 let description = format!(
                     "Staged client-forwarded MCP server(s) awaiting explicit consent before local import: {safe_names}. Client env/headers are never persisted or logged."
                 );
-                Some(
-                    self.build_ephemeral_notice(session_id, title, &description)
-                        .await,
-                )
+                Some(build_ephemeral_notice(
+                    caps,
+                    session_id,
+                    "info",
+                    title,
+                    &description,
+                    &redactor,
+                ))
             }
-        }
-    }
-
-    async fn build_ephemeral_notice(
-        &self,
-        session_id: &SessionId,
-        title: &str,
-        description: &str,
-    ) -> Value {
-        let caps = *self.state.client_capabilities.read().await;
-        let safe_title = self.state.redactor.read().await.redact(title);
-        let safe_desc = self.state.redactor.read().await.redact(description);
-
-        if caps.session_notices {
-            build_notification(
-                "session/update",
-                serde_json::json!({
-                    "sessionId": session_id.as_str(),
-                    "update": {
-                        "sessionUpdate": "notice",
-                        "severity": "info",
-                        "title": safe_title,
-                        "description": safe_desc,
-                    }
-                }),
-            )
-        } else {
-            let notif = SessionNotification::new(
-                AcpSessionId::new(session_id.as_str()),
-                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(format!("[kat0-nex0] {safe_title}: {safe_desc}\n")),
-                ))),
-            );
-            build_notification(
-                "session/update",
-                serde_json::to_value(&notif).unwrap_or_else(|_| serde_json::json!({})),
-            )
         }
     }
 
@@ -765,19 +871,21 @@ impl AcpServer {
                 "missing string 'configId'",
             ));
         };
-        let Some(value) = params.get("value").and_then(Value::as_str) else {
-            return Err(JsonRpcError::new(
-                ERR_INVALID_PARAMS,
-                "missing string 'value'",
-            ));
+        let value = match params.get("value") {
+            Some(Value::String(s)) => ConfigMutationValue::Str(s.as_str()),
+            Some(Value::Bool(b)) => ConfigMutationValue::Bool(*b),
+            _ => {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "missing string or boolean 'value'",
+                ));
+            }
         };
 
         let updated_options = self
             .apply_config_option_mutation(out_tx, raw_session_id, config_id, value)
             .await?;
-        let resp = SetSessionConfigOptionResponse::new(updated_options);
-        serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+        Ok(json!({ "configOptions": updated_options }))
     }
 
     async fn handle_set_mode(
@@ -799,9 +907,14 @@ impl AcpServer {
         };
 
         let _ = self
-            .apply_config_option_mutation(out_tx, raw_session_id, CONFIG_ID_MODE, mode_id)
+            .apply_config_option_mutation(
+                out_tx,
+                raw_session_id,
+                CONFIG_ID_MODE,
+                ConfigMutationValue::Str(mode_id),
+            )
             .await?;
-        Ok(serde_json::json!({}))
+        Ok(json!({}))
     }
 
     async fn apply_config_option_mutation(
@@ -809,11 +922,12 @@ impl AcpServer {
         out_tx: &mpsc::Sender<Value>,
         raw_session_id: &str,
         config_id: &str,
-        value: &str,
-    ) -> Result<Vec<SessionConfigOption>, JsonRpcError> {
+        value: ConfigMutationValue<'_>,
+    ) -> Result<Vec<Value>, JsonRpcError> {
         let session_id = SessionId::new(raw_session_id)
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let catalog = self.ensure_catalog().await;
+        let is_local_toggle = matches!(config_id, CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF);
 
         // 1. Validate the requested selection against a cloned copy without holding
         //    the sessions lock across any runtime RPC.
@@ -832,23 +946,26 @@ impl AcpServer {
                 ));
             }
             let mut candidate = session.selection.clone();
-            candidate
-                .apply(&catalog, config_id, value)
-                .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
-            let native = candidate
-                .model
-                .as_ref()
-                .and_then(|m| session.native_sessions.get(&m.runtime_id))
-                .cloned();
+            match value {
+                ConfigMutationValue::Str(s) => candidate.apply(&catalog, config_id, s),
+                ConfigMutationValue::Bool(b) => candidate.apply_bool(config_id, b),
+            }
+            .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
+            let native = if is_local_toggle {
+                None
+            } else {
+                candidate
+                    .model
+                    .as_ref()
+                    .and_then(|m| session.native_sessions.get(&m.runtime_id))
+                    .cloned()
+            };
             (candidate, native)
         };
 
         // 2. If the target runtime already has an open native session, synchronize
-        //    the change immediately. If the native session was lost (e.g. after
-        //    `session/load` across restarts or runtime auto-update), mark it
-        //    `"lost"` and evict it so the next turn transparently reconstructs
-        //    context on a fresh native session. Any other rejection fails closed
-        //    so the editor selector never diverges from the real active state.
+        //    the change immediately. Local-only composer toggles skip runtime RPCs
+        //    so initial `default_config_options` bursts remain fast and idempotent.
         let mut lost_native: Option<NativeSessionHandle> = None;
         if let (Some(target_model), Some(native_handle)) =
             (candidate_selection.model.as_ref(), existing_native.as_ref())
@@ -903,6 +1020,7 @@ impl AcpServer {
         }
 
         // 3. Commit the validated (and runtime-confirmed) selection.
+        let negotiated_caps = *self.state.client_capabilities.read().await;
         let (updated_options, previous_mode, active_mode) = {
             let mut sessions = self.state.sessions.lock().await;
             let Some(session) = sessions.get_mut(&session_id) else {
@@ -937,22 +1055,25 @@ impl AcpServer {
             );
             session.selection = candidate_selection;
             (
-                build_config_options(&catalog, &session.selection),
+                build_config_options_json(&catalog, &session.selection, negotiated_caps),
                 prev_mode,
                 next_mode,
             )
         };
 
         // Publish config_option_update notification to keep editor state synchronized.
-        let update_notif = SessionNotification::new(
-            AcpSessionId::new(session_id.as_str()),
-            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(updated_options.clone())),
-        );
-        if let Ok(notif_val) = serde_json::to_value(&update_notif) {
-            let _ = out_tx
-                .send(build_notification("session/update", notif_val))
-                .await;
-        }
+        let _ = out_tx
+            .send(build_notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id.as_str(),
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": updated_options,
+                    }
+                }),
+            ))
+            .await;
 
         // Also emit `current_mode_update` when native mode changed (or was explicitly set)
         // for broad ACP v1 client compatibility.
@@ -1054,6 +1175,12 @@ impl AcpServer {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ConfigMutationValue<'a> {
+    Str(&'a str),
+    Bool(bool),
+}
+
 async fn handle_session_prompt(
     state: Arc<ServerState>,
     out_tx: mpsc::Sender<Value>,
@@ -1081,23 +1208,43 @@ async fn execute_session_prompt(
     let session_id = SessionId::new(req.session_id.0.as_ref())
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let (prompt_text, prompt_images) = extract_prompt_content(&req.prompt)?;
-    if prompt_text.trim().is_empty() && prompt_images.is_empty() {
+    let session_cwd = {
+        let sessions = state.sessions.lock().await;
+        let Some(session) = sessions.get(&session_id) else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("unknown sessionId '{session_id}'"),
+            ));
+        };
+        session.cwd.clone()
+    };
+
+    let prompt_redactor = state.redactor.read().await.clone();
+    let (prompt_text, prompt_images, prompt_resources) =
+        extract_prompt_content(&req.prompt, &session_cwd, &prompt_redactor)?;
+    if prompt_text.trim().is_empty() && prompt_images.is_empty() && prompt_resources.is_empty() {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
-            "prompt must contain at least one non-empty text or image block",
+            "prompt must contain at least one non-empty text, image, or embedded resource block",
         ));
     }
-    let total_prompt_bytes = prompt_images.iter().fold(prompt_text.len(), |acc, img| {
-        acc.saturating_add(img.base64_len())
-    });
+    let total_prompt_bytes = prompt_images
+        .iter()
+        .fold(prompt_text.len(), |acc, img| {
+            acc.saturating_add(img.base64_len())
+        })
+        .saturating_add(
+            prompt_resources
+                .iter()
+                .fold(0usize, |acc, res| acc.saturating_add(res.byte_len())),
+        );
     state
         .config
         .limits
         .check_message_bytes(total_prompt_bytes)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let (cwd, model, reasoning, mode, existing_native) = {
+    let (cwd, model, reasoning, mode, compression_enabled, force_fresh_handoff, existing_native) = {
         let mut sessions = state.sessions.lock().await;
         let Some(session) = sessions.get_mut(&session_id) else {
             return Err(JsonRpcError::new(
@@ -1120,14 +1267,21 @@ async fn execute_session_prompt(
         session.turn_in_progress = true;
         session.cancel_requested = false;
         let existing = session.native_sessions.get(&model.runtime_id).cloned();
+        let fresh = session.selection.force_fresh_handoff;
+        session.selection.force_fresh_handoff = false;
         (
             session.cwd.clone(),
             model,
             session.selection.reasoning.clone(),
             session.selection.mode.clone(),
+            session.selection.compression_enabled,
+            fresh,
             existing,
         )
     };
+
+    let negotiated_caps = *state.client_capabilities.read().await;
+    emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
 
     let result = execute_reserved_prompt(
         state,
@@ -1137,14 +1291,17 @@ async fn execute_session_prompt(
         model,
         reasoning,
         mode,
+        compression_enabled,
+        force_fresh_handoff,
         existing_native,
         prompt_text,
         prompt_images,
+        prompt_resources,
         traceparent,
     )
     .await;
 
-    // Always release the per-session turn lock on every exit path.
+    // Always release the per-session turn lock and emit `idle` state on every exit path.
     {
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
@@ -1153,6 +1310,7 @@ async fn execute_session_prompt(
             session.active_turn = None;
         }
     }
+    emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
 
     result
 }
@@ -1166,9 +1324,12 @@ async fn execute_reserved_prompt(
     model: kat0_nex0_core::runtime::ModelDescriptor,
     reasoning: Option<String>,
     mode: Option<String>,
+    compression_enabled: bool,
+    force_fresh_handoff: bool,
     existing_native: Option<NativeSessionHandle>,
     prompt_text: String,
     prompt_images: Vec<PromptImage>,
+    prompt_resources: Vec<PromptResource>,
     traceparent: Option<TraceParent>,
 ) -> Result<Value, JsonRpcError> {
     let Some(adapter) = state.registry.adapter(&model.runtime_id) else {
@@ -1208,12 +1369,14 @@ async fn execute_reserved_prompt(
     //    never skips earlier events.
     let mut active_handoff = build_handoff_if_needed(
         state,
+        out_tx,
         &session_id,
         &model.runtime_id,
         &prompt_text,
         active_workspace.as_ref(),
-        false,
-        existing_native.is_none(),
+        force_fresh_handoff,
+        existing_native.is_none() || force_fresh_handoff,
+        compression_enabled,
         None,
     )
     .await?;
@@ -1236,9 +1399,10 @@ async fn execute_reserved_prompt(
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     }
 
-    // 3. Persist any attached images in payload_blobs and append the user's current
-    // prompt (with compact image references, never raw base64) as a protected event.
-    let mut image_refs = Vec::with_capacity(prompt_images.len());
+    // 3. Persist attached images and oversized embedded `@` resources in payload_blobs
+    //    (`blake3`) so `session_events` and future handoffs stay compact while preserving
+    //    exact lookup references.
+    let mut attachment_refs = Vec::with_capacity(prompt_images.len() + prompt_resources.len());
     for img in &prompt_images {
         let blob = PayloadBlob::from_bytes(img.data().as_bytes().to_vec(), now_epoch_ms());
         let hash = blob.blob_hash.clone();
@@ -1247,20 +1411,53 @@ async fn execute_reserved_prompt(
             .put_payload_blob(blob)
             .await
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-        image_refs.push(format!(
+        attachment_refs.push(format!(
             "[image: {}, ~{} bytes, payload_ref:{}]",
             img.mime_type(),
             img.approx_decoded_bytes(),
             hash.as_str()
         ));
     }
+    for res in &prompt_resources {
+        match res.text() {
+            Some(body) if body.len() > RESOURCE_SPILL_THRESHOLD_BYTES => {
+                let blob = PayloadBlob::from_bytes(body.as_bytes().to_vec(), now_epoch_ms());
+                let hash = blob.blob_hash.clone();
+                state
+                    .store
+                    .put_payload_blob(blob)
+                    .await
+                    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                attachment_refs.push(format!(
+                    "[embedded_resource: {}, {} bytes, payload_ref:{}]",
+                    res.uri(),
+                    res.byte_len(),
+                    hash.as_str()
+                ));
+            }
+            Some(_) => {
+                attachment_refs.push(format!(
+                    "[embedded_resource: {}, {} bytes]",
+                    res.uri(),
+                    res.byte_len()
+                ));
+            }
+            None => {
+                attachment_refs.push(format!(
+                    "[resource_link: {} ({})]",
+                    res.name().unwrap_or(res.uri()),
+                    res.uri()
+                ));
+            }
+        }
+    }
     let redacted_prompt = state.redactor.read().await.redact(&prompt_text);
-    let stored_prompt_content = if image_refs.is_empty() {
+    let stored_prompt_content = if attachment_refs.is_empty() {
         redacted_prompt
     } else if redacted_prompt.trim().is_empty() {
-        image_refs.join("\n")
+        attachment_refs.join("\n")
     } else {
-        format!("{redacted_prompt}\n{}", image_refs.join("\n"))
+        format!("{redacted_prompt}\n{}", attachment_refs.join("\n"))
     };
     let user_prompt_event = state
         .store
@@ -1378,12 +1575,14 @@ async fn execute_reserved_prompt(
 
                         let reconstructed = build_handoff_if_needed(
                             state,
+                            out_tx,
                             &session_id,
                             &model.runtime_id,
                             &prompt_text,
                             active_workspace.as_ref(),
                             true,
                             true,
+                            compression_enabled,
                             Some(user_prompt_event.event_id),
                         )
                         .await?;
@@ -1524,11 +1723,13 @@ async fn execute_reserved_prompt(
         handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
         prompt: prompt_text.clone(),
         images: prompt_images.clone(),
+        embedded_resources: prompt_resources.clone(),
         host_mediator: host_mediator.clone(),
         traceparent: traceparent.clone(),
     };
 
     // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
+    let negotiated_caps = *state.client_capabilities.read().await;
     let mut activity = TurnActivityTracker::default();
     let outcome = match adapter
         .run_turn(
@@ -1545,6 +1746,19 @@ async fn execute_reserved_prompt(
                 model.runtime_id,
                 turn_redactor.redact(&reason)
             );
+            emit_notice_if_supported(
+                negotiated_caps,
+                out_tx,
+                &session_id,
+                "info",
+                "Native runtime session reconstructed",
+                &format!(
+                    "Native session on '{}' expired; conservatively rebuilding context on a fresh runtime session.",
+                    model.runtime_id
+                ),
+                &turn_redactor,
+            )
+            .await;
             state
                 .store
                 .upsert_runtime_session(
@@ -1577,12 +1791,14 @@ async fn execute_reserved_prompt(
 
             let reconstructed = build_handoff_if_needed(
                 state,
+                out_tx,
                 &session_id,
                 &model.runtime_id,
                 &prompt_text,
                 active_workspace.as_ref(),
                 true,
                 true,
+                compression_enabled,
                 Some(user_prompt_event.event_id),
             )
             .await?;
@@ -1619,6 +1835,7 @@ async fn execute_reserved_prompt(
                 handoff_context: retry_handoff_context,
                 prompt: prompt_text,
                 images: prompt_images,
+                embedded_resources: prompt_resources,
                 host_mediator,
                 traceparent,
             };
@@ -1630,11 +1847,45 @@ async fn execute_reserved_prompt(
                     make_turn_sink(out_tx, &session_id, &turn_redactor, &activity),
                 )
                 .await
-                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+                .map_err(|err| {
+                    format_actionable_runtime_error(&state.config, &turn_redactor, err)
+                })?
         }
         Err(err) => {
             *state.active_turn_attribution.write().await = None;
-            return Err(JsonRpcError::new(ERR_INTERNAL, err.to_string()));
+            if let CoreError::RuntimeAuthRequired { ref runtime, .. } = err {
+                let login_cmd = runtime_login_command(&state.config, runtime);
+                emit_notice_if_supported(
+                    negotiated_caps,
+                    out_tx,
+                    &session_id,
+                    "error",
+                    &format!("Authentication required for '{runtime}'"),
+                    &format!(
+                        "Run '{login_cmd}' in your terminal or click Log in to re-authenticate '{runtime}'."
+                    ),
+                    &turn_redactor,
+                )
+                .await;
+            } else if let CoreError::RuntimeQuotaExhausted { ref runtime, .. } = err {
+                emit_notice_if_supported(
+                    negotiated_caps,
+                    out_tx,
+                    &session_id,
+                    "warning",
+                    &format!("Quota exceeded for '{runtime}'"),
+                    &format!(
+                        "Runtime '{runtime}' reported quota exhaustion or rate limiting. Switch model/runtime in the selector to continue seamlessly."
+                    ),
+                    &turn_redactor,
+                )
+                .await;
+            }
+            return Err(format_actionable_runtime_error(
+                &state.config,
+                &turn_redactor,
+                err,
+            ));
         }
     };
 
@@ -1796,6 +2047,15 @@ async fn execute_reserved_prompt(
         }
     }
 
+    // 9. Emit `usage_update` strictly when the runtime reported real input token
+    //    usage AND the active model advertises a positive known context window.
+    if let (Some(real_used), Some(window_size)) = (
+        outcome.real_input_tokens,
+        model.context_window_tokens.filter(|s| *s > 0),
+    ) {
+        emit_usage_update(out_tx, &session_id, real_used, window_size).await;
+    }
+
     let stop_reason = match outcome.state {
         TurnState::Completed => StopReason::EndTurn,
         TurnState::Cancelled => StopReason::Cancelled,
@@ -1804,6 +2064,43 @@ async fn execute_reserved_prompt(
 
     serde_json::to_value(PromptResponse::new(stop_reason))
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+}
+
+fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
+    config
+        .agents
+        .get(runtime)
+        .map(|cfg| format!("{} login", cfg.command))
+        .unwrap_or_else(|| format!("{runtime} login"))
+}
+
+fn format_actionable_runtime_error(
+    config: &Nex0Config,
+    redactor: &SecretRedactor,
+    err: CoreError,
+) -> JsonRpcError {
+    match err {
+        CoreError::RuntimeAuthRequired { runtime, detail } => {
+            let safe = redactor.redact(&detail);
+            let login_cmd = runtime_login_command(config, &runtime);
+            JsonRpcError::new(
+                ERR_INTERNAL,
+                format!(
+                    "runtime '{runtime}' requires authentication ({safe}). Action: run '{login_cmd}' in your terminal or select another authenticated runtime."
+                ),
+            )
+        }
+        CoreError::RuntimeQuotaExhausted { runtime, detail } => {
+            let safe = redactor.redact(&detail);
+            JsonRpcError::new(
+                ERR_INTERNAL,
+                format!(
+                    "runtime '{runtime}' quota or rate limit exceeded ({safe}). Action: switch to another model/runtime in the selector or wait for quota reset."
+                ),
+            )
+        }
+        other => JsonRpcError::new(ERR_INTERNAL, redactor.redact(&other.to_string())),
+    }
 }
 
 async fn start_and_register_native_session(
@@ -2236,12 +2533,14 @@ fn selected_compressor_label(config: &Nex0Config) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 async fn build_handoff_if_needed(
     state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
     session_id: &SessionId,
     runtime_id: &RuntimeId,
     prompt_text: &str,
     active_workspace: Option<&WorkspaceSnapshot>,
     force_reconstruct: bool,
     ignore_checkpoint: bool,
+    compression_enabled: bool,
     exclude_event_id: Option<EventId>,
 ) -> Result<Option<(HandoffPackage, String)>, JsonRpcError> {
     if !state.config.session.context_handoff && !force_reconstruct {
@@ -2283,6 +2582,11 @@ async fn build_handoff_if_needed(
         return Ok(None);
     }
 
+    let negotiated_caps = *state.client_capabilities.read().await;
+    let cmp_seq = state.next_compaction_seq.fetch_add(1, Ordering::Relaxed);
+    let compaction_id = format!("cmp-{cmp_seq}");
+    emit_compaction_in_progress(negotiated_caps, out_tx, session_id, &compaction_id).await;
+
     let tasks = state
         .store
         .list_tasks(session_id.clone())
@@ -2316,8 +2620,13 @@ async fn build_handoff_if_needed(
         .filter(|ev| ev.event_id.0 > min_confirmed)
         .cloned()
         .collect();
+    let protected_critical_count = delta_slice
+        .iter()
+        .filter(|ev| ev.criticality == Criticality::Critical)
+        .count();
     let (tool_output_refs, spilled_payload_saved_tokens) =
         collect_payload_refs_from_events(&state.store, &delta_slice).await;
+    let payload_ref_count = tool_output_refs.len();
     let delta_has_workspace_diff = delta_slice
         .iter()
         .any(|ev| ev.kind == EventKind::WorkspaceDiff);
@@ -2338,8 +2647,18 @@ async fn build_handoff_if_needed(
     let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
     let deduplicate = state.config.context.deduplicate;
-    let backend_label = selected_compressor_label(&state.config).to_owned();
-    let use_local_llmlingua = backend_label != "noop";
+    let use_local_llmlingua = compression_enabled
+        && !state
+            .config
+            .context
+            .compression
+            .backend
+            .eq_ignore_ascii_case("noop");
+    let backend_label = if use_local_llmlingua {
+        "llmlingua-2-local".to_owned()
+    } else {
+        "noop".to_owned()
+    };
     let session_id_owned = session_id.clone();
     let runtime_id_owned = runtime_id.clone();
     let workspace_owned = if delta_has_workspace_diff {
@@ -2373,6 +2692,52 @@ async fn build_handoff_if_needed(
     })
     .await
     .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))?;
+
+    let redactor = state.redactor.read().await.clone();
+    if pkg.used_fallback {
+        emit_compaction_failed(
+            negotiated_caps,
+            out_tx,
+            session_id,
+            &compaction_id,
+            "Local LLMLingua-2 compression degraded safely (fallback = uncompressed)",
+            &redactor,
+        )
+        .await;
+        emit_notice_if_supported(
+            negotiated_caps,
+            out_tx,
+            session_id,
+            "warning",
+            "Context compression fallback",
+            "Local LLMLingua-2 compression fell back to uncompressed handoff within token budget.",
+            &redactor,
+        )
+        .await;
+    } else {
+        let summary = format!(
+            "Handoff for '{}' ({}): estimated {} → {} tokens (protected critical events: {}, payload_ref: {})",
+            runtime_id,
+            if pkg.reconstructed {
+                "reconstructed"
+            } else {
+                "incremental"
+            },
+            pkg.estimated_original_tokens,
+            pkg.estimated_final_tokens,
+            protected_critical_count,
+            payload_ref_count,
+        );
+        emit_compaction_completed(
+            negotiated_caps,
+            out_tx,
+            session_id,
+            &compaction_id,
+            &summary,
+            &redactor,
+        )
+        .await;
+    }
 
     Ok(Some((pkg, backend_label)))
 }
@@ -2445,9 +2810,12 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
 
 fn extract_prompt_content(
     blocks: &[ContentBlock],
-) -> Result<(String, Vec<PromptImage>), JsonRpcError> {
+    cwd: &CanonicalWorkspaceRoot,
+    redactor: &SecretRedactor,
+) -> Result<(String, Vec<PromptImage>, Vec<PromptResource>), JsonRpcError> {
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
+    let mut resources = Vec::new();
     for block in blocks {
         match block {
             ContentBlock::Text(text) => text_parts.push(text.text.as_str()),
@@ -2462,10 +2830,116 @@ fn extract_prompt_content(
                     .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
                 images.push(validated);
             }
+            ContentBlock::Resource(embedded) => {
+                if resources.len() >= MAX_PROMPT_RESOURCES {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!(
+                            "prompt exceeds maximum of {MAX_PROMPT_RESOURCES} embedded resource blocks"
+                        ),
+                    ));
+                }
+                match &embedded.resource {
+                    EmbeddedResourceResource::TextResourceContents(text_res) => {
+                        validate_resource_uri_inside_workspace(&text_res.uri, cwd)?;
+                        let redacted_body = redactor.redact(&text_res.text);
+                        let validated = PromptResource::embedded_text(
+                            &text_res.uri,
+                            text_res.mime_type.clone(),
+                            redacted_body,
+                        )
+                        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                        resources.push(validated);
+                    }
+                    _ => {
+                        return Err(JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            "binary blob embedded resources are not supported; attach text resources or validated raster images",
+                        ));
+                    }
+                }
+            }
+            ContentBlock::ResourceLink(link) => {
+                if resources.len() >= MAX_PROMPT_RESOURCES {
+                    return Err(JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!(
+                            "prompt exceeds maximum of {MAX_PROMPT_RESOURCES} embedded resource blocks"
+                        ),
+                    ));
+                }
+                validate_resource_uri_inside_workspace(&link.uri, cwd)?;
+                let validated =
+                    PromptResource::resource_link(&link.name, &link.uri, link.mime_type.clone())
+                        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+                resources.push(validated);
+            }
             _ => {}
         }
     }
-    Ok((text_parts.join("\n"), images))
+    Ok((text_parts.join("\n"), images, resources))
+}
+
+fn validate_resource_uri_inside_workspace(
+    uri: &str,
+    cwd: &CanonicalWorkspaceRoot,
+) -> Result<(), JsonRpcError> {
+    let Some(path) = extract_file_uri_path(uri)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?
+    else {
+        return Ok(());
+    };
+
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("embedded resource URI '{uri}' contains forbidden '..' traversal"),
+        ));
+    }
+
+    let resolved = if path.exists() {
+        std::fs::canonicalize(&path).map_err(|err| {
+            JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("failed to canonicalize embedded resource '{uri}': {err}"),
+            )
+        })?
+    } else if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if parent.exists() {
+            std::fs::canonicalize(parent)
+                .map_err(|err| {
+                    JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!("failed to canonicalize parent for '{uri}': {err}"),
+                    )
+                })?
+                .join(file_name)
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+
+    let resolved_str = resolved.to_str().ok_or_else(|| {
+        JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "embedded resource path is not valid UTF-8",
+        )
+    })?;
+    if !cwd.strictly_contains_lexical(resolved_str) {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!(
+                "embedded resource '{uri}' resolves outside authorized workspace '{}'",
+                cwd.as_str()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn canonicalize_cwd(path: &Path) -> Result<CanonicalWorkspaceRoot, JsonRpcError> {

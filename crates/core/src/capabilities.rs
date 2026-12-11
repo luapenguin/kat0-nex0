@@ -37,6 +37,8 @@ pub struct NegotiatedClientCapabilities {
     pub session_notices: bool,
     /// Client supports session fork cursors (`session.cursors`).
     pub session_cursors: bool,
+    /// Client renders explicit session state transitions (`session.state`).
+    pub session_state: bool,
     /// Client renders `elicitation/create` in `form` mode (`elicitation.form`).
     pub elicitation_form: bool,
     /// Client opens `elicitation/create` in `url` mode (`elicitation.url`).
@@ -88,15 +90,16 @@ impl NegotiatedClientCapabilities {
                 .and_then(|m| m.get("terminal-auth"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let config_options_boolean = session
-            .and_then(|s| s.get("configOptions"))
-            .and_then(Value::as_object)
-            .and_then(|co| co.get("boolean"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let config_options_boolean = capability_present(
+            session
+                .and_then(|s| s.get("configOptions"))
+                .and_then(Value::as_object)
+                .and_then(|co| co.get("boolean")),
+        );
         let session_compaction = capability_present(session.and_then(|s| s.get("compaction")));
         let session_notices = capability_present(session.and_then(|s| s.get("notices")));
         let session_cursors = capability_present(session.and_then(|s| s.get("cursors")));
+        let session_state = capability_present(session.and_then(|s| s.get("state")));
         let elicitation_form = capability_present(elicitation.and_then(|e| e.get("form")));
         let elicitation_url = capability_present(elicitation.and_then(|e| e.get("url")));
         let subagents = capability_present(caps.get("subagents"));
@@ -112,6 +115,7 @@ impl NegotiatedClientCapabilities {
             session_compaction,
             session_notices,
             session_cursors,
+            session_state,
             elicitation_form,
             elicitation_url,
             subagents,
@@ -279,10 +283,11 @@ mod tests {
                 "terminal": true,
                 "auth": { "terminal": true },
                 "session": {
-                    "configOptions": { "boolean": true },
+                    "configOptions": { "boolean": {} },
                     "compaction": {},
                     "notices": {},
-                    "cursors": {}
+                    "cursors": {},
+                    "state": {}
                 },
                 "elicitation": { "form": {}, "url": {} },
                 "subagents": {},
@@ -309,6 +314,7 @@ mod tests {
         assert!(caps.session_compaction);
         assert!(caps.session_notices);
         assert!(caps.session_cursors);
+        assert!(caps.session_state);
         assert!(caps.elicitation_form);
         assert!(caps.elicitation_url);
         assert!(caps.subagents);

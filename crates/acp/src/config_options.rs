@@ -10,9 +10,11 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
     SessionConfigValueId,
 };
+use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::runtime::{ModeOption, ModelDescriptor, RuntimeCatalog};
 use kat0_nex0_core::session::RuntimeId;
 use kat0_nex0_runtimes::UnifiedCatalog;
+use serde_json::{Value, json};
 
 /// Config option ID used for unified multi-runtime model selection.
 pub(crate) const CONFIG_ID_MODEL: &str = "model";
@@ -20,8 +22,12 @@ pub(crate) const CONFIG_ID_MODEL: &str = "model";
 pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
 /// Config option ID used for native execution/collaboration mode selection.
 pub(crate) const CONFIG_ID_MODE: &str = "mode";
+/// Config option ID toggling local LLMLingua-2 compression for the active session.
+pub(crate) const CONFIG_ID_COMPRESSION: &str = "nex0_compression";
+/// Config option ID requesting a full clean handoff reconstruction on the next turn.
+pub(crate) const CONFIG_ID_FRESH_HANDOFF: &str = "nex0_fresh_handoff";
 
-/// Selected runtime/model/reasoning/mode state for a single logical ACP session.
+/// Selected runtime/model/reasoning/mode/composer state for a single logical ACP session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSelection {
     /// Selected model descriptor (if at least one model was discovered).
@@ -30,13 +36,22 @@ pub(crate) struct SessionSelection {
     pub(crate) reasoning: Option<String>,
     /// Selected native mode identifier for the current runtime, if supported.
     pub(crate) mode: Option<String>,
+    /// Whether local LLMLingua-2 context compression is enabled for this session.
+    pub(crate) compression_enabled: bool,
+    /// When `true`, forces a clean full handoff reconstruction on the next turn
+    /// (auto-resets to `false` after being consumed).
+    pub(crate) force_fresh_handoff: bool,
 }
 
 impl SessionSelection {
     /// Chooses an initial model preferring `default_agent`, falling back to
     /// the first discovered model across all available runtimes.
     #[must_use]
-    pub(crate) fn initial(catalog: &UnifiedCatalog, default_agent: &str) -> Self {
+    pub(crate) fn initial(
+        catalog: &UnifiedCatalog,
+        default_agent: &str,
+        default_compression_enabled: bool,
+    ) -> Self {
         let models = catalog.all_models();
         let preferred = models
             .iter()
@@ -51,6 +66,23 @@ impl SessionSelection {
             model: preferred,
             reasoning,
             mode,
+            compression_enabled: default_compression_enabled,
+            force_fresh_handoff: false,
+        }
+    }
+
+    /// Applies a validated boolean config option mutation (`type: "boolean"`).
+    pub(crate) fn apply_bool(&mut self, config_id: &str, value: bool) -> Result<(), String> {
+        match config_id {
+            CONFIG_ID_COMPRESSION => {
+                self.compression_enabled = value;
+                Ok(())
+            }
+            CONFIG_ID_FRESH_HANDOFF => {
+                self.force_fresh_handoff = value;
+                Ok(())
+            }
+            other => Err(format!("configId '{other}' does not accept boolean values")),
         }
     }
 
@@ -116,8 +148,24 @@ impl SessionSelection {
                 self.mode = Some(value.to_owned());
                 Ok(())
             }
+            CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF => {
+                let parsed = parse_bool_toggle(value).ok_or_else(|| {
+                    format!(
+                        "invalid toggle value '{value}' for '{config_id}' (expected 'on'/'off' or 'true'/'false')"
+                    )
+                })?;
+                self.apply_bool(config_id, parsed)
+            }
             other => Err(format!("unknown configId '{other}'")),
         }
+    }
+}
+
+fn parse_bool_toggle(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -267,6 +315,71 @@ pub(crate) fn build_config_options(
     options
 }
 
+/// Builds JSON-serialized ACP `configOptions`, appending `kat0-nex0` composer
+/// toggles (`nex0_compression`, `nex0_fresh_handoff`) as native ACP boolean
+/// options when the client negotiated `session.configOptions.boolean`, or as
+/// two-value `select` fallbacks (`on` / `off`) on older ACP v1 clients.
+#[must_use]
+pub(crate) fn build_config_options_json(
+    catalog: &UnifiedCatalog,
+    selection: &SessionSelection,
+    caps: NegotiatedClientCapabilities,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = build_config_options(catalog, selection)
+        .into_iter()
+        .filter_map(|opt| serde_json::to_value(&opt).ok())
+        .collect();
+
+    if selection.model.is_some() {
+        out.push(build_toggle_option_json(
+            CONFIG_ID_COMPRESSION,
+            "LLMLingua-2 Compression",
+            "Toggle local LLMLingua-2 context compression for cross-runtime handoffs",
+            selection.compression_enabled,
+            caps.config_options_boolean,
+        ));
+        out.push(build_toggle_option_json(
+            CONFIG_ID_FRESH_HANDOFF,
+            "Fresh Full Handoff",
+            "Force a full clean handoff reconstruction on the next runtime turn",
+            selection.force_fresh_handoff,
+            caps.config_options_boolean,
+        ));
+    }
+
+    out
+}
+
+fn build_toggle_option_json(
+    id: &str,
+    name: &str,
+    description: &str,
+    current: bool,
+    supports_boolean: bool,
+) -> Value {
+    if supports_boolean {
+        json!({
+            "id": id,
+            "name": name,
+            "description": description,
+            "type": "boolean",
+            "currentValue": current,
+        })
+    } else {
+        let opt = SessionConfigOption::select(
+            SessionConfigId::new(id),
+            name,
+            SessionConfigValueId::new(if current { "on" } else { "off" }),
+            SessionConfigSelectOptions::Ungrouped(vec![
+                SessionConfigSelectOption::new(SessionConfigValueId::new("on"), "On"),
+                SessionConfigSelectOption::new(SessionConfigValueId::new("off"), "Off"),
+            ]),
+        )
+        .description(description);
+        serde_json::to_value(&opt).unwrap_or_else(|_| json!({}))
+    }
+}
+
 fn capitalize_runtime(raw: &str) -> String {
     let mut chars = raw.chars();
     match chars.next() {
@@ -300,6 +413,7 @@ mod tests {
                             display_name: "Gemini 4 Neon".to_owned(),
                             reasoning_options: Vec::new(),
                             default_reasoning: None,
+                            context_window_tokens: None,
                         }],
                         modes: vec![
                             ModeOption {
@@ -335,6 +449,7 @@ mod tests {
                             display_name: "GPT-5.3 Codex".to_owned(),
                             reasoning_options: Vec::new(),
                             default_reasoning: None,
+                            context_window_tokens: None,
                         }],
                         modes: vec![
                             ModeOption {
@@ -365,6 +480,7 @@ mod tests {
                             display_name: "Plain 1".to_owned(),
                             reasoning_options: Vec::new(),
                             default_reasoning: None,
+                            context_window_tokens: None,
                         }],
                         modes: Vec::new(),
                         default_mode: None,
@@ -381,7 +497,7 @@ mod tests {
     fn selection_tracks_modes_recalculates_across_runtimes_and_rejects_foreign_modes()
     -> Result<(), Box<dyn std::error::Error>> {
         let catalog = sample_catalog()?;
-        let mut sel = SessionSelection::initial(&catalog, "antigravity");
+        let mut sel = SessionSelection::initial(&catalog, "antigravity", true);
         assert_eq!(sel.mode.as_deref(), Some("default"));
 
         // Valid mode switch on Antigravity.
@@ -429,6 +545,49 @@ mod tests {
             .find(|o| o.id.0.as_ref() == CONFIG_ID_MODE)
             .ok_or("expected mode config option")?;
         assert_eq!(mode_opt.category, Some(SessionConfigOptionCategory::Mode));
+        Ok(())
+    }
+
+    #[test]
+    fn composer_toggles_emit_native_boolean_when_negotiated_and_select_fallback_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog = sample_catalog()?;
+        let mut sel = SessionSelection::initial(&catalog, "antigravity", true);
+
+        let full_caps = NegotiatedClientCapabilities {
+            config_options_boolean: true,
+            ..NegotiatedClientCapabilities::default()
+        };
+        let bool_opts = build_config_options_json(&catalog, &sel, full_caps);
+        let comp = bool_opts
+            .iter()
+            .find(|o| o["id"] == CONFIG_ID_COMPRESSION)
+            .ok_or("missing compression toggle")?;
+        assert_eq!(comp["type"], "boolean");
+        assert_eq!(comp["currentValue"], true);
+
+        sel.apply_bool(CONFIG_ID_COMPRESSION, false)
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        sel.apply(&catalog, CONFIG_ID_FRESH_HANDOFF, "on")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert!(!sel.compression_enabled);
+        assert!(sel.force_fresh_handoff);
+
+        let minimal_opts =
+            build_config_options_json(&catalog, &sel, NegotiatedClientCapabilities::default());
+        let comp_select = minimal_opts
+            .iter()
+            .find(|o| o["id"] == CONFIG_ID_COMPRESSION)
+            .ok_or("missing compression fallback")?;
+        assert_eq!(comp_select["type"], "select");
+        assert_eq!(comp_select["currentValue"], "off");
+
+        let handoff_select = minimal_opts
+            .iter()
+            .find(|o| o["id"] == CONFIG_ID_FRESH_HANDOFF)
+            .ok_or("missing fresh handoff fallback")?;
+        assert_eq!(handoff_select["type"], "select");
+        assert_eq!(handoff_select["currentValue"], "on");
         Ok(())
     }
 }
