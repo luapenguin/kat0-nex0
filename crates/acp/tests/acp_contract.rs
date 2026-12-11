@@ -3423,3 +3423,349 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
     server_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kat0_nex0_core::runtime::ConfirmedSessionConfig;
+
+    struct EphemeralNativeAdapter {
+        runtime_id: RuntimeId,
+        seq: AtomicUsize,
+        live_sessions: StdMutex<std::collections::HashSet<String>>,
+        active_model: StdMutex<String>,
+        received_handoffs: StdMutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl EphemeralNativeAdapter {
+        fn forget_all_sessions(&self) {
+            if let Ok(mut guard) = self.live_sessions.lock() {
+                guard.clear();
+            }
+        }
+    }
+
+    impl RuntimeAdapter for EphemeralNativeAdapter {
+        fn runtime_id(&self) -> &RuntimeId {
+            &self.runtime_id
+        }
+
+        fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+            Box::pin(async { Ok("agy-1.5.28-mock".to_owned()) })
+        }
+
+        fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+            let rt = self.runtime_id.clone();
+            Box::pin(async move {
+                Ok(RuntimeCatalog {
+                    runtime_id: rt.clone(),
+                    binary_version: "agy-1.5.28-mock".to_owned(),
+                    capabilities: RuntimeCapabilities {
+                        load_session: true,
+                        resume_session: false,
+                        reasoning_options: true,
+                        mcp_injection: true,
+                    },
+                    models: vec![
+                        ModelDescriptor {
+                            runtime_id: rt.clone(),
+                            provider: "Anthropic".to_owned(),
+                            model_id: "claude-opus-5-5".to_owned(),
+                            display_name: "Claude Opus 5.5".to_owned(),
+                            reasoning_options: vec![ReasoningOption {
+                                id: "high".to_owned(),
+                                label: "High".to_owned(),
+                                description: None,
+                            }],
+                            default_reasoning: Some("high".to_owned()),
+                        },
+                        ModelDescriptor {
+                            runtime_id: rt,
+                            provider: "Google".to_owned(),
+                            model_id: "gemini-4-neon".to_owned(),
+                            display_name: "Gemini 4 Neon".to_owned(),
+                            reasoning_options: vec![ReasoningOption {
+                                id: "high".to_owned(),
+                                label: "High".to_owned(),
+                                description: None,
+                            }],
+                            default_reasoning: Some("high".to_owned()),
+                        },
+                    ],
+                    discovered_at_ms: 1_750_000_000_000,
+                })
+            })
+        }
+
+        fn start_session(
+            &self,
+            _logical_session_id: &SessionId,
+            _cwd: &CanonicalWorkspaceRoot,
+            model_id: &str,
+            _reasoning_effort: Option<&str>,
+            _mcp_servers: &[McpServerInjection],
+            _sandbox: &NativeSandboxPolicy,
+        ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+            let rt = self.runtime_id.clone();
+            let id = format!(
+                "agy-ephemeral-{}",
+                self.seq.fetch_add(1, Ordering::SeqCst) + 1
+            );
+            if let Ok(mut live) = self.live_sessions.lock() {
+                live.insert(id.clone());
+            }
+            if let Ok(mut guard) = self.active_model.lock() {
+                *guard = model_id.to_owned();
+            }
+            Box::pin(async move {
+                Ok(NativeSessionHandle {
+                    runtime_id: rt,
+                    native_session_id: id,
+                })
+            })
+        }
+
+        fn configure_session(
+            &self,
+            native_session: &NativeSessionHandle,
+            model_id: &str,
+            reasoning_effort: Option<&str>,
+        ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+            let is_live = self
+                .live_sessions
+                .lock()
+                .map(|g| g.contains(&native_session.native_session_id))
+                .unwrap_or(false);
+            if !is_live {
+                let sid = native_session.native_session_id.clone();
+                return Box::pin(async move {
+                    Err(CoreError::NativeSessionLost(format!(
+                        "acp-child RPC error -32002 on 'session/set_config_option': Session not found: {sid}"
+                    )))
+                });
+            }
+            let model_owned = model_id.to_owned();
+            let reasoning_owned = reasoning_effort.map(str::to_owned);
+            if let Ok(mut guard) = self.active_model.lock() {
+                *guard = model_owned.clone();
+            }
+            Box::pin(async move {
+                Ok(ConfirmedSessionConfig {
+                    model_id: model_owned,
+                    reasoning_effort: reasoning_owned,
+                    verified_by_runtime: true,
+                })
+            })
+        }
+
+        fn run_turn(
+            &self,
+            input: PromptInput,
+            mut sink: TurnEventSink,
+        ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+            if let Ok(mut guard) = self.received_handoffs.lock() {
+                guard.push((
+                    input.native_session.native_session_id.clone(),
+                    input.handoff_context.clone(),
+                ));
+            }
+            let active = self
+                .active_model
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| input.model_id.clone());
+            Box::pin(async move {
+                let reply = format!("ok:{active}:{}", input.native_session.native_session_id);
+                sink(TurnEvent::TextDelta(reply.clone()));
+                Ok(TurnOutcome {
+                    state: TurnState::Completed,
+                    final_text: reply,
+                    real_input_tokens: Some(25),
+                    real_output_tokens: Some(8),
+                    confirmed_model_id: Some(active),
+                })
+            })
+        }
+
+        fn cancel_turn(
+            &self,
+            _native_session: &NativeSessionHandle,
+        ) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let store = AsyncSqliteStore::open(&dir.path().join("stale-native-recovery.db")).await?;
+    let mut cfg = Nex0Config::default();
+    cfg.orchestrator.default_agent = "antigravity".to_owned();
+
+    let agy = Arc::new(EphemeralNativeAdapter {
+        runtime_id: RuntimeId::new("antigravity")?,
+        seq: AtomicUsize::new(0),
+        live_sessions: StdMutex::new(std::collections::HashSet::new()),
+        active_model: StdMutex::new(String::new()),
+        received_handoffs: StdMutex::new(Vec::new()),
+    });
+
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&agy) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(store.clone()),
+    );
+    let redactor = SecretRedactor::new();
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?;
+    let server = AcpServer::new(cfg, store.clone(), registry, redactor, tracer);
+
+    let (mut client_to_srv, srv_in) = tokio::io::duplex(16_384);
+    let (srv_out, client_from_srv) = tokio::io::duplex(16_384);
+    let mut client_reader = BufReader::new(client_from_srv);
+    let server_task =
+        tokio::spawn(async move { server.serve_io(BufReader::new(srv_in), srv_out).await });
+
+    // 1. Open logical session and complete Turn 1 on native session #1.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": dir.path().to_string_lossy(), "mcpServers": [] }
+        }),
+    )
+    .await?;
+    let (new_resp, _) = read_until_response_id(&mut client_reader, 1).await?;
+    let sid_str = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let sid = SessionId::new(&sid_str)?;
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Remember critical token alpha-42"}]
+            }
+        }),
+    )
+    .await?;
+    let (p1, _) = read_until_response_id(&mut client_reader, 2).await?;
+    assert_eq!(p1["result"]["stopReason"], "end_turn");
+
+    // 2. Simulate runtime losing its in-memory session (e.g. agy restart/update or session/load).
+    agy.forget_all_sessions();
+
+    // 3. Switching model via session/set_config_option must evict stale session #1 and succeed.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid_str,
+                "configId": "model",
+                "value": "antigravity:gemini-4-neon"
+            }
+        }),
+    )
+    .await?;
+    let (sw_resp, _) = read_until_response_id(&mut client_reader, 3).await?;
+    assert!(
+        sw_resp.get("error").is_none(),
+        "config switch after lost native session must succeed, got: {sw_resp}"
+    );
+    assert_eq!(
+        sw_resp["result"]["configOptions"][0]["currentValue"],
+        "antigravity:gemini-4-neon"
+    );
+    let rt_after_evict = store.list_runtime_sessions(sid.clone()).await?;
+    assert!(
+        rt_after_evict
+            .iter()
+            .any(|(h, st)| h.native_session_id == "agy-ephemeral-1" && st == "lost"),
+        "expected evicted native session #1 to be marked lost in SQLite"
+    );
+
+    // 4. Turn 2 starts fresh native session #2 with gemini-4-neon and reconstructs Turn 1 context.
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Continue on gemini-4-neon"}]
+            }
+        }),
+    )
+    .await?;
+    let (p2, _) = read_until_response_id(&mut client_reader, 4).await?;
+    assert_eq!(p2["result"]["stopReason"], "end_turn");
+
+    // 5. Simulate runtime losing native session #2 right before Turn 3 (no config switch first).
+    agy.forget_all_sessions();
+
+    send_json(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid_str,
+                "prompt": [{"type": "text", "text": "Continue directly without switching"}]
+            }
+        }),
+    )
+    .await?;
+    let (p3, _) = read_until_response_id(&mut client_reader, 5).await?;
+    assert_eq!(p3["result"]["stopReason"], "end_turn");
+
+    // Verify all 3 turns ran on distinct native sessions and turns 2 & 3 got reconstructed handoffs.
+    let handoffs = agy
+        .received_handoffs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert_eq!(handoffs.len(), 3);
+    assert_eq!(handoffs[0].0, "agy-ephemeral-1");
+    assert!(handoffs[0].1.is_none());
+    assert_eq!(handoffs[1].0, "agy-ephemeral-2");
+    assert!(
+        handoffs[1]
+            .1
+            .as_deref()
+            .is_some_and(|h| h.contains("alpha-42")),
+        "fresh native session after config-switch eviction must reconstruct prior context"
+    );
+    assert_eq!(handoffs[2].0, "agy-ephemeral-3");
+    assert!(
+        handoffs[2]
+            .1
+            .as_deref()
+            .is_some_and(|h| h.contains("alpha-42") && h.contains("Continue on gemini-4-neon")),
+        "fresh native session after pre-turn configure_session loss must reconstruct prior context"
+    );
+
+    let rt_sessions = store.list_runtime_sessions(sid).await?;
+    assert!(
+        rt_sessions
+            .iter()
+            .any(|(h, st)| h.native_session_id == "agy-ephemeral-3" && st == "active")
+    );
+
+    drop(client_to_srv);
+    server_task.await??;
+    Ok(())
+}

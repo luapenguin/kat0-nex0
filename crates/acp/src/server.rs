@@ -609,28 +609,56 @@ impl AcpServer {
         };
 
         // 2. If the target runtime already has an open native session, synchronize
-        //    the change immediately and fail closed if the runtime rejects it so
-        //    the editor selector never diverges from the real active model.
+        //    the change immediately. If the native session was lost (e.g. after
+        //    `session/load` across restarts or runtime auto-update), mark it
+        //    `"lost"` and evict it so the next turn transparently reconstructs
+        //    context on a fresh native session. Any other rejection fails closed
+        //    so the editor selector never diverges from the real active model.
+        let mut lost_native: Option<NativeSessionHandle> = None;
         if let (Some(target_model), Some(native_handle)) =
             (candidate_selection.model.as_ref(), existing_native.as_ref())
             && let Some(adapter) = self.state.registry.adapter(&target_model.runtime_id)
         {
-            let confirmed = adapter
+            match adapter
                 .configure_session(
                     native_handle,
                     &target_model.model_id,
                     candidate_selection.reasoning.as_deref(),
                 )
                 .await
-                .map_err(|err| {
-                    JsonRpcError::new(
+            {
+                Ok(confirmed) => {
+                    // Adopt runtime-clamped reasoning effort (e.g., xhigh -> high) when applicable.
+                    if confirmed.verified_by_runtime {
+                        candidate_selection.reasoning = confirmed.reasoning_effort;
+                    }
+                }
+                Err(CoreError::NativeSessionLost(reason)) => {
+                    let safe_reason = self.state.redactor.read().await.redact(&reason);
+                    tracing::warn!(
+                        "native session '{}' lost during config switch for runtime '{}': {}; evicting stale handle for next-turn reconstruction",
+                        native_handle.native_session_id,
+                        target_model.runtime_id,
+                        safe_reason
+                    );
+                    self.state
+                        .store
+                        .upsert_runtime_session(
+                            session_id.clone(),
+                            native_handle.clone(),
+                            "lost",
+                            now_epoch_ms(),
+                        )
+                        .await
+                        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                    lost_native = Some(native_handle.clone());
+                }
+                Err(err) => {
+                    return Err(JsonRpcError::new(
                         ERR_INTERNAL,
                         format!("runtime rejected model/reasoning switch: {err}"),
-                    )
-                })?;
-            // Adopt runtime-clamped reasoning effort (e.g., xhigh -> high) when applicable.
-            if confirmed.verified_by_runtime {
-                candidate_selection.reasoning = confirmed.reasoning_effort;
+                    ));
+                }
             }
         }
 
@@ -648,6 +676,15 @@ impl AcpServer {
                     ERR_INVALID_PARAMS,
                     "cannot switch model or runtime while a turn is active; cancel first",
                 ));
+            }
+            if let Some(ref lost) = lost_native
+                && session
+                    .native_sessions
+                    .get(&lost.runtime_id)
+                    .is_some_and(|h| h.native_session_id == lost.native_session_id)
+            {
+                session.native_sessions.remove(&lost.runtime_id);
+                session.last_announced_model = None;
             }
             session.selection = candidate_selection;
             build_config_options(&catalog, &session.selection)
@@ -884,6 +921,9 @@ async fn execute_reserved_prompt(
     .await?;
 
     // 2. Build incremental handoff from confirmed checkpoint BEFORE appending current prompt.
+    //    When the target runtime has no open native session in memory (e.g. first turn or
+    //    evicted stale handle), ignore any prior SQLite checkpoint so a fresh native session
+    //    never skips earlier events.
     let mut active_handoff = build_handoff_if_needed(
         state,
         &session_id,
@@ -891,6 +931,7 @@ async fn execute_reserved_prompt(
         &prompt_text,
         active_workspace.as_ref(),
         false,
+        existing_native.is_none(),
         None,
     )
     .await?;
@@ -972,21 +1013,94 @@ async fn execute_reserved_prompt(
     // 4. Obtain or start the native runtime session and confirm active model/reasoning.
     let (mut native_session, verified_by_runtime, effective_reasoning) = match existing_native {
         Some(handle) => {
-            let confirmed = adapter
+            match adapter
                 .configure_session(&handle, &model.model_id, reasoning.as_deref())
                 .await
-                .map_err(|err| {
-                    JsonRpcError::new(
+            {
+                Ok(confirmed) => {
+                    let eff_reasoning = if confirmed.verified_by_runtime {
+                        confirmed.reasoning_effort
+                    } else {
+                        reasoning.clone()
+                    };
+                    (handle, confirmed.verified_by_runtime, eff_reasoning)
+                }
+                Err(CoreError::NativeSessionLost(reason)) => {
+                    let safe_reason = state.redactor.read().await.redact(&reason);
+                    tracing::warn!(
+                        "native session '{}' lost before turn for runtime '{}': {}; reconstructing conservatively",
+                        handle.native_session_id,
+                        model.runtime_id,
+                        safe_reason
+                    );
+                    state
+                        .store
+                        .upsert_runtime_session(
+                            session_id.clone(),
+                            handle.clone(),
+                            "lost",
+                            now_epoch_ms(),
+                        )
+                        .await
+                        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+                    let started = start_and_register_native_session(
+                        state,
+                        adapter.as_ref(),
+                        &session_id,
+                        &cwd,
+                        &model.model_id,
+                        reasoning.as_deref(),
+                    )
+                    .await?;
+                    let confirmed = adapter
+                        .configure_session(&started, &model.model_id, reasoning.as_deref())
+                        .await
+                        .ok();
+                    let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+                    let eff_reasoning = confirmed
+                        .filter(|c| c.verified_by_runtime)
+                        .map(|c| c.reasoning_effort)
+                        .unwrap_or_else(|| reasoning.clone());
+
+                    let reconstructed = build_handoff_if_needed(
+                        state,
+                        &session_id,
+                        &model.runtime_id,
+                        &prompt_text,
+                        active_workspace.as_ref(),
+                        true,
+                        true,
+                        Some(user_prompt_event.event_id),
+                    )
+                    .await?;
+                    if let Some((pkg, _backend)) = &reconstructed {
+                        let redacted_handoff = state.redactor.read().await.redact(&pkg.rendered);
+                        state
+                            .store
+                            .append_event(NewSessionEvent {
+                                session_id: session_id.clone(),
+                                turn_id: turn_id.clone(),
+                                runtime_id: model.runtime_id.clone(),
+                                model_id: Some(model.model_id.clone()),
+                                kind: EventKind::Handoff,
+                                criticality: Criticality::Critical,
+                                content: redacted_handoff,
+                                created_at_ms: now_epoch_ms(),
+                            })
+                            .await
+                            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                    }
+                    active_handoff = reconstructed;
+                    (started, verified, eff_reasoning)
+                }
+                Err(err) => {
+                    return Err(JsonRpcError::new(
                         ERR_INTERNAL,
                         format!("failed to confirm active model on runtime: {err}"),
-                    )
-                })?;
-            let eff_reasoning = if confirmed.verified_by_runtime {
-                confirmed.reasoning_effort
-            } else {
-                reasoning.clone()
-            };
-            (handle, confirmed.verified_by_runtime, eff_reasoning)
+                    ));
+                }
+            }
         }
         None => {
             let started = start_and_register_native_session(
@@ -1136,6 +1250,7 @@ async fn execute_reserved_prompt(
                 &model.runtime_id,
                 &prompt_text,
                 active_workspace.as_ref(),
+                true,
                 true,
                 Some(user_prompt_event.event_id),
             )
@@ -1777,6 +1892,7 @@ fn selected_compressor_label(config: &Nex0Config) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_handoff_if_needed(
     state: &Arc<ServerState>,
     session_id: &SessionId,
@@ -1784,13 +1900,14 @@ async fn build_handoff_if_needed(
     prompt_text: &str,
     active_workspace: Option<&WorkspaceSnapshot>,
     force_reconstruct: bool,
+    ignore_checkpoint: bool,
     exclude_event_id: Option<EventId>,
 ) -> Result<Option<(HandoffPackage, String)>, JsonRpcError> {
     if !state.config.session.context_handoff && !force_reconstruct {
         return Ok(None);
     }
 
-    let checkpoint = if force_reconstruct {
+    let checkpoint = if force_reconstruct || ignore_checkpoint {
         None
     } else {
         state
