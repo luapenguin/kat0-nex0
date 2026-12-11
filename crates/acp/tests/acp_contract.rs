@@ -141,6 +141,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                     display_name: self.display_name.to_owned(),
                     reasoning_options: self.reasoning.clone(),
                     default_reasoning: self.reasoning.first().map(|r| r.id.clone()),
+                    context_window_tokens: None,
                 }],
                 modes: Vec::new(),
                 default_mode: None,
@@ -385,11 +386,15 @@ async fn full_acp_lifecycle_unified_catalog_switch_replay_and_eof_shutdown()
     let config_options = new_resp["result"]["configOptions"]
         .as_array()
         .ok_or("missing configOptions")?;
-    assert_eq!(config_options.len(), 2);
+    assert_eq!(config_options.len(), 4);
     assert_eq!(config_options[0]["id"], "model");
     assert_eq!(config_options[0]["currentValue"], "codex:gpt-5.3-codex");
     assert_eq!(config_options[1]["id"], "reasoning");
     assert_eq!(config_options[1]["currentValue"], "low");
+    assert_eq!(config_options[2]["id"], "nex0_compression");
+    assert_eq!(config_options[2]["type"], "select");
+    assert_eq!(config_options[3]["id"], "nex0_fresh_handoff");
+    assert_eq!(config_options[3]["type"], "select");
 
     // 3. session/prompt on Codex (with secret redaction)
     send_json(
@@ -1538,6 +1543,7 @@ async fn mcp_broker_ask_escalates_over_acp_permission_and_records_untrusted_tool
                         display_name: "GPT-5.3 Codex".to_owned(),
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
+                        context_window_tokens: None,
                     }],
                     modes: Vec::new(),
                     default_mode: None,
@@ -1854,6 +1860,7 @@ async fn stage4_workspace_trust_reuse_and_negative_security_suite()
                         display_name: self.model_id.to_owned(),
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
+                        context_window_tokens: None,
                     }],
                     modes: Vec::new(),
                     default_mode: None,
@@ -2796,6 +2803,7 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                         display_name: "GPT-5.3 Codex".to_owned(),
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
+                        context_window_tokens: None,
                     }],
                     modes: Vec::new(),
                     default_mode: None,
@@ -3085,6 +3093,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                                 },
                             ],
                             default_reasoning: Some("high".to_owned()),
+                            context_window_tokens: None,
                         },
                         ModelDescriptor {
                             runtime_id: rt.clone(),
@@ -3104,6 +3113,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                                 },
                             ],
                             default_reasoning: Some("high".to_owned()),
+                            context_window_tokens: None,
                         },
                         ModelDescriptor {
                             runtime_id: rt,
@@ -3112,6 +3122,7 @@ async fn intra_runtime_model_switch_syncs_immediately_emits_banner_persists_mode
                             display_name: "Broken Model".to_owned(),
                             reasoning_options: vec![],
                             default_reasoning: None,
+                            context_window_tokens: None,
                         },
                     ],
                     modes: Vec::new(),
@@ -3489,6 +3500,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                                 description: None,
                             }],
                             default_reasoning: Some("high".to_owned()),
+                            context_window_tokens: None,
                         },
                         ModelDescriptor {
                             runtime_id: rt,
@@ -3501,6 +3513,7 @@ async fn stale_native_session_lost_recovers_on_config_switch_and_prompt()
                                 description: None,
                             }],
                             default_reasoning: Some("high".to_owned()),
+                            context_window_tokens: None,
                         },
                     ],
                     modes: Vec::new(),
@@ -3837,6 +3850,7 @@ async fn native_mode_selector_syncs_switches_across_runtimes_supports_set_mode_a
                         display_name: model_id,
                         reasoning_options: Vec::new(),
                         default_reasoning: None,
+                        context_window_tokens: None,
                     }],
                     modes,
                     default_mode,

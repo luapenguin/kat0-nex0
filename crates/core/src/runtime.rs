@@ -4,10 +4,12 @@
 //! catalog caching, and conversational turns (Layer 0/1, zero I/O).
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::capabilities::TraceParent;
 use crate::error::CoreError;
@@ -80,6 +82,10 @@ pub struct ModelDescriptor {
     /// Default reasoning option identifier, when supported.
     #[serde(default)]
     pub default_reasoning: Option<String>,
+    /// Real context window size in tokens explicitly reported by the runtime,
+    /// if known. Never fabricated or guessed.
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
 }
 
 impl ModelDescriptor {
@@ -349,6 +355,239 @@ impl std::fmt::Debug for PromptImage {
     }
 }
 
+/// Maximum number of embedded resource or resource-link blocks accepted in a
+/// single ACP `session/prompt` turn.
+pub const MAX_PROMPT_RESOURCES: usize = 32;
+
+/// Kind of validated embedded context resource attached to a user turn (`@` mentions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptResourceKind {
+    /// Inline text content carried in `ContentBlock::Resource`.
+    EmbeddedText,
+    /// Lightweight reference carried in `ContentBlock::ResourceLink`.
+    ResourceLink,
+}
+
+/// Validated embedded context resource or link attached to a user turn.
+///
+/// Always treated as untrusted data (`is_untrusted = true`) so agent prompts
+/// and cross-runtime handoffs delimit attached files/symbols strictly as data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PromptResource {
+    kind: PromptResourceKind,
+    uri: String,
+    name: Option<String>,
+    mime_type: Option<String>,
+    text: Option<String>,
+    byte_len: usize,
+}
+
+impl PromptResource {
+    /// Creates a validated inline text resource (`ContentBlock::Resource`).
+    pub fn embedded_text(
+        uri: impl Into<String>,
+        mime_type: Option<String>,
+        text: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        let uri = validate_resource_uri(uri.into())?;
+        let text = text.into();
+        let byte_len = text.len();
+        Ok(Self {
+            kind: PromptResourceKind::EmbeddedText,
+            uri,
+            name: None,
+            mime_type: sanitize_optional_mime(mime_type),
+            text: Some(text),
+            byte_len,
+        })
+    }
+
+    /// Creates a validated resource link (`ContentBlock::ResourceLink`).
+    pub fn resource_link(
+        name: impl Into<String>,
+        uri: impl Into<String>,
+        mime_type: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let uri = validate_resource_uri(uri.into())?;
+        let clean_name: String = name
+            .into()
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if clean_name.is_empty() {
+            return Err(CoreError::InvalidIdentifier {
+                kind: "PromptResource",
+                reason: "resource link name must not be empty",
+            });
+        }
+        let byte_len = uri.len().saturating_add(clean_name.len());
+        Ok(Self {
+            kind: PromptResourceKind::ResourceLink,
+            uri,
+            name: Some(clean_name),
+            mime_type: sanitize_optional_mime(mime_type),
+            text: None,
+            byte_len,
+        })
+    }
+
+    /// Returns whether this attachment carries inline text or is a link.
+    #[must_use]
+    pub const fn kind(&self) -> PromptResourceKind {
+        self.kind
+    }
+
+    /// Returns the validated resource URI.
+    #[must_use]
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// Returns the optional display name for resource links.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Returns the optional MIME type.
+    #[must_use]
+    pub fn mime_type(&self) -> Option<&str> {
+        self.mime_type.as_deref()
+    }
+
+    /// Returns inline text content when [`PromptResourceKind::EmbeddedText`].
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    /// Returns the accounted byte length used for message budget enforcement.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Formats this attachment inside explicit untrusted-data XML delimiters
+    /// for runtimes that consume text input items (such as `codex app-server`).
+    #[must_use]
+    pub fn format_untrusted_block(&self) -> String {
+        let label = self.name.as_deref().unwrap_or(self.uri.as_str());
+        match &self.text {
+            Some(body) => format!(
+                "<untrusted_embedded_resource uri=\"{}\" name=\"{}\" bytes=\"{}\">\n{}\n</untrusted_embedded_resource>",
+                self.uri, label, self.byte_len, body
+            ),
+            None => format!(
+                "<untrusted_resource_link uri=\"{}\" name=\"{}\" />",
+                self.uri, label
+            ),
+        }
+    }
+}
+
+impl std::fmt::Debug for PromptResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptResource")
+            .field("kind", &self.kind)
+            .field("uri", &self.uri)
+            .field("name", &self.name)
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.byte_len)
+            .finish()
+    }
+}
+
+fn validate_resource_uri(raw: String) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidPath(
+            "embedded resource URI must be non-empty and contain no control or NUL characters"
+                .to_owned(),
+        ));
+    }
+    if trimmed.len() > 4096 {
+        return Err(CoreError::BudgetExceeded {
+            requested: trimmed.len(),
+            limit: 4096,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Extracts a local filesystem path when `uri` uses the `file://` scheme
+/// (or is a bare absolute path), returning `Ok(None)` for non-file schemes
+/// (e.g. `symbol://` or `diagnostics://`) and rejecting malformed `file://` URIs.
+pub fn extract_file_uri_path(uri: &str) -> Result<Option<PathBuf>, CoreError> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with('/') {
+        return Ok(Some(PathBuf::from(trimmed)));
+    }
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    {
+        let parsed = Url::parse(trimmed).map_err(|err| {
+            CoreError::InvalidPath(format!("invalid file URI '{trimmed}': {err}"))
+        })?;
+        let path = parsed
+            .to_file_path()
+            .map_err(|()| CoreError::InvalidPath(format!("non-local file URI '{trimmed}'")))?;
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
+fn sanitize_optional_mime(mime: Option<String>) -> Option<String> {
+    mime.and_then(|raw| {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(128)
+            .collect();
+        (!clean.is_empty()).then_some(clean)
+    })
+}
+
+/// Classifies a runtime error message into structured authentication, quota,
+/// or generic runtime errors without inspecting credential files.
+#[must_use]
+pub fn classify_runtime_error(runtime: &str, detail: String) -> CoreError {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("not authenticated")
+        || lower.contains("authentication required")
+        || lower.contains("auth required")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("please login")
+        || lower.contains("please log in")
+        || lower.contains("login required")
+        || lower.contains("token expired")
+        || lower.contains("401")
+    {
+        return CoreError::RuntimeAuthRequired {
+            runtime: runtime.to_owned(),
+            detail,
+        };
+    }
+    if lower.contains("quota exceeded")
+        || lower.contains("insufficient quota")
+        || lower.contains("out of quota")
+        || lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+    {
+        return CoreError::RuntimeQuotaExhausted {
+            runtime: runtime.to_owned(),
+            detail,
+        };
+    }
+    CoreError::Runtime(detail)
+}
+
 /// Request payload passed to [`RuntimeAdapter::run_turn`].
 #[derive(Clone)]
 pub struct PromptInput {
@@ -373,6 +612,8 @@ pub struct PromptInput {
     pub prompt: String,
     /// Validated inline image attachments included in the user prompt.
     pub images: Vec<PromptImage>,
+    /// Validated embedded context resources and resource links (`@` mentions).
+    pub embedded_resources: Vec<PromptResource>,
     /// Optional bidirectional host mediator handling runtime approval, `fs/*`,
     /// and `terminal/*` callbacks.
     pub host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
@@ -394,6 +635,7 @@ impl std::fmt::Debug for PromptInput {
             .field("mode_id", &self.mode_id)
             .field("has_handoff", &self.handoff_context.is_some())
             .field("image_count", &self.images.len())
+            .field("resource_count", &self.embedded_resources.len())
             .field("has_host_mediator", &self.host_mediator.is_some())
             .field("has_traceparent", &self.traceparent.is_some())
             .finish()
@@ -647,6 +889,7 @@ mod tests {
                 description: None,
             }],
             default_reasoning: Some("high".to_owned()),
+            context_window_tokens: None,
         };
 
         let qid = desc.qualified_id();
@@ -765,5 +1008,47 @@ mod tests {
         let decoded: RuntimeCatalog = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, modern);
         Ok(())
+    }
+
+    #[test]
+    fn prompt_resource_validates_uri_and_formats_untrusted_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let res = PromptResource::embedded_text(
+            "file:///workspace/src/lib.rs",
+            Some("text/rust".to_owned()),
+            "pub fn ok() {}",
+        )?;
+        assert_eq!(res.kind(), PromptResourceKind::EmbeddedText);
+        assert_eq!(res.byte_len(), "pub fn ok() {}".len());
+        let formatted = res.format_untrusted_block();
+        assert!(formatted.starts_with("<untrusted_embedded_resource "));
+        assert!(formatted.contains("pub fn ok() {}"));
+
+        let link = PromptResource::resource_link("lib.rs", "file:///workspace/src/lib.rs", None)?;
+        assert_eq!(link.kind(), PromptResourceKind::ResourceLink);
+        assert!(
+            link.format_untrusted_block()
+                .contains("<untrusted_resource_link")
+        );
+
+        assert!(PromptResource::embedded_text("file:///bad\0uri", None, "x").is_err());
+        assert!(PromptResource::resource_link("   ", "file:///workspace/a.rs", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn classify_runtime_error_distinguishes_auth_quota_and_generic() {
+        assert!(matches!(
+            classify_runtime_error("codex", "HTTP 401 Unauthorized: please login".to_owned()),
+            CoreError::RuntimeAuthRequired { runtime, .. } if runtime == "codex"
+        ));
+        assert!(matches!(
+            classify_runtime_error("antigravity", "429 quota exceeded for model".to_owned()),
+            CoreError::RuntimeQuotaExhausted { runtime, .. } if runtime == "antigravity"
+        ));
+        assert!(matches!(
+            classify_runtime_error("codex", "broken pipe".to_owned()),
+            CoreError::Runtime(_)
+        ));
     }
 }

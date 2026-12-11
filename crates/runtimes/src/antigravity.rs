@@ -15,14 +15,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities,
-    HttpHeader, ImageContent, Implementation, InitializeRequest, InitializeResponse, McpServer,
-    McpServerHttp, McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind,
-    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    CancelNotification, ClientCapabilities, ContentBlock, EmbeddedResource,
+    EmbeddedResourceResource, EnvVariable, FileSystemCapabilities, HttpHeader, ImageContent,
+    Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
+    McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind, PlanEntryPriority,
+    PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionNotification, SessionUpdate, StopReason, TextContent,
-    ToolCallContent, ToolCallStatus, ToolKind,
+    TextResourceContents, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use kat0_nex0_core::config::{AgentConfig, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
@@ -33,9 +34,10 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModeOption, ModelDescriptor,
-    NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter,
-    RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest,
-    ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
+    NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput, PromptResourceKind,
+    ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
+    SessionConfigRequest, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
+    TurnOutcome, classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -413,9 +415,38 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
             };
 
             let effective_prompt = input.effective_prompt();
-            let mut blocks = Vec::with_capacity(input.images.len() + 1);
-            if !effective_prompt.is_empty() || input.images.is_empty() {
+            let mut blocks =
+                Vec::with_capacity(input.images.len() + input.embedded_resources.len() + 1);
+            if !effective_prompt.is_empty()
+                || (input.images.is_empty() && input.embedded_resources.is_empty())
+            {
                 blocks.push(ContentBlock::Text(TextContent::new(effective_prompt)));
+            }
+            for resource in &input.embedded_resources {
+                match resource.kind() {
+                    PromptResourceKind::EmbeddedText => {
+                        let mut text_res = TextResourceContents::new(
+                            resource.text().unwrap_or_default(),
+                            resource.uri(),
+                        );
+                        if let Some(mime) = resource.mime_type() {
+                            text_res = text_res.mime_type(mime.to_owned());
+                        }
+                        blocks.push(ContentBlock::Resource(EmbeddedResource::new(
+                            EmbeddedResourceResource::TextResourceContents(text_res),
+                        )));
+                    }
+                    PromptResourceKind::ResourceLink => {
+                        let mut link = ResourceLink::new(
+                            resource.name().unwrap_or(resource.uri()),
+                            resource.uri(),
+                        );
+                        if let Some(mime) = resource.mime_type() {
+                            link = link.mime_type(mime.to_owned());
+                        }
+                        blocks.push(ContentBlock::ResourceLink(link));
+                    }
+                }
             }
             for img in &input.images {
                 let mut image_block = ImageContent::new(img.data(), img.mime_type());
@@ -1124,6 +1155,7 @@ fn parse_acp_session_models(
                 display_name,
                 reasoning_options: reasoning_options.clone(),
                 default_reasoning: default_reasoning.clone(),
+                context_window_tokens: extract_acp_context_window(item),
             });
         }
     }
@@ -1303,6 +1335,10 @@ fn extract_models_from_config_option(
                     display_name: item.name.clone(),
                     reasoning_options: reasoning_options.to_vec(),
                     default_reasoning: default_reasoning.map(str::to_owned),
+                    context_window_tokens: item
+                        .meta
+                        .as_ref()
+                        .and_then(extract_acp_context_window_from_meta),
                 });
             }
         }
@@ -1321,6 +1357,10 @@ fn extract_models_from_config_option(
                         display_name: item.name.clone(),
                         reasoning_options: reasoning_options.to_vec(),
                         default_reasoning: default_reasoning.map(str::to_owned),
+                        context_window_tokens: item
+                            .meta
+                            .as_ref()
+                            .and_then(extract_acp_context_window_from_meta),
                     });
                 }
             }
@@ -1509,16 +1549,59 @@ fn map_stop_reason(reason: StopReason) -> TurnState {
     }
 }
 
-fn classify_acp_session_error(err: CoreError) -> CoreError {
-    if let CoreError::Runtime(ref msg) = err {
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("session not found")
-            || lower.contains("unknown session")
-            || lower.contains("invalid session")
-            || lower.contains("expired")
+fn extract_acp_context_window(item: &Value) -> Option<u64> {
+    for key in [
+        "contextWindow",
+        "context_window",
+        "maxContextTokens",
+        "inputTokenLimit",
+        "contextLength",
+    ] {
+        if let Some(val) = item.get(key).and_then(Value::as_u64)
+            && val > 0
         {
-            return CoreError::NativeSessionLost(msg.clone());
+            return Some(val);
         }
+    }
+    item.get("_meta")
+        .and_then(Value::as_object)
+        .and_then(extract_acp_context_window_from_meta)
+}
+
+fn extract_acp_context_window_from_meta(meta: &serde_json::Map<String, Value>) -> Option<u64> {
+    for key in [
+        "contextWindow",
+        "context_window",
+        "maxContextTokens",
+        "inputTokenLimit",
+        "contextLength",
+    ] {
+        if let Some(val) = meta.get(key).and_then(Value::as_u64)
+            && val > 0
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn classify_acp_session_error(err: CoreError) -> CoreError {
+    if let CoreError::Runtime(msg) = err {
+        let classified = classify_runtime_error("antigravity", msg);
+        if !matches!(classified, CoreError::Runtime(_)) {
+            return classified;
+        }
+        if let CoreError::Runtime(ref raw) = classified {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("session not found")
+                || lower.contains("unknown session")
+                || lower.contains("invalid session")
+                || (lower.contains("expired") && !lower.contains("token"))
+            {
+                return CoreError::NativeSessionLost(raw.clone());
+            }
+        }
+        return classified;
     }
     err
 }

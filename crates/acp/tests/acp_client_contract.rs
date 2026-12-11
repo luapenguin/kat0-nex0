@@ -20,11 +20,12 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nex0_acp::AcpServer;
 use kat0_nex0_core::config::{AgentConfig, ClientForwardedMcpPolicy, Nex0Config, RuntimeType};
+use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::runtime::{ModeOption, ReasoningOption, RuntimeAdapter};
-use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nex0_core::runtime::{ModeOption, PromptResourceKind, ReasoningOption, RuntimeAdapter};
+use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId};
 use kat0_nex0_runtimes::AgentRegistry;
 use kat0_nex0_runtimes::jsonrpc::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND};
 use kat0_nex0_store::AsyncSqliteStore;
@@ -62,11 +63,13 @@ fn build_multi_runtime_adapters()
                 model_id: "gpt-5.3-codex",
                 display_name: "GPT-5.3 Codex",
                 reasoning: vec![reasoning("low", "Low"), reasoning("high", "High")],
+                context_window_tokens: Some(200_000),
             },
             MockModelSpec {
                 model_id: "gpt-5.4",
                 display_name: "GPT-5.4",
                 reasoning: vec![reasoning("medium", "Medium"), reasoning("xhigh", "XHigh")],
+                context_window_tokens: None,
             },
         ],
         vec![mode("default", "Default"), mode("plan", "Plan")],
@@ -81,6 +84,7 @@ fn build_multi_runtime_adapters()
             model_id: "gemini-3-pro",
             display_name: "Gemini 3 Pro",
             reasoning: vec![reasoning("deep", "Deep"), reasoning("fast", "Fast")],
+            context_window_tokens: Some(1_000_000),
         }],
         vec![
             mode("default", "Default"),
@@ -590,25 +594,29 @@ async fn acp_sequence_s4_mcp_servers_secret_sentinels_never_leak_to_store_or_res
     // 3. Scan the persisted SQLite database + WAL/SHM bytes for zero sentinel leakage.
     for suffix in ["", "-wal", "-shm"] {
         let candidate = db_dir.path().join(format!("s4-redaction.db{suffix}"));
-        if candidate.exists() {
-            let raw = std::fs::read(&candidate)?;
-            let text = String::from_utf8_lossy(&raw);
-            assert!(
-                !text.contains(ENV_SENTINEL),
-                "env sentinel leaked into {}",
-                candidate.display()
-            );
-            assert!(
-                !text.contains(HEADER_SENTINEL),
-                "header sentinel leaked into {}",
-                candidate.display()
-            );
-            assert!(
-                !text.contains(REGISTERED_SENTINEL),
-                "registered sentinel leaked into {}",
-                candidate.display()
-            );
-        }
+        let raw = match std::fs::read(&candidate) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            !text.contains(ENV_SENTINEL),
+            "env sentinel leaked into {}",
+            candidate.display()
+        );
+        assert!(
+            !text.contains(HEADER_SENTINEL),
+            "header sentinel leaked into {}",
+            candidate.display()
+        );
+        assert!(
+            !text.contains(REGISTERED_SENTINEL),
+            "registered sentinel leaked into {}",
+            candidate.display()
+        );
     }
 
     Ok(())
@@ -1393,5 +1401,667 @@ async fn stage1_client_forwarded_mcp_policies_ignore_and_import_with_consent() -
         client.close_and_join().await?;
     }
 
+    Ok(())
+}
+
+/// Stage 2 Item 5: `embeddedContext: true` accepts validated `Resource` and
+/// `ResourceLink` blocks, redacts secrets, spills oversized attachments to
+/// `payload_blobs` (`blake3`), and rejects traversal/outside-workspace/symlink escapes.
+#[tokio::test]
+async fn stage2_embedded_context_validates_workspace_redacts_secrets_and_spills_large_resources()
+-> TestResult<()> {
+    const EMBEDDED_SECRET: &str = "sk_embedded_resource_secret_987654";
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(EMBEDDED_SECRET.to_owned()));
+
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        redactor,
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let init = client.initialize().await?;
+    assert_eq!(
+        init["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
+        true
+    );
+
+    let workspace = TempDir::new()?;
+    let canon_ws = std::fs::canonicalize(workspace.path())?;
+    let inside_file = canon_ws.join("src_demo.rs");
+    std::fs::write(&inside_file, "pub fn inside() {}\n")?;
+    let inside_uri = format!("file://{}", inside_file.display());
+
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Valid oversized Resource (> 4096 bytes with secret) + valid ResourceLink.
+    let large_body = format!("// secret={EMBEDDED_SECRET}\n{}", "a".repeat(5_000));
+    let pid = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [
+                    { "type": "text", "text": "inspect attached file" },
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": inside_uri,
+                            "mimeType": "text/rust",
+                            "text": large_body
+                        }
+                    },
+                    {
+                        "type": "resource_link",
+                        "name": "src_demo.rs",
+                        "uri": inside_uri,
+                        "mimeType": "text/rust"
+                    }
+                ]
+            }),
+        )
+        .await?;
+    let (resp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    // Runtime received both validated resources with the secret redacted.
+    let recorded = codex.recorded_prompts();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].embedded_resources.len(), 2);
+    assert_eq!(
+        recorded[0].embedded_resources[0].kind(),
+        PromptResourceKind::EmbeddedText
+    );
+    let forwarded_text = recorded[0].embedded_resources[0]
+        .text()
+        .ok_or("missing forwarded text")?;
+    assert!(!forwarded_text.contains(EMBEDDED_SECRET));
+    assert!(forwarded_text.contains("[REDACTED]"));
+    assert_eq!(
+        recorded[0].embedded_resources[1].kind(),
+        PromptResourceKind::ResourceLink
+    );
+
+    // SQLite `session_events` stores compact `payload_ref:` instead of raw 5 KiB body.
+    let events = store
+        .list_events_after(SessionId::new(&session_id)?, None)
+        .await?;
+    let prompt_ev = events
+        .iter()
+        .find(|ev| ev.kind == EventKind::UserPrompt)
+        .ok_or("missing UserPrompt event")?;
+    assert!(prompt_ev.content.contains("payload_ref:"));
+    assert!(prompt_ev.content.contains("[resource_link:"));
+    assert!(!prompt_ev.content.contains(EMBEDDED_SECRET));
+    assert!(prompt_ev.content.len() < 1_024);
+
+    // 2. Negative security tests: `..` traversal and outside-workspace URIs rejected.
+    let traversal_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [
+                    {
+                        "type": "resource_link",
+                        "name": "escape",
+                        "uri": format!("file://{}/../etc/passwd", canon_ws.display())
+                    }
+                ]
+            }),
+        )
+        .await?;
+    let (trav_resp, _) = client
+        .read_until_response(traversal_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(trav_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+    let outside_dir = TempDir::new()?;
+    let outside_file = outside_dir.path().join("secret.txt");
+    std::fs::write(&outside_file, "outside")?;
+    let outside_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [
+                    {
+                        "type": "resource_link",
+                        "name": "secret.txt",
+                        "uri": format!("file://{}", outside_file.display())
+                    }
+                ]
+            }),
+        )
+        .await?;
+    let (out_resp, _) = client
+        .read_until_response(outside_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(out_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+    // 3. Symlink inside workspace pointing outside must also be rejected.
+    #[cfg(unix)]
+    {
+        let symlink_path = canon_ws.join("escape_link.txt");
+        std::os::unix::fs::symlink(&outside_file, &symlink_path)?;
+        let sym_id = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [
+                        {
+                            "type": "resource_link",
+                            "name": "escape_link.txt",
+                            "uri": format!("file://{}", symlink_path.display())
+                        }
+                    ]
+                }),
+            )
+            .await?;
+        let (sym_resp, _) = client
+            .read_until_response(sym_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(sym_resp["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 2 Item 6: `usage_update` is emitted strictly when both real runtime
+/// input tokens AND a positive known context window exist (never fabricated,
+/// never includes `cost` on personal subscriptions).
+#[tokio::test]
+async fn stage2_usage_update_emits_strictly_with_real_tokens_and_known_window() -> TestResult<()> {
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        Nex0Config::default(),
+        store,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+
+    let workspace = TempDir::new()?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Real tokens (42) + known context window (200_000) -> emits usage_update without `cost`.
+    codex.set_real_input_tokens(Some(42));
+    let pid1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "measure real usage"}]
+            }),
+        )
+        .await?;
+    let (resp1, updates1) = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp1["result"]["stopReason"], "end_turn");
+    let usage = updates1
+        .iter()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "usage_update")
+        .ok_or("expected usage_update when real tokens and window are known")?;
+    assert_eq!(usage["params"]["update"]["used"], 42);
+    assert_eq!(usage["params"]["update"]["size"], 200_000);
+    assert!(usage["params"]["update"].get("cost").is_none());
+
+    // 2. `session/load` re-emits persisted real usage for active runtime/model.
+    let (_load_resp, load_updates) = client
+        .session_load(&session_id, workspace.path(), json!([]))
+        .await?;
+    assert!(load_updates.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "usage_update"
+            && u["params"]["update"]["used"] == 42
+            && u["params"]["update"]["size"] == 200_000
+    }));
+
+    // 3. When runtime reports NO real usage, `usage_update` MUST be omitted.
+    codex.set_real_input_tokens(None);
+    let pid2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "no real usage reported"}]
+            }),
+        )
+        .await?;
+    let (_resp2, updates2) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+    assert!(
+        !updates2
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "must never emit usage_update from estimates when real_input_tokens is None"
+    );
+
+    // 4. When model has NO known context window (`codex:gpt-5.4`), `usage_update` MUST be omitted.
+    let _ = client
+        .set_config_option(&session_id, "model", "codex:gpt-5.4")
+        .await?;
+    codex.set_real_input_tokens(Some(99));
+    let pid3 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "unknown context window"}]
+            }),
+        )
+        .await?;
+    let (_resp3, updates3) = client.read_until_response(pid3, DEFAULT_IO_TIMEOUT).await?;
+    assert!(
+        !updates3
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "must never emit usage_update when model context_window_tokens is unknown"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 2 Item 7: `compaction_update` (`in_progress` -> `completed` with
+/// estimated token counts) and `state_update` (`running` -> `idle`) are emitted
+/// only when negotiated, and never written to SQLite `session_events`.
+#[tokio::test]
+async fn stage2_compaction_update_and_state_update_respect_capabilities_and_store_isolation()
+-> TestResult<()> {
+    // 1. FullV1 client receives compaction_update + state_update across runtime handoff.
+    {
+        let (codex, agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let server = build_test_server(
+            Nex0Config::default(),
+            store.clone(),
+            vec![
+                Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+                Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+            ],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let _init = client.initialize().await?;
+        let workspace = TempDir::new()?;
+        let new_resp = client.session_new(workspace.path(), json!([])).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+
+        // Turn 1 on Codex.
+        let pid1 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "first turn on codex"}]
+                }),
+            )
+            .await?;
+        let (_r1, u1) = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+        assert!(u1.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "state_update"
+                && u["params"]["update"]["state"] == "running"
+        }));
+
+        // Switch to Antigravity and run Turn 2 -> triggers handoff + compaction_update.
+        let _ = client
+            .set_config_option(&session_id, "model", "antigravity:gemini-3-pro")
+            .await?;
+        let pid2 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "continue on antigravity"}]
+                }),
+            )
+            .await?;
+        let (_r2, u2) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+
+        assert!(u2.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "compaction_update"
+                && u["params"]["update"]["status"] == "in_progress"
+        }));
+        let completed = u2
+            .iter()
+            .find(|u| {
+                u["params"]["update"]["sessionUpdate"] == "compaction_update"
+                    && u["params"]["update"]["status"] == "completed"
+            })
+            .ok_or("expected completed compaction_update during handoff")?;
+        let summary_text = completed["params"]["update"]["summary"][0]["text"]
+            .as_str()
+            .ok_or("missing compaction summary text")?;
+        assert!(
+            summary_text.contains("estimated"),
+            "compaction summary must explicitly label estimated tokens: '{summary_text}'"
+        );
+
+        // No synthetic UI update may ever be persisted in `session_events`.
+        let events = store
+            .list_events_after(SessionId::new(&session_id)?, None)
+            .await?;
+        assert!(events.iter().all(|ev| {
+            !ev.content.contains("compaction_update") && !ev.content.contains("state_update")
+        }));
+        client.close_and_join().await?;
+    }
+
+    // 2. MinimalV1 client receives ZERO compaction_update or state_update frames.
+    {
+        let (codex, agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let server = build_test_server(
+            Nex0Config::default(),
+            store,
+            vec![
+                Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+                Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+            ],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
+        let _init = client.initialize().await?;
+        let workspace = TempDir::new()?;
+        let new_resp = client.session_new(workspace.path(), json!([])).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+
+        let pid1 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "minimal turn 1"}]
+                }),
+            )
+            .await?;
+        let _ = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+
+        let _ = client
+            .set_config_option(&session_id, "model", "antigravity:gemini-3-pro")
+            .await?;
+        let pid2 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "minimal turn 2"}]
+                }),
+            )
+            .await?;
+        let (_r2, u2) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+        assert!(!u2.iter().any(|u| {
+            matches!(
+                u["params"]["update"]["sessionUpdate"].as_str(),
+                Some("compaction_update" | "state_update" | "notice")
+            )
+        }));
+        client.close_and_join().await?;
+    }
+
+    Ok(())
+}
+
+/// Stage 2 Item 8: native boolean composer toggles (`nex0_compression`,
+/// `nex0_fresh_handoff`) with `select` fallback on minimal clients and
+/// one-shot clean handoff reconstruction trigger.
+#[tokio::test]
+async fn stage2_boolean_composer_toggles_and_fresh_handoff_reconstruction() -> TestResult<()> {
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let server = build_test_server(
+        Nex0Config::default(),
+        store,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+    let workspace = TempDir::new()?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    let opts = new_resp["result"]["configOptions"]
+        .as_array()
+        .ok_or("missing configOptions")?;
+    let comp_opt = opts
+        .iter()
+        .find(|o| o["id"] == "nex0_compression")
+        .ok_or("missing nex0_compression")?;
+    assert_eq!(comp_opt["type"], "boolean");
+
+    // Set boolean options using official ACP RFD `type: "boolean"` payload.
+    let set_comp_id = client
+        .send_request_raw(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": "nex0_compression",
+                "type": "boolean",
+                "value": false
+            }),
+        )
+        .await?;
+    let (set_comp_resp, _) = client
+        .read_until_response(set_comp_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let comp_after = set_comp_resp["result"]["configOptions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "nex0_compression"))
+        .ok_or("missing updated nex0_compression")?;
+    assert_eq!(comp_after["currentValue"], false);
+
+    // Run Turn 1 so history exists on Codex.
+    let pid1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "seed history"}]
+            }),
+        )
+        .await?;
+    let _ = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+
+    // Toggle `nex0_fresh_handoff = true` and verify Turn 2 receives a reconstructed handoff.
+    let set_fresh_id = client
+        .send_request_raw(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": "nex0_fresh_handoff",
+                "type": "boolean",
+                "value": true
+            }),
+        )
+        .await?;
+    let _ = client
+        .read_until_response(set_fresh_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+
+    let pid2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "force fresh handoff"}]
+            }),
+        )
+        .await?;
+    let _ = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+
+    let recorded = codex.recorded_prompts();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1].handoff_context.is_some(),
+        "expected fresh handoff reconstruction when nex0_fresh_handoff = true"
+    );
+
+    // Turn 3 must NOT re-trigger fresh handoff (auto-reset to false).
+    let pid3 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "normal incremental turn"}]
+            }),
+        )
+        .await?;
+    let _ = client.read_until_response(pid3, DEFAULT_IO_TIMEOUT).await?;
+    let recorded3 = codex.recorded_prompts();
+    assert_eq!(recorded3.len(), 3);
+    assert!(
+        recorded3[2].handoff_context.is_none(),
+        "nex0_fresh_handoff must auto-reset after being consumed"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 2 Item 9: terminal `authMethods` advertised when `auth.terminal` is
+/// negotiated, `auth/status` returns structured runtime availability without
+/// touching OAuth files, and auth/quota errors return actionable redacted errors.
+#[tokio::test]
+async fn stage2_terminal_auth_methods_auth_status_and_actionable_auth_quota_errors()
+-> TestResult<()> {
+    const LEAK_SENTINEL: &str = "tok_auth_err_never_leak";
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(LEAK_SENTINEL.to_owned()));
+
+    let server = build_test_server(
+        Nex0Config::default(),
+        store,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        redactor,
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let init = client.initialize().await?;
+    let auth_methods = init["result"]["authMethods"]
+        .as_array()
+        .ok_or("expected authMethods when client advertises auth.terminal")?;
+    assert!(
+        auth_methods.iter().any(|m| {
+            m["id"] == "codex-login"
+                && m["type"] == "terminal"
+                && m["_meta"]["terminal-auth"]["command"] == "codex"
+        }),
+        "expected codex-login terminal auth method, got {auth_methods:?}"
+    );
+
+    // `auth/status` responds cleanly with per-runtime structured status.
+    let status_id = client.send_request_raw("auth/status", json!({})).await?;
+    let (status_resp, _) = client
+        .read_until_response(status_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(status_resp["result"]["runtimes"].is_array());
+    assert!(
+        status_resp["result"]["runtimes"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["loginMethodId"] == "codex-login"))
+    );
+
+    let workspace = TempDir::new()?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Auth required error -> redacted actionable error + error notice.
+    codex.set_forced_error(Some(CoreError::RuntimeAuthRequired {
+        runtime: "codex".to_owned(),
+        detail: format!("401 Unauthorized for {LEAK_SENTINEL}"),
+    }));
+    let pid1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "trigger auth error"}]
+            }),
+        )
+        .await?;
+    let (resp1, updates1) = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+    let err_msg1 = resp1["error"]["message"]
+        .as_str()
+        .ok_or("missing auth error message")?;
+    assert!(err_msg1.contains("codex login"));
+    assert!(!err_msg1.contains(LEAK_SENTINEL));
+    assert!(updates1.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "notice"
+            && u["params"]["update"]["severity"] == "error"
+    }));
+
+    // 2. Quota exhausted error -> actionable guidance + warning notice.
+    codex.set_forced_error(Some(CoreError::RuntimeQuotaExhausted {
+        runtime: "codex".to_owned(),
+        detail: "429 quota exceeded".to_owned(),
+    }));
+    let pid2 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "trigger quota error"}]
+            }),
+        )
+        .await?;
+    let (resp2, updates2) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+    let err_msg2 = resp2["error"]["message"]
+        .as_str()
+        .ok_or("missing quota error message")?;
+    assert!(err_msg2.contains("quota"));
+    assert!(err_msg2.contains("switch"));
+    assert!(updates2.iter().any(|u| {
+        u["params"]["update"]["sessionUpdate"] == "notice"
+            && u["params"]["update"]["severity"] == "warning"
+    }));
+
+    client.close_and_join().await?;
     Ok(())
 }

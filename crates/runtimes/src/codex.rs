@@ -20,7 +20,7 @@ use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle, PlanStep,
     PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
     RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
-    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
+    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome, classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -327,11 +327,20 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let client = self.ensure_initialized(&mut guard, &[], None).await?;
 
             let effective_prompt = input.effective_prompt();
-            let mut input_items = Vec::with_capacity(input.images.len() + 1);
-            if !effective_prompt.is_empty() || input.images.is_empty() {
+            let mut input_items =
+                Vec::with_capacity(input.images.len() + input.embedded_resources.len() + 1);
+            if !effective_prompt.is_empty()
+                || (input.images.is_empty() && input.embedded_resources.is_empty())
+            {
                 input_items.push(json!({
                     "type": "text",
                     "text": effective_prompt,
+                }));
+            }
+            for resource in &input.embedded_resources {
+                input_items.push(json!({
+                    "type": "text",
+                    "text": resource.format_untrusted_block(),
                 }));
             }
             for img in &input.images {
@@ -820,6 +829,7 @@ fn parse_codex_models(runtime_id: &RuntimeId, result: &Value) -> Vec<ModelDescri
         let default_reasoning =
             extract_string_field(item, &["defaultReasoningEffort", "defaultEffort"])
                 .or_else(|| reasoning_options.first().map(|opt| opt.id.clone()));
+        let context_window_tokens = extract_context_window(item);
 
         out.push(ModelDescriptor {
             runtime_id: runtime_id.clone(),
@@ -828,6 +838,7 @@ fn parse_codex_models(runtime_id: &RuntimeId, result: &Value) -> Vec<ModelDescri
             display_name,
             reasoning_options,
             default_reasoning,
+            context_window_tokens,
         });
     }
     out
@@ -903,16 +914,41 @@ fn extract_usage(value: &Value) -> (Option<u64>, Option<u64>) {
     (input, output)
 }
 
-fn classify_codex_session_error(err: CoreError) -> CoreError {
-    if let CoreError::Runtime(ref msg) = err {
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("thread not found")
-            || lower.contains("unknown thread")
-            || lower.contains("session not found")
-            || lower.contains("expired")
+fn extract_context_window(item: &Value) -> Option<u64> {
+    for key in [
+        "contextWindow",
+        "context_window",
+        "maxContextTokens",
+        "max_context_tokens",
+        "inputTokenLimit",
+        "contextLength",
+    ] {
+        if let Some(val) = item.get(key).and_then(Value::as_u64)
+            && val > 0
         {
-            return CoreError::NativeSessionLost(msg.clone());
+            return Some(val);
         }
+    }
+    None
+}
+
+fn classify_codex_session_error(err: CoreError) -> CoreError {
+    if let CoreError::Runtime(msg) = err {
+        let classified = classify_runtime_error("codex", msg);
+        if !matches!(classified, CoreError::Runtime(_)) {
+            return classified;
+        }
+        if let CoreError::Runtime(ref raw) = classified {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("thread not found")
+                || lower.contains("unknown thread")
+                || lower.contains("session not found")
+                || (lower.contains("expired") && !lower.contains("token"))
+            {
+                return CoreError::NativeSessionLost(raw.clone());
+            }
+        }
+        return classified;
     }
     err
 }

@@ -53,6 +53,24 @@ pub enum CoreError {
     #[error("runtime error: {0}")]
     Runtime(String),
 
+    /// External runtime reported missing or expired authentication.
+    #[error("runtime '{runtime}' requires authentication: {detail}")]
+    RuntimeAuthRequired {
+        /// Logical runtime identifier (`codex`, `antigravity`, etc.).
+        runtime: String,
+        /// Redacted diagnostic detail from the runtime.
+        detail: String,
+    },
+
+    /// External runtime reported quota exhaustion or rate limiting.
+    #[error("runtime '{runtime}' quota or rate limit exceeded: {detail}")]
+    RuntimeQuotaExhausted {
+        /// Logical runtime identifier (`codex`, `antigravity`, etc.).
+        runtime: String,
+        /// Redacted diagnostic detail from the runtime.
+        detail: String,
+    },
+
     /// Native session/thread expired or was lost by the external runtime prior to execution.
     #[error("native runtime session lost: {0}")]
     NativeSessionLost(String),

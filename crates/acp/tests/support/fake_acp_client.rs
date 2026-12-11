@@ -20,8 +20,8 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle,
-    PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog,
-    SessionConfigRequest, TurnEvent, TurnEventSink, TurnOutcome,
+    PromptInput, PromptResource, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
+    RuntimeCatalog, SessionConfigRequest, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
 use serde_json::{Value, json};
@@ -67,11 +67,12 @@ impl ClientProfile {
                     },
                     "session": {
                         "configOptions": {
-                            "boolean": true
+                            "boolean": {}
                         },
                         "compaction": {},
                         "notices": {},
-                        "cursors": {}
+                        "cursors": {},
+                        "state": {}
                     },
                     "elicitation": {
                         "form": {},
@@ -371,6 +372,8 @@ pub struct MockModelSpec {
     pub display_name: &'static str,
     /// Supported reasoning efforts for this model.
     pub reasoning: Vec<ReasoningOption>,
+    /// Optional real context window size advertised by this model.
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Recorded turn invocation observed by [`ConfigurableMockRuntime`].
@@ -386,6 +389,10 @@ pub struct RecordedMockPrompt {
     pub prompt: String,
     /// Propagated W3C `traceparent`, if any.
     pub traceparent: Option<String>,
+    /// Validated embedded context resources forwarded to this turn.
+    pub embedded_resources: Vec<PromptResource>,
+    /// Optional handoff context envelope sent to the runtime.
+    pub handoff_context: Option<String>,
 }
 
 /// Deterministic mock [`RuntimeAdapter`] supporting multi-model catalogs,
@@ -407,6 +414,8 @@ pub struct ConfigurableMockRuntime {
     block_until_released: StdMutex<bool>,
     trigger_permission_path: StdMutex<Option<String>>,
     trigger_permission_runtime_decision: StdMutex<PermissionDecision>,
+    real_input_tokens: StdMutex<Option<u64>>,
+    forced_error: StdMutex<Option<CoreError>>,
     recorded_prompts: StdMutex<Vec<RecordedMockPrompt>>,
 }
 
@@ -437,6 +446,8 @@ impl ConfigurableMockRuntime {
             block_until_released: StdMutex::new(false),
             trigger_permission_path: StdMutex::new(None),
             trigger_permission_runtime_decision: StdMutex::new(PermissionDecision::Ask),
+            real_input_tokens: StdMutex::new(Some(42)),
+            forced_error: StdMutex::new(None),
             recorded_prompts: StdMutex::new(Vec::new()),
         })
     }
@@ -459,6 +470,21 @@ impl ConfigurableMockRuntime {
     pub fn set_trigger_permission_runtime_decision(&self, decision: PermissionDecision) {
         if let Ok(mut guard) = self.trigger_permission_runtime_decision.lock() {
             *guard = decision;
+        }
+    }
+
+    /// Configures real input token count returned by completed turns (`None` simulates
+    /// runtimes that do not report real usage).
+    pub fn set_real_input_tokens(&self, tokens: Option<u64>) {
+        if let Ok(mut guard) = self.real_input_tokens.lock() {
+            *guard = tokens;
+        }
+    }
+
+    /// Configures a one-shot error returned by the next `run_turn` call.
+    pub fn set_forced_error(&self, err: Option<CoreError>) {
+        if let Ok(mut guard) = self.forced_error.lock() {
+            *guard = err;
         }
     }
 
@@ -515,6 +541,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 display_name: spec.display_name.to_owned(),
                 reasoning_options: spec.reasoning.clone(),
                 default_reasoning: spec.reasoning.first().map(|r| r.id.clone()),
+                context_window_tokens: spec.context_window_tokens,
             })
             .collect();
         let has_reasoning = self.models.iter().any(|m| !m.reasoning.is_empty());
@@ -588,8 +615,12 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 mode: input.mode_id.clone(),
                 prompt: input.prompt.clone(),
                 traceparent: input.traceparent.as_ref().map(|tp| tp.as_str().to_owned()),
+                embedded_resources: input.embedded_resources.clone(),
+                handoff_context: input.handoff_context.clone(),
             });
         }
+        let forced_err = self.forced_error.lock().ok().and_then(|mut g| g.take());
+        let reported_real_input = self.real_input_tokens.lock().ok().and_then(|g| *g);
 
         let block_until_released = self
             .block_until_released
@@ -614,6 +645,10 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
         let runtime_id = self.runtime_id.clone();
         Box::pin(async move {
             turn_started.notify_waiters();
+
+            if let Some(err) = forced_err {
+                return Err(err);
+            }
 
             if let Some(target_path) = permission_path
                 && let Some(mediator) = input.host_mediator.as_ref()
@@ -659,8 +694,8 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
             Ok(TurnOutcome {
                 state: TurnState::Completed,
                 final_text: text,
-                real_input_tokens: Some(42),
-                real_output_tokens: Some(12),
+                real_input_tokens: reported_real_input,
+                real_output_tokens: reported_real_input.map(|_| 12),
                 confirmed_model_id: Some(input.model_id),
             })
         })
