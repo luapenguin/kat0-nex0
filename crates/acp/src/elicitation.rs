@@ -132,11 +132,8 @@ impl ElicitationBroker {
         let result = tokio::select! {
             resp = rpc_future => resp,
             _ = cancel_rx => {
-                if validated.mode == ElicitationMode::Url
-                    && let Some(ref eid) = validated.elicitation_id
-                {
-                    self.complete_url_elicitation(eid).await;
-                }
+                // `cancel_session_elicitations` already emitted `elicitation/complete`
+                // once for cancelled URL elicitations (avoiding duplicate notifications).
                 Err(CoreError::PermissionDenied(
                     "elicitation cancelled by session/cancel".to_owned(),
                 ))
@@ -190,5 +187,74 @@ impl ElicitationBroker {
                 guard.remove(session_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kat0_nex0_core::redaction::SecretRedactor;
+
+    #[tokio::test]
+    async fn cancelling_url_elicitation_emits_complete_notification_exactly_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (out_tx, mut out_rx) = mpsc::channel::<Value>(16);
+        let rpc = Arc::new(OutboundClientRpc::new(out_tx.clone()));
+        let caps = Arc::new(RwLock::new(NegotiatedClientCapabilities {
+            elicitation_url: true,
+            ..NegotiatedClientCapabilities::default()
+        }));
+        let broker = Arc::new(ElicitationBroker::new(
+            Arc::clone(&rpc),
+            out_tx,
+            caps,
+            SharedRedactor::new(SecretRedactor::new()),
+        ));
+
+        let sid = SessionId::new("sess-elicit-once")?;
+        let broker_task = Arc::clone(&broker);
+        let sid_task = sid.clone();
+        let req_task = tokio::spawn(async move {
+            broker_task
+                .create_elicitation(
+                    &sid_task,
+                    json!({
+                        "mode": "url",
+                        "elicitationId": "elicit-42",
+                        "url": "https://example.com/authorize",
+                        "message": "Complete authorization in browser."
+                    }),
+                )
+                .await
+        });
+
+        // Wait until `elicitation/create` hits the outbound channel.
+        let mut saw_create = false;
+        while let Some(frame) = out_rx.recv().await {
+            if frame.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                saw_create = true;
+                break;
+            }
+        }
+        assert!(saw_create);
+
+        broker.cancel_session_elicitations(&sid).await;
+        let outcome = req_task.await?;
+        assert!(outcome.is_err());
+        assert_eq!(rpc.pending_len(), 0);
+
+        let mut complete_count = 0usize;
+        while let Ok(frame) = out_rx.try_recv() {
+            if frame.get("method").and_then(Value::as_str) == Some("elicitation/complete")
+                && frame["params"]["elicitationId"] == "elicit-42"
+            {
+                complete_count += 1;
+            }
+        }
+        assert_eq!(
+            complete_count, 1,
+            "expected exactly one elicitation/complete notification on cancel"
+        );
+        Ok(())
     }
 }

@@ -51,10 +51,12 @@ impl ModelArtifactSpec {
     /// Computes the lowercase hexadecimal SHA-256 digest of model artifact bytes.
     #[must_use]
     pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
         let digest = Sha256::digest(bytes);
         let mut out = String::with_capacity(64);
         for byte in digest {
-            out.push_str(&format!("{byte:02x}"));
+            let _ = write!(&mut out, "{byte:02x}");
         }
         out
     }

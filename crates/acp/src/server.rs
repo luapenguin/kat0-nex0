@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(feature = "acp-unstable-v2"))]
@@ -198,7 +198,7 @@ pub(crate) struct ServerState {
     pub(crate) permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
     pub(crate) elicitation_broker: RwLock<Option<Arc<ElicitationBroker>>>,
     pub(crate) subagents: SubagentManager,
-    pub(crate) active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    pub(crate) active_turn_attribution: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_identity: RwLock<Option<ClientIdentity>>,
     pub(crate) initialized: AtomicBool,
@@ -260,7 +260,7 @@ impl AcpServer {
                 permission_manager: RwLock::new(None),
                 elicitation_broker: RwLock::new(None),
                 subagents: SubagentManager::new(max_parallel_agents),
-                active_turn_attribution: Arc::new(RwLock::new(None)),
+                active_turn_attribution: Arc::new(StdRwLock::new(None)),
                 client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
                 client_identity: RwLock::new(None),
                 initialized: AtomicBool::new(false),
@@ -1304,7 +1304,13 @@ impl AcpServer {
         let Ok(root) = canonicalize_cwd(Path::new(raw_path)) else {
             return;
         };
-        let _ = self.revoke_workspace_hot(&root).await;
+        if let Err(err) = self.revoke_workspace_hot(&root).await {
+            tracing::warn!(
+                "workspace hot revocation failed for '{}': {}",
+                root.as_str(),
+                self.state.redactor.redact(&err.to_string())
+            );
+        }
     }
 
     /// Hot-revokes workspace trust (in-memory session trust + persisted SQLite
@@ -1320,7 +1326,13 @@ impl AcpServer {
         }
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
             mcp_mgr.revoke_workspace_tokens(root).await;
-            let _ = mcp_mgr.revoke_all(Some(root)).await;
+            if let Err(err) = mcp_mgr.revoke_all(Some(root)).await {
+                tracing::warn!(
+                    "failed revoking MCP grants during hot workspace revoke for '{}': {}",
+                    root.as_str(),
+                    self.state.redactor.redact(&err.to_string())
+                );
+            }
         }
 
         // Cancel every active or starting turn and any pending elicitations bound
@@ -1788,15 +1800,15 @@ async fn execute_reserved_prompt(
             .bind_context(Some(session_id.clone()), Some(cwd.clone()))
             .await;
     }
-    {
-        let mut attr = state.active_turn_attribution.write().await;
-        *attr = Some(ActiveTurnAttribution {
+    let _attribution_guard = ActiveTurnAttributionGuard::enter(
+        Arc::clone(&state.active_turn_attribution),
+        ActiveTurnAttribution {
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             runtime_id: model.runtime_id.clone(),
             model_id: Some(model.model_id.clone()),
-        });
-    }
+        },
+    );
 
     // 4. Obtain or start the native runtime session and confirm active model/reasoning/mode.
     let (mut native_session, verified_by_runtime, effective_reasoning, effective_mode) =
@@ -1963,7 +1975,6 @@ async fn execute_reserved_prompt(
         set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
     if cancelled_early {
         let _ = adapter.cancel_turn(&native_session).await;
-        *state.active_turn_attribution.write().await = None;
         return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
     }
@@ -2100,7 +2111,6 @@ async fn execute_reserved_prompt(
                 set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
             if cancelled_early {
                 let _ = adapter.cancel_turn(&native_session).await;
-                *state.active_turn_attribution.write().await = None;
                 return serde_json::to_value(PromptResponse::new(StopReason::Cancelled)).map_err(
                     |err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")),
                 );
@@ -2178,7 +2188,6 @@ async fn execute_reserved_prompt(
                 })?
         }
         Err(err) => {
-            *state.active_turn_attribution.write().await = None;
             if let CoreError::RuntimeAuthRequired { ref runtime, .. } = err {
                 let login_cmd = runtime_login_command(&state.config, runtime);
                 emit_notice_if_supported(
@@ -2215,7 +2224,7 @@ async fn execute_reserved_prompt(
         }
     };
 
-    *state.active_turn_attribution.write().await = None;
+    drop(_attribution_guard);
 
     let effective_model_id = outcome
         .confirmed_model_id
@@ -2546,6 +2555,26 @@ impl TurnActivitySnapshot {
     }
 }
 
+struct ActiveTurnAttributionGuard {
+    slot: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
+}
+
+impl ActiveTurnAttributionGuard {
+    fn enter(
+        slot: Arc<StdRwLock<Option<ActiveTurnAttribution>>>,
+        attribution: ActiveTurnAttribution,
+    ) -> Self {
+        *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(attribution);
+        Self { slot }
+    }
+}
+
+impl Drop for ActiveTurnAttributionGuard {
+    fn drop(&mut self) {
+        *self.slot.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct TurnActivityTracker {
     inner: Arc<StdMutex<TurnActivitySnapshot>>,
@@ -2553,20 +2582,19 @@ struct TurnActivityTracker {
 
 impl TurnActivityTracker {
     fn record_tool_started(&self, call_id: String, title: String, status: ToolCallEventStatus) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
-                existing.title = title;
-                existing.status = status;
-                return;
-            }
-            if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
-                guard.tools.push(RecordedToolActivity {
-                    call_id,
-                    title,
-                    status,
-                    output_preview: None,
-                });
-            }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
+            existing.title = title;
+            existing.status = status;
+            return;
+        }
+        if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
+            guard.tools.push(RecordedToolActivity {
+                call_id,
+                title,
+                status,
+                output_preview: None,
+            });
         }
     }
 
@@ -2577,45 +2605,43 @@ impl TurnActivityTracker {
         status: Option<ToolCallEventStatus>,
         output: Option<&str>,
     ) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let preview = output.map(|o| {
-                let single = o.replace(['\r', '\n'], " ");
-                truncate_utf8(single.trim(), 160).to_owned()
-            });
-            if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
-                if let Some(t) = title {
-                    existing.title = t.to_owned();
-                }
-                if let Some(s) = status {
-                    existing.status = s;
-                }
-                if let Some(p) = preview
-                    && !p.is_empty()
-                {
-                    existing.output_preview = Some(p);
-                }
-            } else if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
-                guard.tools.push(RecordedToolActivity {
-                    call_id: call_id.to_owned(),
-                    title: title.unwrap_or("tool").to_owned(),
-                    status: status.unwrap_or(ToolCallEventStatus::InProgress),
-                    output_preview: preview.filter(|p| !p.is_empty()),
-                });
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let preview = output.map(|o| {
+            let single = o.replace(['\r', '\n'], " ");
+            truncate_utf8(single.trim(), 160).to_owned()
+        });
+        if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
+            if let Some(t) = title {
+                existing.title = t.to_owned();
             }
+            if let Some(s) = status {
+                existing.status = s;
+            }
+            if let Some(p) = preview
+                && !p.is_empty()
+            {
+                existing.output_preview = Some(p);
+            }
+        } else if guard.tools.len() < MAX_TRACKED_TOOLS_PER_TURN {
+            guard.tools.push(RecordedToolActivity {
+                call_id: call_id.to_owned(),
+                title: title.unwrap_or("tool").to_owned(),
+                status: status.unwrap_or(ToolCallEventStatus::InProgress),
+                output_preview: preview.filter(|p| !p.is_empty()),
+            });
         }
     }
 
     fn record_plan(&self, steps: Vec<PlanStep>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.latest_plan = Some(steps);
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.latest_plan = Some(steps);
     }
 
     fn snapshot(&self) -> TurnActivitySnapshot {
         self.inner
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

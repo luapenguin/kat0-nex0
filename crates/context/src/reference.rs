@@ -16,7 +16,7 @@
 //!    [`CoreError::Compression`] so `HandoffBuilder` falls back automatically
 //!    to uncompressed context.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,6 +29,9 @@ use kat0_nex0_core::traits::PromptCompressor;
 use serde::{Deserialize, Serialize};
 
 use crate::chunker::{Chunker512, VerbatimShield};
+
+const MAX_REF_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REF_STDERR_BYTES: usize = 16 * 1024;
 
 /// Configuration for the local auxiliary LLMLingua-2 reference process.
 #[derive(Debug, Clone)]
@@ -122,22 +125,53 @@ impl PromptCompressor for ReferenceProcessCompressor {
             ))
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).map_err(|err| {
-                terminate_reference_process(&mut child);
-                CoreError::Compression(format!(
-                    "failed to write to llmlingua-reference stdin: {err}"
-                ))
-            })?;
-        }
+        // Spawn concurrent bounded stdout/stderr drain threads and stdin writer
+        // so payloads exceeding the OS pipe buffer (~64 KiB on Linux) never deadlock
+        // and runaway helpers cannot exhaust memory.
+        let stdout_pipe = child.stdout.take().ok_or_else(|| {
+            terminate_reference_process(&mut child);
+            CoreError::Compression("llmlingua-reference helper missing stdout pipe".to_owned())
+        })?;
+        let stderr_pipe = child.stderr.take().ok_or_else(|| {
+            terminate_reference_process(&mut child);
+            CoreError::Compression("llmlingua-reference helper missing stderr pipe".to_owned())
+        })?;
+        let stdin_pipe = child.stdin.take();
+
+        let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            stdout_pipe
+                .take((MAX_REF_OUTPUT_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let stderr_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            stderr_pipe
+                .take((MAX_REF_STDERR_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let stdin_handle = stdin_pipe.map(|mut stdin| {
+            std::thread::spawn(move || -> std::io::Result<()> {
+                stdin.write_all(&payload)?;
+                stdin.flush()?;
+                Ok(())
+            })
+        });
 
         let deadline = Instant::now() + self.config.timeout;
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_status)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         terminate_reference_process(&mut child);
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        if let Some(h) = stdin_handle {
+                            let _ = h.join();
+                        }
                         return Err(CoreError::Compression(format!(
                             "llmlingua-reference helper timed out after {}ms",
                             self.config.timeout.as_millis()
@@ -147,27 +181,49 @@ impl PromptCompressor for ReferenceProcessCompressor {
                 }
                 Err(err) => {
                     terminate_reference_process(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
                     return Err(CoreError::Compression(format!(
                         "failed polling llmlingua-reference helper: {err}"
                     )));
                 }
             }
-        }
+        };
 
-        let output = child.wait_with_output().map_err(|err| {
-            CoreError::Compression(format!(
-                "failed to collect llmlingua-reference output: {err}"
-            ))
-        })?;
-
-        if !output.status.success() {
+        if let Some(h) = stdin_handle
+            && let Ok(Err(err)) = h.join()
+        {
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             return Err(CoreError::Compression(format!(
-                "llmlingua-reference helper exited with status {}",
-                output.status
+                "failed to write to llmlingua-reference stdin: {err}"
             )));
         }
 
-        let parsed: ReferenceResponse = serde_json::from_slice(&output.stdout).map_err(|err| {
+        let stdout_bytes = stdout_handle
+            .join()
+            .map_err(|_| CoreError::Compression("stdout reader thread panicked".to_owned()))?
+            .map_err(|err| {
+                CoreError::Compression(format!("failed reading llmlingua-reference stdout: {err}"))
+            })?;
+        let _stderr_bytes = stderr_handle.join();
+
+        if stdout_bytes.len() > MAX_REF_OUTPUT_BYTES {
+            return Err(CoreError::Compression(format!(
+                "llmlingua-reference output exceeds maximum limit ({MAX_REF_OUTPUT_BYTES} bytes)"
+            )));
+        }
+
+        if !status.success() {
+            return Err(CoreError::Compression(format!(
+                "llmlingua-reference helper exited with status {status}"
+            )));
+        }
+
+        let parsed: ReferenceResponse = serde_json::from_slice(&stdout_bytes).map_err(|err| {
             CoreError::Compression(format!(
                 "invalid JSON from llmlingua-reference helper: {err}"
             ))
@@ -276,6 +332,61 @@ mod tests {
             slow.compress("Narrative needing compression.", TokenBudget::new(100)?)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_helper_streams_large_output_without_pipe_deadlock_and_rejects_oversize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new()?;
+
+        // 1. Emit > 128 KiB JSON (> Linux 64 KiB pipe buffer) to verify concurrent stdout draining
+        // never deadlocks while stdin/child exit is awaited.
+        let large_script = dir.path().join("large-llmlingua.sh");
+        std::fs::write(
+            &large_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"compressed_chunks\":[\"__NEX0_VERBATIM_0__ '\nawk 'BEGIN { for (i = 0; i < 4096; i++) printf \"abcdefghijklmnopqrstuvwxyz0123456789 \" }'\nprintf '\"]}\\n'\n",
+        )?;
+        std::fs::set_permissions(&large_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let large = ReferenceProcessCompressor::new(
+            ReferenceProcessConfig {
+                executable: large_script,
+                args: Vec::new(),
+                timeout: Duration::from_secs(5),
+                target_ratio: 0.5,
+            },
+            SecretRedactor::new(),
+        );
+        let out = large.compress(
+            "Narrative context with `cargo check --locked` inside.",
+            TokenBudget::new(50_000)?,
+        )?;
+        assert!(out.len() > 128 * 1024);
+        assert!(out.contains("`cargo check --locked`"));
+
+        // 2. Emit > MAX_REF_OUTPUT_BYTES (> 2 MiB) to verify bounded memory enforcement.
+        let oversize_script = dir.path().join("oversize-llmlingua.sh");
+        std::fs::write(
+            &oversize_script,
+            "#!/bin/sh\ncat >/dev/null\nhead -c 2200000 /dev/zero | tr '\\0' 'a'\n",
+        )?;
+        std::fs::set_permissions(&oversize_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let oversize = ReferenceProcessCompressor::new(
+            ReferenceProcessConfig {
+                executable: oversize_script,
+                args: Vec::new(),
+                timeout: Duration::from_secs(5),
+                target_ratio: 0.5,
+            },
+            SecretRedactor::new(),
+        );
+        let err = oversize.compress("Narrative needing compression.", TokenBudget::new(100)?);
+        assert!(err.is_err());
         Ok(())
     }
 }

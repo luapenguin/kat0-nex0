@@ -440,15 +440,21 @@ impl McpBrokerService {
                     }
                     McpApprovalOutcome::AllowOnce => {}
                     McpApprovalOutcome::AllowPersistent => {
-                        if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
-                            let _ = store
+                        if let (Some(store), Some(ws)) = (&self.store, workspace_root)
+                            && let Err(err) = store
                                 .set_mcp_tool_grant(McpToolGrant {
                                     workspace_root: ws,
                                     tool_name: qualified_grant_key(&descriptor),
                                     decision: PermissionDecision::Allow,
                                     updated_at_ms: now_epoch_ms(),
                                 })
-                                .await;
+                                .await
+                        {
+                            tracing::warn!(
+                                "failed to persist MCP tool grant for '{}': {}",
+                                qualified_grant_key(&descriptor),
+                                self.redact_str(&err.to_string())
+                            );
                         }
                     }
                 }

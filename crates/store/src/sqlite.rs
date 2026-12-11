@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::migrations::apply_migrations;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
+const MAX_LIST_EVENTS_LIMIT: i64 = 10_000;
 
 /// Health snapshot reported by [`crate::AsyncSqliteStore::health_check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,9 +54,12 @@ impl SqliteStore {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            let parent_existed = parent.exists();
             std::fs::create_dir_all(parent)
                 .map_err(|err| CoreError::Storage(format!("failed to create data dir: {err}")))?;
-            restrict_dir_permissions(parent)?;
+            if should_restrict_parent_dir(parent, parent_existed) {
+                restrict_dir_permissions(parent)?;
+            }
         }
 
         let conn = Connection::open(path)
@@ -80,6 +84,12 @@ impl SqliteStore {
     ) -> Result<Self, CoreError> {
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|err| CoreError::Storage(format!("failed to set busy_timeout: {err}")))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")
+            .map_err(|err| {
+                CoreError::Storage(format!("failed to set trusted_schema=OFF: {err}"))
+            })?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|err| CoreError::Storage(format!("failed to set temp_store=MEMORY: {err}")))?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|err| CoreError::Storage(format!("failed to enable foreign_keys: {err}")))?;
         if enable_wal {
@@ -136,6 +146,18 @@ impl SqliteStore {
             permissions_restricted,
         })
     }
+}
+
+fn should_restrict_parent_dir(parent: &Path, existed_before_open: bool) -> bool {
+    if !existed_before_open {
+        return true;
+    }
+    // Only tighten permissions on dedicated application directories (never chmod 0700
+    // on pre-existing shared directories like `$HOME` or `/tmp` when `--db ~/custom.db`).
+    parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "kat0-nex0")
 }
 
 #[cfg(unix)]
@@ -310,7 +332,9 @@ impl SessionStore for SqliteStore {
     fn list_sessions(&self) -> Result<Vec<SessionId>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare("SELECT session_id FROM sessions ORDER BY updated_at_ms DESC, session_id DESC")
+            .prepare_cached(
+                "SELECT session_id FROM sessions ORDER BY updated_at_ms DESC, session_id DESC",
+            )
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let mut rows = stmt
             .query([])
@@ -345,7 +369,7 @@ impl SessionStore for SqliteStore {
         match (workspace_filter, cursor) {
             (Some(ws), None) => {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
                          FROM sessions
                          WHERE workspace_root = ?1
@@ -365,7 +389,7 @@ impl SessionStore for SqliteStore {
             }
             (Some(ws), Some(cur)) => {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
                          FROM sessions
                          WHERE workspace_root = ?1
@@ -391,7 +415,7 @@ impl SessionStore for SqliteStore {
             }
             (None, None) => {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
                          FROM sessions
                          WHERE workspace_root IS NOT NULL
@@ -411,7 +435,7 @@ impl SessionStore for SqliteStore {
             }
             (None, Some(cur)) => {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
                          FROM sessions
                          WHERE workspace_root IS NOT NULL
@@ -461,7 +485,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Option<SessionSummary>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT session_id, workspace_root, title, created_at_ms, updated_at_ms
                  FROM sessions
                  WHERE session_id = ?1",
@@ -641,7 +665,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Vec<SessionId>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT session_id
                  FROM sessions
                  WHERE parent_session_id = ?1
@@ -718,17 +742,22 @@ impl SessionStore for SqliteStore {
             .map_err(|_| CoreError::Storage("event_id overflow".to_owned()))?;
 
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT event_id, session_id, turn_id, runtime_id, kind, criticality,
                         content_hash, content, created_at_ms, model_id
                  FROM session_events
                  WHERE session_id = ?1 AND event_id > ?2
-                 ORDER BY event_id ASC",
+                 ORDER BY event_id ASC
+                 LIMIT ?3",
             )
             .map_err(|err| CoreError::Storage(err.to_string()))?;
 
         let mut rows = stmt
-            .query(params![session_id.as_str(), threshold])
+            .query(params![
+                session_id.as_str(),
+                threshold,
+                MAX_LIST_EVENTS_LIMIT
+            ])
             .map_err(|err| CoreError::Storage(err.to_string()))?;
 
         let mut out = Vec::new();
@@ -944,7 +973,7 @@ impl SessionStore for SqliteStore {
     fn list_workspace_trusts(&self) -> Result<Vec<WorkspaceTrustRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT workspace_root, scope, updated_at_ms
                  FROM workspace_policies
                  ORDER BY workspace_root ASC",
@@ -1117,7 +1146,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT runtime_id, native_session_id, status
                  FROM runtime_sessions
                  WHERE session_id = ?1
@@ -1151,7 +1180,7 @@ impl SessionStore for SqliteStore {
     fn list_checkpoints(&self, session_id: &SessionId) -> Result<Vec<Checkpoint>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT runtime_id, last_confirmed_event_id, updated_at_ms
                  FROM checkpoints
                  WHERE session_id = ?1
@@ -1226,7 +1255,7 @@ impl SessionStore for SqliteStore {
     fn list_tasks(&self, session_id: &SessionId) -> Result<Vec<TaskItem>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT task_id, title, status, updated_at_ms
                  FROM task_state
                  WHERE session_id = ?1
@@ -1449,7 +1478,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Vec<McpToolGrant>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT tool_name, decision, updated_at_ms
                  FROM mcp_tool_grants
                  WHERE workspace_root = ?1
@@ -1575,7 +1604,7 @@ impl SessionStore for SqliteStore {
         let mut out = Vec::new();
         if let Some(root) = workspace_root {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
                      FROM permission_audit
                      WHERE workspace_root = ?1
@@ -1594,7 +1623,7 @@ impl SessionStore for SqliteStore {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT audit_id, workspace_root, action, scope, recorded_at_ms
                      FROM permission_audit
                      ORDER BY audit_id DESC
@@ -1695,7 +1724,7 @@ impl SessionStore for SqliteStore {
     ) -> Result<Vec<TokenMetricRecord>, CoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT metric_id, runtime_id, turn_id,
                         estimated_original_bytes, estimated_final_bytes,
                         estimated_original_tokens, estimated_final_tokens,
@@ -1812,13 +1841,17 @@ fn collect_fts5_candidates(
     strict_bonus: f64,
     out: &mut std::collections::HashMap<u64, (SessionEvent, f64)>,
 ) -> Result<(), CoreError> {
+    let scoped_fts_match = format!(
+        "session_id : \"{}\" AND content : ({fts_match})",
+        session_id.as_str().replace('"', "\"\"")
+    );
     let sql = if max_id_bound.is_some() {
         "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
                 e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
-                bm25(session_events_fts) AS bm25_score
+                bm25(session_events_fts, 1.0, 0.0) AS bm25_score
          FROM session_events_fts f
-         INNER JOIN session_events e ON e.event_id = f.event_id
-         WHERE f.session_id = ?1
+         INNER JOIN session_events e ON e.event_id = f.rowid
+         WHERE e.session_id = ?1
            AND session_events_fts MATCH ?2
            AND e.event_id <= ?3
            AND e.kind NOT IN ('handoff', 'permission_decision')
@@ -1827,10 +1860,10 @@ fn collect_fts5_candidates(
     } else {
         "SELECT e.event_id, e.session_id, e.turn_id, e.runtime_id, e.kind,
                 e.criticality, e.content_hash, e.content, e.created_at_ms, e.model_id,
-                bm25(session_events_fts) AS bm25_score
+                bm25(session_events_fts, 1.0, 0.0) AS bm25_score
          FROM session_events_fts f
-         INNER JOIN session_events e ON e.event_id = f.event_id
-         WHERE f.session_id = ?1
+         INNER JOIN session_events e ON e.event_id = f.rowid
+         WHERE e.session_id = ?1
            AND session_events_fts MATCH ?2
            AND e.kind NOT IN ('handoff', 'permission_decision')
          ORDER BY bm25_score ASC
@@ -1838,17 +1871,21 @@ fn collect_fts5_candidates(
     };
 
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|err| CoreError::Storage(err.to_string()))?;
 
     let mut rows = match max_id_bound {
         Some(max_id) => stmt.query(params![
             session_id.as_str(),
-            fts_match,
+            scoped_fts_match,
             max_id,
             candidate_cap
         ]),
-        None => stmt.query(params![session_id.as_str(), fts_match, candidate_cap]),
+        None => stmt.query(params![
+            session_id.as_str(),
+            scoped_fts_match,
+            candidate_cap
+        ]),
     }
     .map_err(|err| CoreError::Storage(format!("fts5 query failed: {err}")))?;
 

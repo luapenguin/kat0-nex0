@@ -29,7 +29,7 @@ insta = { version = "1.49.0", default-features = false }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { version = "3.13.0", default-features = false, features = ["client", "server", "reqwest", "transport-io", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.6", features = ["process", "fs"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.230", features = ["derive"] }
