@@ -22,9 +22,12 @@
    - The `cwd` received over ACP provides context only. It **never** grants trust or acts as a sandbox.
    - Filesystem mediation uses descriptor-based `cap-std` confinement inside `CanonicalWorkspaceRoot`, blocking `..` traversal, sibling-prefix bypasses, and symlink escapes.
    - Effective permissions are always the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. No layer or adapter can weaken a `Deny` or `Ask` decision.
-   - `sudo` and personal credential paths (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `.env`, etc.) are denied by default.
+   - `sudo`, personal credential paths (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, `.env`, etc.), Trojan Source bidirectional/invisible Unicode controls, and writes to protected `.git` metadata (`.git/hooks`, `.git/config`, `.git/refs`, and linked worktree `.git` pointer files) are denied by default.
+   - Linked Git worktrees (`<cwd>/.git` regular file pointing to `.../.git/worktrees/<name>`) resolve only their validated `gitdir` strictly **read-only** for drift snapshots and never inherit parent-repository working-tree access.
+   - Agent-owned live terminal streaming (`_meta.terminal_info`, `_meta.terminal_output`, `_meta.terminal_exit`) keeps execution strictly inside `WorkspaceSandbox` (never delegating execution to client `terminal/create`), masks split tokens across chunk boundaries via `StreamingRedactor`, and caps streamed output with `limits.max_terminal_stream_bytes` over bounded channels.
+   - ACP `elicitation/create` (`form` / `url`) enforces strict schema size and property limits (`<= 16 KiB`, `<= 32` properties), forbids requesting secrets/passwords/OAuth tokens via `form` mode, restricts `url` mode to `https://` or strictly loopback `http://`, and aborts immediately on `session/cancel`.
    - Policy tables (`workspace_policies`, `mcp_tool_grants`) and the audit table (`permission_audit`) are stored separately from session event tables delivered to language models. Prompt injection cannot modify them.
-   - Hot workspace revocation (`nex0/workspace/revoke`) immediately clears persisted trust and cancels active turns running in that workspace.
+   - Hot workspace revocation (`_nex0/workspace/revoke`, plus deprecated `nex0/workspace/revoke` alias) immediately clears persisted trust, aborts pending elicitations, and cancels active turns running in that workspace.
    - On Unix, the local data directory (`~/.local/share/kat0-nex0/`) and SQLite database (`kat0-nex0.db`) are protected by restrictive owner-only permissions (`0700` and `0600`, respectively).
 5. **Local context optimization and verbatim protection:**
    - Prompt compression runs strictly locally (`context.compression.execution = "local"` is enforced); remote generative compression APIs are forbidden.

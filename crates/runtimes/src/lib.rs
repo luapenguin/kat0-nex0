@@ -19,7 +19,7 @@ mod workspace;
 
 pub use registry::{AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, UnifiedCatalog};
 pub use sandbox::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
-pub use workspace::capture_workspace_snapshot;
+pub use workspace::{capture_workspace_snapshot, resolve_linked_git_worktree};
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -316,6 +316,7 @@ mod tests {
             max_message_bytes: 16,
             max_tool_output_bytes: 128,
             max_trace_line_bytes: 64,
+            ..PayloadLimits::default()
         };
         let input = b"short-line\r\nthis-line-exceeds-sixteen-bytes\nok\n";
         let mut reader = BufReader::new(&input[..]);

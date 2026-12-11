@@ -165,6 +165,19 @@ impl CanonicalWorkspaceRoot {
     }
 }
 
+/// Validated linked Git worktree metadata pairing a canonical worktree root
+/// with its strictly read-only resolved `gitdir` (`.../.git/worktrees/<name>`).
+///
+/// Never grants access to the parent repository's working tree and never allows
+/// writes into `.git` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedGitWorktree {
+    /// Canonical root directory of the linked worktree (`cwd`).
+    pub worktree_root: CanonicalWorkspaceRoot,
+    /// Canonical read-only Git admin directory (`.../.git/worktrees/<name>`).
+    pub gitdir_readonly: CanonicalWorkspaceRoot,
+}
+
 /// Returns `true` when `path` targets a `.git` metadata directory or any file
 /// inside it (such as `.git/hooks/pre-commit`, `.git/config`, or `.git` worktree
 /// pointer files).
@@ -268,6 +281,8 @@ pub enum OperationCategory {
     FilesystemWriteInsideWorkspace,
     /// Filesystem read/write targeting a path outside the authorized root or using `..`.
     FilesystemOutsideWorkspace,
+    /// Write targeting protected `.git` metadata (`hooks`, `config`, `refs`, worktree `.git`).
+    GitMetadataWrite,
     /// Access to personal credentials (`~/.ssh`, `~/.codex`, `~/.gemini`, `~/.aws`, etc.).
     PersonalCredentialAccess,
     /// Build command inside the authorized workspace sandbox.
@@ -300,6 +315,7 @@ impl OperationCategory {
             Self::FilesystemReadInsideWorkspace => "fs_read_workspace",
             Self::FilesystemWriteInsideWorkspace => "fs_write_workspace",
             Self::FilesystemOutsideWorkspace => "fs_outside_workspace",
+            Self::GitMetadataWrite => "git_metadata_write",
             Self::PersonalCredentialAccess => "personal_credential_access",
             Self::TerminalBuild => "terminal_build",
             Self::TerminalTest => "terminal_test",
@@ -386,10 +402,12 @@ impl WorkspacePolicyEvaluator {
             }
         };
 
-        // Unconditional hard blocks: personal credentials and privilege escalation.
+        // Unconditional hard blocks: personal credentials, privilege escalation, and `.git` writes.
         if matches!(
             category,
-            OperationCategory::PersonalCredentialAccess | OperationCategory::TerminalSudo
+            OperationCategory::PersonalCredentialAccess
+                | OperationCategory::TerminalSudo
+                | OperationCategory::GitMetadataWrite
         ) {
             return PolicyEvaluation {
                 category,
@@ -449,6 +467,14 @@ impl WorkspacePolicyEvaluator {
                 OperationCategory::PersonalCredentialAccess,
                 PermissionDecision::Deny,
                 format!("access to personal credential path '{raw_path}' is denied by default"),
+            );
+        }
+
+        if is_write && targets_git_metadata(raw_path) {
+            return (
+                OperationCategory::GitMetadataWrite,
+                PermissionDecision::Deny,
+                format!("writes to protected Git metadata path '{raw_path}' are denied by default"),
             );
         }
 

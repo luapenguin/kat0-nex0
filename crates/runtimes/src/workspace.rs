@@ -6,17 +6,89 @@
 //! using bounded, shell-free subprocesses so manual user edits in Zed between
 //! turns of different agents are automatically surfaced in handoffs.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
 use kat0_nex0_core::session::{SessionId, TurnId, WorkspaceSnapshot};
 
 use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess};
 
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
+
+/// Detects and safely resolves a linked Git worktree when `<cwd>/.git` is a
+/// regular file containing `gitdir: <path>`.
+///
+/// Validates that:
+/// 1. `<cwd>/.git` is a regular file (never a symlink).
+/// 2. The resolved canonical `gitdir` matches `.../.git/worktrees/<name>` and
+///    contains Git worktree admin metadata (`HEAD` or `commondir`).
+/// 3. Only the resolved `gitdir` is returned as strictly **read-only** — the
+///    parent repository working tree is NEVER exposed or inherited.
+#[must_use]
+pub fn resolve_linked_git_worktree(cwd: &CanonicalWorkspaceRoot) -> Option<LinkedGitWorktree> {
+    let cwd_path = Path::new(cwd.as_str());
+    let dot_git = cwd_path.join(".git");
+
+    // Refuse symlinks on `.git` itself to avoid arbitrary symlink chains.
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+
+    let file = std::fs::File::open(&dot_git).ok()?;
+    let mut raw = String::new();
+    let mut limited = file.take(MAX_GITDIR_POINTER_BYTES as u64);
+    limited.read_to_string(&mut raw).ok()?;
+
+    let raw_target = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return None;
+    }
+
+    let target_path = Path::new(raw_target);
+    let candidate: PathBuf = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        cwd_path.join(target_path)
+    };
+
+    let canonical_gitdir = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_gitdir.is_dir() {
+        return None;
+    }
+
+    // Validate canonical structure `.../.git/worktrees/<name>` so arbitrary
+    // external directories cannot masquerade as a linked Git worktree admin dir.
+    let mut rev = canonical_gitdir.components().rev();
+    let name_comp = rev.next()?;
+    let worktrees_comp = rev.next()?;
+    let dot_git_comp = rev.next()?;
+    if !matches!(name_comp, Component::Normal(_))
+        || worktrees_comp.as_os_str() != "worktrees"
+        || dot_git_comp.as_os_str() != ".git"
+    {
+        return None;
+    }
+
+    if !canonical_gitdir.join("HEAD").is_file() && !canonical_gitdir.join("commondir").is_file() {
+        return None;
+    }
+
+    let gitdir_str = canonical_gitdir.to_str()?;
+    let gitdir_readonly = CanonicalWorkspaceRoot::new(gitdir_str).ok()?;
+    Some(LinkedGitWorktree {
+        worktree_root: cwd.clone(),
+        gitdir_readonly,
+    })
+}
 
 /// Captures a lightweight [`WorkspaceSnapshot`] at `cwd`.
 ///
@@ -90,4 +162,129 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     }
 
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use kat0_nex0_core::session::{SessionId, TurnId};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::WorkspaceSandbox;
+
+    #[tokio::test]
+    async fn linked_git_worktree_resolves_readonly_gitdir_and_blocks_git_and_parent_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Verify `git` binary is available in test environment.
+        let git_ok = Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !git_ok {
+            return Ok(());
+        }
+
+        let tmp = TempDir::new()?;
+        let main_repo = tmp.path().join("main-repo");
+        let worktree_dir = tmp.path().join("linked-wt");
+        std::fs::create_dir_all(&main_repo)?;
+
+        let run_sync_git = |cwd: &Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()?;
+            if !status.success() {
+                return Err(format!("git {:?} failed with {status}", args).into());
+            }
+            Ok(())
+        };
+
+        run_sync_git(&main_repo, &["init"])?;
+        std::fs::write(main_repo.join("README.md"), "main repo\n")?;
+        run_sync_git(&main_repo, &["add", "README.md"])?;
+        run_sync_git(&main_repo, &["commit", "-m", "init"])?;
+
+        let wt_arg = worktree_dir.to_str().ok_or("non-utf8 worktree path")?;
+        run_sync_git(&main_repo, &["worktree", "add", "-b", "wt-branch", wt_arg])?;
+
+        let wt_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(&worktree_dir)?
+                .to_str()
+                .ok_or("non-utf8 canon wt")?,
+        )?;
+        let linked = resolve_linked_git_worktree(&wt_canon)
+            .ok_or("expected resolve_linked_git_worktree to detect real linked worktree")?;
+        assert_eq!(linked.worktree_root, wt_canon);
+        assert!(
+            linked.gitdir_readonly.as_str().contains("/.git/worktrees/"),
+            "unexpected gitdir: {}",
+            linked.gitdir_readonly.as_str()
+        );
+
+        // Modify a file inside the linked worktree and verify read-only Git snapshot succeeds.
+        std::fs::write(worktree_dir.join("README.md"), "modified in worktree\n")?;
+        let snap = capture_workspace_snapshot(
+            SessionId::new("wt-sess")?,
+            TurnId::new("wt-turn")?,
+            &wt_canon,
+            1_000,
+        )
+        .await;
+        assert!(snap.git_head.is_some());
+        assert!(
+            snap.git_status_summary.contains("README.md"),
+            "expected modified README.md in worktree snapshot: {}",
+            snap.git_status_summary
+        );
+
+        // Sandbox bound to worktree must block writes to `.git`, linked `gitdir`, and parent repo!
+        let sandbox = WorkspaceSandbox::open(wt_canon)?;
+        assert!(
+            sandbox
+                .write_text_file(".git/hooks/pre-commit", "#!/bin/sh\n", 1024)
+                .is_err()
+        );
+        assert!(
+            sandbox
+                .write_text_file(
+                    &format!("{}/config", linked.gitdir_readonly.as_str()),
+                    "[core]\n",
+                    1024
+                )
+                .is_err()
+        );
+        let parent_file = std::fs::canonicalize(&main_repo)?.join("README.md");
+        assert!(
+            sandbox
+                .write_text_file(parent_file.to_str().ok_or("utf8")?, "tampered", 1024)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(main_repo.join("README.md"))?,
+            "main repo\n"
+        );
+
+        // Spoofed `.git` file pointing outside `.../.git/worktrees/<name>` must return None.
+        let fake_dir = TempDir::new()?;
+        let outside = TempDir::new()?;
+        std::fs::write(
+            fake_dir.path().join(".git"),
+            format!("gitdir: {}\n", outside.path().display()),
+        )?;
+        let fake_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(fake_dir.path())?
+                .to_str()
+                .ok_or("utf8")?,
+        )?;
+        assert!(resolve_linked_git_worktree(&fake_canon).is_none());
+
+        Ok(())
+    }
 }

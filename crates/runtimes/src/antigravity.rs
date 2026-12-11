@@ -1848,6 +1848,10 @@ fn handle_acp_client_callback(
                 }
                 Ok(json!({}))
             }
+            "elicitation/create" => mediator
+                .request_elicitation(session_id, runtime_id, params)
+                .await
+                .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string())),
             other => Err(JsonRpcError::new(
                 ERR_METHOD_NOT_FOUND,
                 format!("unsupported ACP client callback '{other}'"),

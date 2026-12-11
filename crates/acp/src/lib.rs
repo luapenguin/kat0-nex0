@@ -12,11 +12,13 @@
 
 mod commands;
 mod config_options;
+mod elicitation;
 mod fs_bridge;
 mod mcp_bridge;
 mod permissions;
 mod server;
 mod session_lifecycle;
+mod terminal_stream;
 mod updates;
 
 pub use server::AcpServer;

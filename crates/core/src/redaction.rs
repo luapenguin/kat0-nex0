@@ -49,6 +49,83 @@ impl SecretRedactor {
         }
         output
     }
+
+    /// Returns the byte length of the longest registered secret (`0` if empty).
+    #[must_use]
+    pub fn max_secret_len(&self) -> usize {
+        self.secrets
+            .first()
+            .map_or(0, |secret| secret.expose_secret().len())
+    }
+}
+
+/// Stateful streaming redactor with a bounded overlap window (`max_secret_len - 1`
+/// bytes) preventing registered secrets split across chunk boundaries from
+/// leaking unredacted.
+pub struct StreamingRedactor {
+    redactor: SecretRedactor,
+    pending: String,
+    overlap_bytes: usize,
+}
+
+impl StreamingRedactor {
+    /// Creates a new [`StreamingRedactor`] backed by `redactor`.
+    #[must_use]
+    pub fn new(redactor: SecretRedactor) -> Self {
+        let overlap_bytes = redactor.max_secret_len().saturating_sub(1);
+        Self {
+            redactor,
+            pending: String::new(),
+            overlap_bytes,
+        }
+    }
+
+    /// Feeds the next UTF-8 text chunk and returns the guaranteed-safe redacted
+    /// prefix ready for immediate emission, retaining at most `max_secret_len - 1`
+    /// trailing bytes (aligned to a UTF-8 char boundary) for overlap matching.
+    #[must_use]
+    pub fn push_chunk(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        if self.overlap_bytes == 0 {
+            return self.redactor.redact(chunk);
+        }
+
+        self.pending.push_str(chunk);
+        let redacted = self.redactor.redact(&self.pending);
+        if redacted.len() <= self.overlap_bytes {
+            self.pending = redacted;
+            return String::new();
+        }
+
+        let mut cut = redacted.len() - self.overlap_bytes;
+        while cut > 0 && !redacted.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let emit = redacted[..cut].to_owned();
+        self.pending = redacted[cut..].to_owned();
+        emit
+    }
+
+    /// Flushes and redacts any remaining buffered overlap bytes at end-of-stream.
+    #[must_use]
+    pub fn finish(mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let remaining = std::mem::take(&mut self.pending);
+        self.redactor.redact(&remaining)
+    }
+}
+
+impl fmt::Debug for StreamingRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingRedactor")
+            .field("overlap_bytes", &self.overlap_bytes)
+            .field("pending_len", &self.pending.len())
+            .finish()
+    }
 }
 
 impl fmt::Debug for SecretRedactor {
@@ -196,5 +273,48 @@ mod tests {
         assert!(line.ends_with("...[truncated]"));
         assert!(WireTracer::new(true, 0, SecretRedactor::new()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn streaming_redactor_masks_secrets_split_at_every_possible_boundary_and_utf8() {
+        let secret = "sk-live-secret-token-987654";
+        let mut base = SecretRedactor::new();
+        base.register(SecretString::from(secret.to_owned()));
+        base.register(SecretString::from("short-tok".to_owned()));
+
+        let full_payload = format!("prefix áéíóú 🚀 {secret} middle short-tok 漢字 suffix");
+
+        // Test splitting at every valid UTF-8 character boundary of the payload.
+        for (split_idx, _) in full_payload.char_indices() {
+            let mut stream = StreamingRedactor::new(base.clone());
+            let mut out = String::new();
+            out.push_str(&stream.push_chunk(&full_payload[..split_idx]));
+            out.push_str(&stream.push_chunk(&full_payload[split_idx..]));
+            out.push_str(&stream.finish());
+            assert_eq!(
+                out, "prefix áéíóú 🚀 [REDACTED] middle [REDACTED] 漢字 suffix",
+                "failed at split_idx={split_idx}"
+            );
+            assert!(!out.contains(secret));
+            assert!(!out.contains("short-tok"));
+        }
+
+        // Test 1-char-at-a-time streaming (worst-case fragmentation).
+        let mut char_stream = StreamingRedactor::new(base.clone());
+        let mut char_out = String::new();
+        for ch in full_payload.chars() {
+            let mut buf = [0_u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            char_out.push_str(&char_stream.push_chunk(s));
+        }
+        char_out.push_str(&char_stream.finish());
+        assert_eq!(
+            char_out,
+            "prefix áéíóú 🚀 [REDACTED] middle [REDACTED] 漢字 suffix"
+        );
+
+        // Debug representation must stay opaque.
+        let dbg_str = format!("{:?}", StreamingRedactor::new(base));
+        assert!(!dbg_str.contains(secret));
     }
 }
