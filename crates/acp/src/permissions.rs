@@ -8,7 +8,8 @@
 //! revocation, and isolated `permission_audit` logging that can never be
 //! mutated by agent responses, MCP tool outputs, or compressed prompt text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,9 +23,9 @@ use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::config::{FsBackend, PayloadLimits, PermissionsConfig, WorkspaceConfig};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{
-    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionAuditRecord,
-    PermissionDecision, TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
-    targets_git_metadata,
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationCategory, OperationKind,
+    PermissionAuditRecord, PermissionDecision, TrustScope, WorkspacePolicyEvaluator,
+    WorkspaceRootSet, targets_git_metadata,
 };
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
@@ -32,6 +33,7 @@ use kat0_nex0_core::session::{RuntimeId, SessionId};
 use kat0_nex0_core::traits::ClientFsDelegate;
 use kat0_nex0_core::unicode::{
     UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
+    escape_for_prompt_title,
 };
 use kat0_nex0_runtimes::{DEFAULT_COMMAND_TIMEOUT, WorkspaceSandbox};
 use kat0_nex0_store::AsyncSqliteStore;
@@ -156,12 +158,27 @@ impl WorkspacePermissionManager {
 
     /// Resolves effective trust strictly for the exact `(session_id, root)` pair
     /// without ever inheriting trust from parent or sibling directories.
+    ///
+    /// Persisted `Denied` records in SQLite always override in-memory session grants
+    /// so revocations from another process take effect immediately.
     pub async fn effective_trust(
         &self,
         session_id: &SessionId,
         root: &CanonicalWorkspaceRoot,
     ) -> Result<Option<TrustScope>, CoreError> {
-        // Check exact session-scoped trust first (expires when the session closes).
+        let persisted = if self.workspace_cfg.persist_trust {
+            self.store
+                .get_workspace_trust(root.clone())
+                .await?
+                .map(|r| r.scope)
+        } else {
+            None
+        };
+        if matches!(persisted, Some(TrustScope::Denied)) {
+            return Ok(Some(TrustScope::Denied));
+        }
+
+        // Check exact session-scoped trust (expires when the session closes).
         if let Some(scope) = self
             .session_trusts
             .read()
@@ -172,14 +189,7 @@ impl WorkspacePermissionManager {
             return Ok(Some(scope));
         }
 
-        // Check exact persisted project trust in SQLite (re-read live so CLI revocations apply immediately).
-        if self.workspace_cfg.persist_trust
-            && let Some(record) = self.store.get_workspace_trust(root.clone()).await?
-        {
-            return Ok(Some(record.scope));
-        }
-
-        Ok(None)
+        Ok(persisted)
     }
 
     /// Translates the active workspace policy into a [`NativeSandboxPolicy`]
@@ -377,18 +387,20 @@ impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
     /// `git push`, destructive command, outside-workspace access, etc.) without
     /// expanding the underlying workspace trust scope.
+    #[allow(clippy::too_many_arguments)]
     async fn prompt_operation_escalation(
         &self,
         session_id: &SessionId,
         root: &CanonicalWorkspaceRoot,
         runtime_id: &RuntimeId,
         operation: &OperationKind,
+        category: OperationCategory,
         reason: &str,
         unicode_warning: Option<&str>,
     ) -> PermissionDecision {
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
         let (title, kind, raw_input) =
-            describe_operation(operation, runtime_id, reason, unicode_warning);
+            describe_operation(operation, category, runtime_id, reason, unicode_warning);
         let fields = ToolCallUpdateFields::new()
             .title(title)
             .kind(kind)
@@ -511,66 +523,90 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             };
 
             // Subagent privilege intersection (`child_policy ⊆ parent_policy`):
-            // walk the parent chain; a subagent can never operate outside its
-            // parent's registered roots or escalate on an untrusted/denied root.
-            let parent_id = self.session_parents.read().await.get(&session_id).cloned();
-            let (mut trust, parent_decision_cap) = if let Some(ref pid) = parent_id {
-                let parent_owns_root = {
-                    let roots_guard = self.session_roots.read().await;
-                    roots_guard.get(pid).is_none_or(|roots| {
-                        roots.resolve_owning_root(effective_root.as_str()).is_some()
-                    })
-                };
-                if !parent_owns_root {
-                    let _ = self
-                        .store
-                        .record_permission_audit(PermissionAuditRecord {
-                            audit_id: None,
-                            workspace_root: effective_root,
-                            action: format!(
-                                "{}:subagent_root_escalation_denied",
-                                runtime_id.as_str()
-                            ),
-                            scope: PermissionDecision::Deny.as_str().to_owned(),
-                            recorded_at_ms: now_epoch_ms(),
+            // walk the ENTIRE ancestor chain (A -> B -> C); a subagent can never
+            // operate outside any ancestor's registered roots or escalate on an
+            // untrusted/denied root. Fail closed if any ancestor root record is missing.
+            let ancestors = {
+                let parents_guard = self.session_parents.read().await;
+                let mut chain = Vec::new();
+                let mut visited = HashSet::new();
+                visited.insert(session_id.clone());
+                let mut cursor = session_id.clone();
+                while let Some(pid) = parents_guard.get(&cursor) {
+                    if !visited.insert(pid.clone()) {
+                        break;
+                    }
+                    chain.push(pid.clone());
+                    cursor = pid.clone();
+                }
+                chain
+            };
+            let is_subagent = !ancestors.is_empty();
+            let (mut trust, parent_decision_cap) = if is_subagent {
+                let mut intersected_cap = PermissionDecision::Allow;
+                let mut effective_ancestor_trust = None;
+
+                for anc_id in &ancestors {
+                    let anc_owns_root = {
+                        let roots_guard = self.session_roots.read().await;
+                        roots_guard.get(anc_id).is_some_and(|roots| {
+                            roots.resolve_owning_root(effective_root.as_str()).is_some()
                         })
-                        .await;
-                    return Ok(PermissionDecision::Deny);
+                    };
+                    if !anc_owns_root {
+                        let _ = self
+                            .store
+                            .record_permission_audit(PermissionAuditRecord {
+                                audit_id: None,
+                                workspace_root: effective_root,
+                                action: format!(
+                                    "{}:subagent_root_escalation_denied",
+                                    runtime_id.as_str()
+                                ),
+                                scope: PermissionDecision::Deny.as_str().to_owned(),
+                                recorded_at_ms: now_epoch_ms(),
+                            })
+                            .await;
+                        return Ok(PermissionDecision::Deny);
+                    }
+
+                    let anc_trust = self.effective_trust(anc_id, &effective_root).await?;
+                    if !matches!(
+                        anc_trust,
+                        Some(TrustScope::Session | TrustScope::Persistent)
+                    ) {
+                        let _ = self
+                            .store
+                            .record_permission_audit(PermissionAuditRecord {
+                                audit_id: None,
+                                workspace_root: effective_root,
+                                action: format!(
+                                    "{}:subagent_parent_untrusted_denied",
+                                    runtime_id.as_str()
+                                ),
+                                scope: PermissionDecision::Deny.as_str().to_owned(),
+                                recorded_at_ms: now_epoch_ms(),
+                            })
+                            .await;
+                        return Ok(PermissionDecision::Deny);
+                    }
+
+                    let anc_eval = self.evaluator.evaluate(
+                        &effective_root,
+                        anc_trust,
+                        &operation,
+                        runtime_decision,
+                    );
+                    intersected_cap = intersected_cap.intersect(anc_eval.decision);
+                    effective_ancestor_trust = anc_trust;
                 }
 
-                let parent_trust = self.effective_trust(pid, &effective_root).await?;
-                if !matches!(
-                    parent_trust,
-                    Some(TrustScope::Session | TrustScope::Persistent)
-                ) {
-                    let _ = self
-                        .store
-                        .record_permission_audit(PermissionAuditRecord {
-                            audit_id: None,
-                            workspace_root: effective_root,
-                            action: format!(
-                                "{}:subagent_parent_untrusted_denied",
-                                runtime_id.as_str()
-                            ),
-                            scope: PermissionDecision::Deny.as_str().to_owned(),
-                            recorded_at_ms: now_epoch_ms(),
-                        })
-                        .await;
-                    return Ok(PermissionDecision::Deny);
-                }
-
-                let parent_eval = self.evaluator.evaluate(
-                    &effective_root,
-                    parent_trust,
-                    &operation,
-                    runtime_decision,
-                );
                 let child_own_trust = self.effective_trust(&session_id, &effective_root).await?;
                 let bounded_trust = match child_own_trust {
                     Some(TrustScope::Denied) => Some(TrustScope::Denied),
-                    _ => parent_trust,
+                    _ => effective_ancestor_trust,
                 };
-                (bounded_trust, Some(parent_eval.decision))
+                (bounded_trust, Some(intersected_cap))
             } else {
                 (
                     self.effective_trust(&session_id, &effective_root).await?,
@@ -617,7 +653,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             // Lazy initial workspace trust dialog on first mediated operation when untrusted.
             // Subagents never prompt to expand workspace trust beyond their parent.
-            if parent_id.is_none() && trust.is_none() && eval.decision == PermissionDecision::Ask {
+            if !is_subagent && trust.is_none() && eval.decision == PermissionDecision::Ask {
                 trust = self
                     .prompt_lazy_workspace_trust(&session_id, &effective_root, &runtime_id)
                     .await?;
@@ -645,6 +681,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                             &effective_root,
                             &runtime_id,
                             &operation,
+                            eval.category,
                             &eval.reason,
                             unicode_warning.as_deref(),
                         )
@@ -749,6 +786,24 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     .await;
                 return Err(CoreError::PermissionDenied(format!(
                     "write denied for protected Git metadata path '{path}'"
+                )));
+            }
+            // Reject intra-workspace symlinks before rule evaluation so an alias
+            // (`x -> .git/hooks/post-checkout` or `x -> Cargo.lock`) cannot bypass
+            // `.git` write protection or declarative `fs_write` deny globs.
+            if path_contains_symlink_under_root(&effective_root, &path) {
+                let _ = self
+                    .store
+                    .record_permission_audit(PermissionAuditRecord {
+                        audit_id: None,
+                        workspace_root: effective_root,
+                        action: format!("{}:symlink_write_blocked", runtime_id.as_str()),
+                        scope: PermissionDecision::Deny.as_str().to_owned(),
+                        recorded_at_ms: now_epoch_ms(),
+                    })
+                    .await;
+                return Err(CoreError::PermissionDenied(format!(
+                    "write denied through symlink path '{path}'"
                 )));
             }
 
@@ -875,25 +930,99 @@ fn audit_operation_for_confusables(operation: &OperationKind) -> UnicodeAuditRep
     }
 }
 
+fn path_contains_symlink_under_root(
+    workspace_root: &CanonicalWorkspaceRoot,
+    raw_path: &str,
+) -> bool {
+    let input = Path::new(raw_path);
+    if input
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let root_path = Path::new(workspace_root.as_str());
+    let rel: PathBuf = if input.is_absolute() {
+        let Ok(stripped) = input.strip_prefix(root_path) else {
+            return false;
+        };
+        stripped.to_path_buf()
+    } else {
+        input.to_path_buf()
+    };
+
+    let mut cur = root_path.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_prompt_argv(command: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(format_prompt_token(command));
+    for arg in args {
+        parts.push(format_prompt_token(arg));
+    }
+    parts.join(" ")
+}
+
+fn format_prompt_token(token: &str) -> String {
+    let escaped = escape_for_prompt_title(token);
+    if escaped.is_empty()
+        || escaped
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
+    {
+        format!("\"{}\"", escaped.replace('"', "\\\""))
+    } else {
+        escaped
+    }
+}
+
 fn describe_operation(
     operation: &OperationKind,
+    category: OperationCategory,
     runtime_id: &RuntimeId,
     reason: &str,
     unicode_warning: Option<&str>,
 ) -> (String, ToolKind, Value) {
     let (base_title, kind, mut raw_input) = match operation {
-        OperationKind::FilesystemRead { path } => (
-            format!("Read outside workspace: {path}"),
-            ToolKind::Read,
-            serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
-        ),
-        OperationKind::FilesystemWrite { path } => (
-            format!("Write outside workspace: {path}"),
-            ToolKind::Edit,
-            serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
-        ),
+        OperationKind::FilesystemRead { path } => {
+            let safe_path = escape_for_prompt_title(path);
+            let prefix = if category == OperationCategory::FilesystemOutsideWorkspace {
+                "Read outside workspace"
+            } else {
+                "Read workspace file"
+            };
+            (
+                format!("{prefix}: {safe_path}"),
+                ToolKind::Read,
+                serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
+            )
+        }
+        OperationKind::FilesystemWrite { path } => {
+            let safe_path = escape_for_prompt_title(path);
+            let prefix = if category == OperationCategory::FilesystemOutsideWorkspace {
+                "Write outside workspace"
+            } else {
+                "Write workspace file"
+            };
+            (
+                format!("{prefix}: {safe_path}"),
+                ToolKind::Edit,
+                serde_json::json!({ "path": path, "runtime": runtime_id.as_str(), "reason": reason }),
+            )
+        }
         OperationKind::TerminalCommand { command, args } => (
-            format!("Execute command: {command} {}", args.join(" ")),
+            format!("Execute command: {}", format_prompt_argv(command, args)),
             ToolKind::Execute,
             serde_json::json!({ "command": command, "args": args, "runtime": runtime_id.as_str(), "reason": reason }),
         ),
@@ -902,7 +1031,11 @@ fn describe_operation(
             tool_name,
             ..
         } => (
-            format!("MCP tool '{tool_name}' ({server_name})"),
+            format!(
+                "MCP tool '{}' ({})",
+                escape_for_prompt_title(tool_name),
+                escape_for_prompt_title(server_name)
+            ),
             ToolKind::Other,
             serde_json::json!({ "server": server_name, "tool": tool_name, "runtime": runtime_id.as_str(), "reason": reason }),
         ),

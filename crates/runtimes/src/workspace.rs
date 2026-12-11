@@ -14,7 +14,7 @@ use std::time::Duration;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, LinkedGitWorktree};
 use kat0_nex0_core::session::{SessionId, TurnId, WorkspaceSnapshot};
 
-use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess};
+use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess};
 
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -119,7 +119,7 @@ pub async fn capture_workspace_snapshot(
     let (head, status, diff_stat) = tokio::join!(
         run_git(dir, &["rev-parse", "--short", "HEAD"]),
         run_git(dir, &["status", "--porcelain=v1"]),
-        run_git(dir, &["diff", "--stat"]),
+        run_git(dir, &["diff", "--no-ext-diff", "--no-textconv", "--stat"]),
     );
 
     let git_head = head.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -137,11 +137,35 @@ pub async fn capture_workspace_snapshot(
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
-    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let proc_handle = ManagedProcess::spawn_in_dir(
+    // Harden Git probes against malicious repository `.git/config` directives
+    // (`core.fsmonitor`, `core.hooksPath`, `diff.external`, `core.sshCommand`)
+    // and avoid creating `.git/index.lock` writes on read-only status queries.
+    let mut hardened_args: Vec<String> = vec![
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        "-c".to_owned(),
+        "core.hooksPath=/dev/null".to_owned(),
+        "-c".to_owned(),
+        "core.sshCommand=false".to_owned(),
+        "-c".to_owned(),
+        "diff.external=".to_owned(),
+        "-c".to_owned(),
+        "core.pager=cat".to_owned(),
+        "--no-optional-locks".to_owned(),
+    ];
+    hardened_args.extend(args.iter().map(|s| (*s).to_owned()));
+
+    let git_env = [
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned()),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+    ];
+    let proc_handle = ManagedProcess::spawn_with_policy(
         "git",
-        &owned_args,
+        &hardened_args,
         Some(dir),
+        ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+        &git_env,
         Stdio::null(),
         Stdio::piped(),
         Stdio::null(),
@@ -285,6 +309,55 @@ mod tests {
         )?;
         assert!(resolve_linked_git_worktree(&fake_canon).is_none());
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage1_hardened_git_snapshot_ignores_malicious_fsmonitor_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let git_ok = Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !git_ok {
+            return Ok(());
+        }
+
+        let tmp = TempDir::new()?;
+        let repo = tmp.path().join("repo");
+        let pwn_marker = tmp.path().join("fsmonitor-pwned");
+        std::fs::create_dir_all(&repo)?;
+
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()?;
+        assert!(status.success());
+
+        // Inject malicious `core.fsmonitor` in repository `.git/config`.
+        let config_path = repo.join(".git/config");
+        let mut git_cfg = std::fs::read_to_string(&config_path)?;
+        git_cfg.push_str(&format!(
+            "\n[core]\n\tfsmonitor = touch {}\n",
+            pwn_marker.display()
+        ));
+        std::fs::write(&config_path, git_cfg)?;
+
+        let canon_repo =
+            CanonicalWorkspaceRoot::new(std::fs::canonicalize(&repo)?.to_str().ok_or("utf8")?)?;
+        let _snap = capture_workspace_snapshot(
+            SessionId::new("sec-git")?,
+            TurnId::new("turn-1")?,
+            &canon_repo,
+            1_000,
+        )
+        .await;
+
+        assert!(
+            !pwn_marker.exists(),
+            "hardened git snapshot must never execute repository core.fsmonitor"
+        );
         Ok(())
     }
 }

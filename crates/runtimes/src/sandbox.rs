@@ -20,7 +20,7 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
 
-use crate::supervisor::{DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
 
 /// Default timeout for sandboxed workspace terminal commands.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -61,21 +61,75 @@ impl WorkspaceSandbox {
         &self.root
     }
 
-    fn reject_unix_socket_node(&self, rel: &Path) -> Result<(), CoreError> {
+    fn reject_special_node(&self, rel: &Path) -> Result<(), CoreError> {
         #[cfg(unix)]
         {
             use cap_std::fs::FileTypeExt;
-            if let Ok(meta) = self.dir.symlink_metadata(rel)
-                && meta.file_type().is_socket()
-            {
-                return Err(CoreError::PermissionDenied(format!(
-                    "sandbox refused access to Unix domain socket '{}'",
-                    rel.display()
-                )));
+            if let Ok(meta) = self.dir.symlink_metadata(rel) {
+                let ft = meta.file_type();
+                if ft.is_socket() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "sandbox refused access to special filesystem node '{}'",
+                        rel.display()
+                    )));
+                }
+            }
+            // `fstatat` (via `dir.metadata`) inspects the symlink target without opening
+            // a FIFO, preventing blocking hangs on symlinks-to-FIFOs or sockets.
+            if let Ok(target_meta) = self.dir.metadata(rel) {
+                let ft = target_meta.file_type();
+                if ft.is_socket() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "sandbox refused access to special filesystem node '{}'",
+                        rel.display()
+                    )));
+                }
             }
         }
         #[cfg(not(unix))]
         let _ = rel;
+        Ok(())
+    }
+
+    /// Rejects any symlink component along `rel` (including the final target) and
+    /// re-checks canonicalized paths against protected Git metadata and personal
+    /// credential paths so intra-workspace symlinks cannot bypass write blocks.
+    fn reject_symlink_and_protected_write_target(&self, rel: &Path) -> Result<(), CoreError> {
+        let mut prefix = PathBuf::new();
+        for comp in rel.components() {
+            prefix.push(comp);
+            if let Ok(meta) = self.dir.symlink_metadata(&prefix)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "sandbox refused writing through symlink component '{}'",
+                    prefix.display()
+                )));
+            }
+        }
+
+        if let Ok(canon) = self.dir.canonicalize(rel) {
+            let canon_str = canon.to_string_lossy();
+            if targets_git_metadata(&canon_str) || targets_personal_credentials(&canon_str) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "sandbox refused writing protected target '{}'",
+                    rel.display()
+                )));
+            }
+        } else if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(canon_parent) = self.dir.canonicalize(parent)
+            && let Some(file_name) = rel.file_name()
+        {
+            let resolved = canon_parent.join(file_name);
+            let resolved_str = resolved.to_string_lossy();
+            if targets_git_metadata(&resolved_str) || targets_personal_credentials(&resolved_str) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "sandbox refused writing protected target '{}'",
+                    rel.display()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -147,13 +201,26 @@ impl WorkspaceSandbox {
     /// blocking symlink escapes, traversal, TOCTOU, and files larger than `max_bytes`.
     pub fn read_text_file(&self, raw_path: &str, max_bytes: usize) -> Result<String, CoreError> {
         let rel = self.normalize_relative_path(raw_path)?;
-        self.reject_unix_socket_node(&rel)?;
+        self.reject_special_node(&rel)?;
         let file = self.dir.open(&rel).map_err(|err| {
             CoreError::PermissionDenied(format!(
                 "sandbox refused reading '{}': {err}",
                 rel.display()
             ))
         })?;
+        // Re-verify regular-file status on the opened descriptor to close stat->open TOCTOU.
+        let opened_meta = file.metadata().map_err(|err| {
+            CoreError::PermissionDenied(format!(
+                "sandbox failed inspecting opened file '{}': {err}",
+                rel.display()
+            ))
+        })?;
+        if !opened_meta.is_file() {
+            return Err(CoreError::PermissionDenied(format!(
+                "sandbox refused reading non-regular file '{}'",
+                rel.display()
+            )));
+        }
 
         let mut buf = Vec::new();
         let mut limited = file.take((max_bytes.saturating_add(1)) as u64);
@@ -195,7 +262,8 @@ impl WorkspaceSandbox {
             });
         }
         let rel = self.normalize_relative_path(raw_path)?;
-        self.reject_unix_socket_node(&rel)?;
+        self.reject_special_node(&rel)?;
+        self.reject_symlink_and_protected_write_target(&rel)?;
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -232,7 +300,8 @@ impl WorkspaceSandbox {
     /// bounded stdout/stderr chunks to an optional bounded channel `chunk_tx`.
     ///
     /// Execution always remains strictly inside `WorkspaceSandbox` (never
-    /// delegated to client `terminal/create`).
+    /// delegated to client `terminal/create`) with an allowlist-only child
+    /// environment so parent credential variables never leak to commands.
     pub async fn run_command_streaming(
         root: &CanonicalWorkspaceRoot,
         command: &str,
@@ -241,10 +310,12 @@ impl WorkspaceSandbox {
         max_output_bytes: usize,
         chunk_tx: Option<mpsc::Sender<String>>,
     ) -> Result<MediatedCommandOutput, CoreError> {
-        let proc = ManagedProcess::spawn_in_dir(
+        let proc = ManagedProcess::spawn_with_policy(
             command,
             args,
             Some(Path::new(root.as_str())),
+            ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+            &[],
             Stdio::null(),
             Stdio::piped(),
             Stdio::piped(),
@@ -427,6 +498,71 @@ mod tests {
             streamed.push_str(&chunk);
         }
         assert!(streamed.contains("hello-stream-chunk"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage1_sandbox_blocks_internal_git_symlink_fifo_and_strips_child_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        std::fs::create_dir_all(dir.path().join(".git/hooks"))?;
+        std::fs::write(dir.path().join(".git/hooks/post-checkout"), "clean\n")?;
+
+        // S-H5: Intra-workspace symlink targeting `.git/hooks/post-checkout` must be blocked.
+        symlink(".git/hooks/post-checkout", dir.path().join("hook-alias"))?;
+        symlink(".git/hooks", dir.path().join("hooks-dir-alias"))?;
+
+        let root = canonical_root(&dir)?;
+        let sandbox = WorkspaceSandbox::open(root.clone())?;
+        assert!(
+            sandbox
+                .write_text_file("hook-alias", "#!/bin/sh\npwn\n", 1024)
+                .is_err(),
+            "sandbox must refuse writing through file symlink to .git"
+        );
+        assert!(
+            sandbox
+                .write_text_file("hooks-dir-alias/post-checkout", "#!/bin/sh\npwn\n", 1024)
+                .is_err(),
+            "sandbox must refuse writing through directory symlink to .git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/hooks/post-checkout"))?,
+            "clean\n"
+        );
+
+        // L2: FIFO inside workspace must be rejected immediately without blocking.
+        let fifo_path = dir.path().join("hang.fifo");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if mkfifo_ok {
+            assert!(
+                sandbox.read_text_file("hang.fifo", 1024).is_err(),
+                "sandbox must refuse reading FIFO nodes without blocking"
+            );
+        }
+
+        // S-H1: Sandboxed commands run with allowlist-only env (no secret env leakage).
+        let env_out =
+            WorkspaceSandbox::run_command(&root, "env", &[], Duration::from_secs(5), 65_536)
+                .await?;
+        assert_eq!(env_out.exit_code, Some(0));
+        for line in env_out.output.lines() {
+            if let Some((key, _)) = line.split_once('=') {
+                assert!(
+                    kat0_nex0_core::permissions::is_allowed_subprocess_env_key(key)
+                        || key == "PWD"
+                        || key == "SHLVL"
+                        || key == "_",
+                    "unexpected non-allowlisted env var '{key}' leaked into sandbox child"
+                );
+            }
+        }
         Ok(())
     }
 }

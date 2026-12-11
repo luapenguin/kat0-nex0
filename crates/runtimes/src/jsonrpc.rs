@@ -19,7 +19,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::supervisor::{ManagedProcess, ShutdownStage};
+use crate::supervisor::{ChildEnvPolicy, ManagedProcess, ShutdownStage};
 
 /// Standard JSON-RPC 2.0 parse error code.
 pub(crate) const ERR_PARSE: i64 = -32700;
@@ -379,32 +379,24 @@ pub(crate) struct ChildJsonRpcClient {
 }
 
 impl ChildJsonRpcClient {
-    /// Spawns a child process inside its own Unix process group and attaches
-    /// bounded NDJSON JSON-RPC pipes.
-    pub(crate) fn spawn(
-        channel: &'static str,
-        program: &str,
-        args: &[String],
-        limits: PayloadLimits,
-        tracer: WireTracer,
-    ) -> Result<Self, CoreError> {
-        Self::spawn_with_env(channel, program, args, &[], limits, tracer)
-    }
-
     /// Spawns a child process with explicit extra environment variables inside
-    /// its own Unix process group and attaches bounded NDJSON JSON-RPC pipes.
+    /// its own Unix process group, removing any configured secret `blocked_env_vars`,
+    /// and attaches bounded NDJSON JSON-RPC pipes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_env(
         channel: &'static str,
         program: &str,
         args: &[String],
         extra_env: &[(String, String)],
+        blocked_env_vars: &[String],
         limits: PayloadLimits,
         tracer: WireTracer,
     ) -> Result<Self, CoreError> {
-        let mut process = ManagedProcess::spawn_with_env(
+        let mut process = ManagedProcess::spawn_with_policy(
             program,
             args,
             None,
+            ChildEnvPolicy::InheritExcluding(blocked_env_vars),
             extra_env,
             Stdio::piped(),
             Stdio::piped(),

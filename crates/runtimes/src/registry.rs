@@ -100,6 +100,7 @@ impl AgentRegistry {
             Duration::from_secs(config.orchestrator.turn_idle_timeout_secs),
             Duration::from_secs(config.orchestrator.turn_max_timeout_secs),
         );
+        let blocked_env_vars = config.configured_secret_env_vars();
         let mut adapters: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>> = BTreeMap::new();
         for (name, agent_cfg) in &config.agents {
             if !agent_cfg.enabled {
@@ -114,7 +115,8 @@ impl AgentRegistry {
                         config.limits,
                         tracer.clone(),
                     )
-                    .with_turn_timeouts(turn_timeouts),
+                    .with_turn_timeouts(turn_timeouts)
+                    .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
                 RuntimeType::Acp => Arc::new(
                     AntigravityAcpAdapter::new(
@@ -123,7 +125,8 @@ impl AgentRegistry {
                         config.limits,
                         tracer.clone(),
                     )
-                    .with_turn_timeouts(turn_timeouts),
+                    .with_turn_timeouts(turn_timeouts)
+                    .with_blocked_env_vars(blocked_env_vars.clone()),
                 ),
             };
             adapters.insert(runtime_id, adapter);

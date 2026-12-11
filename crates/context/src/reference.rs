@@ -22,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::filter_allowlisted_env;
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::session::TokenBudget;
 use kat0_nex0_core::traits::PromptCompressor;
@@ -102,23 +103,28 @@ impl PromptCompressor for ReferenceProcessCompressor {
             CoreError::Compression(format!("failed to serialize reference request: {err}"))
         })?;
 
-        let mut child = Command::new(&self.config.executable)
-            .args(&self.config.args)
+        let mut cmd = Command::new(&self.config.executable);
+        cmd.args(&self.config.args)
+            .env_clear()
+            .envs(filter_allowlisted_env(std::env::vars(), &[]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                CoreError::Compression(format!(
-                    "failed to spawn local llmlingua-reference helper '{}': {err}",
-                    self.config.executable.display()
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            CoreError::Compression(format!(
+                "failed to spawn local llmlingua-reference helper '{}': {err}",
+                self.config.executable.display()
+            ))
+        })?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&payload).map_err(|err| {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_reference_process(&mut child);
                 CoreError::Compression(format!(
                     "failed to write to llmlingua-reference stdin: {err}"
                 ))
@@ -131,8 +137,7 @@ impl PromptCompressor for ReferenceProcessCompressor {
                 Ok(Some(_status)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_reference_process(&mut child);
                         return Err(CoreError::Compression(format!(
                             "llmlingua-reference helper timed out after {}ms",
                             self.config.timeout.as_millis()
@@ -141,8 +146,7 @@ impl PromptCompressor for ReferenceProcessCompressor {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_reference_process(&mut child);
                     return Err(CoreError::Compression(format!(
                         "failed polling llmlingua-reference helper: {err}"
                     )));
@@ -182,6 +186,19 @@ impl PromptCompressor for ReferenceProcessCompressor {
     }
 }
 
+fn terminate_reference_process(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(child.id())
+            && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,10 +232,11 @@ mod tests {
 
         let dir = tempfile::TempDir::new()?;
         let script = dir.path().join("mock-llmlingua.sh");
-        // Echoes input chunks back as compressed_chunks while verifying stdin has no secret.
+        // Echoes input chunks back as compressed_chunks while verifying stdin has no secret
+        // and non-allowlisted parent env vars (like CARGO_PKG_NAME) are stripped (S-H1).
         std::fs::write(
             &script,
-            "#!/bin/sh\nINPUT=$(cat)\nif echo \"$INPUT\" | grep -q \"SUPER_SECRET_TOKEN\"; then exit 42; fi\nprintf '{\"compressed_chunks\":[\"%s\"]}\n' \"__NEX0_VERBATIM_0__ ok\"\n",
+            "#!/bin/sh\nif [ -n \"${CARGO_PKG_NAME:-}\" ]; then exit 43; fi\nINPUT=$(cat)\nif echo \"$INPUT\" | grep -q \"SUPER_SECRET_TOKEN\"; then exit 42; fi\nprintf '{\"compressed_chunks\":[\"%s\"]}\n' \"__NEX0_VERBATIM_0__ ok\"\n",
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
 
