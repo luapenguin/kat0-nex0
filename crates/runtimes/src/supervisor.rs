@@ -109,7 +109,24 @@ impl ManagedProcess {
             cmd.process_group(0);
         }
 
-        let child = cmd.spawn()?;
+        // On Linux, concurrent `fork` + executable writes (such as runtime
+        // auto-updates or parallel test script creation) can transiently return
+        // `ETXTBSY` (`ExecutableFileBusy`). Retry briefly before failing.
+        let child = {
+            let mut attempts = 0_u8;
+            loop {
+                match cmd.spawn() {
+                    Ok(child) => break child,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(5 * u64::from(attempts)));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         let pgid = child.id();
         Ok(Self {
             child,

@@ -1991,6 +1991,294 @@ done
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_discovers_and_syncs_native_modes_with_legacy_fallback_and_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter, SessionConfigRequest};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let modern_script = dir.path().join("mock-agy-modes-modern.sh");
+        std::fs::write(
+            &modern_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.28"
+  exit 0
+fi
+ACTIVE_MODEL="gemini-4-neon"
+ACTIVE_THOUGHT="high"
+ACTIVE_MODE="default"
+emit_config_options() {
+  printf '[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"%s","options":[{"value":"default","name":"Default","description":"Ask before edits."},{"value":"accept-edits","name":"Accept edits","description":"Approve workspace edits."},{"value":"auto","name":"Auto","description":"Approve safe commands."},{"value":"plan","name":"Plan","description":"Plan first."}]}]' "$ACTIVE_MODEL" "$ACTIVE_THOUGHT" "$ACTIVE_MODE"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-mode-1","configOptions":%s}}\n' "$id" "$(emit_config_options)"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      cfg=$(printf '%s' "$line" | sed -n 's/.*"configId":"\([^"]*\)".*/\1/p')
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      if [ "$cfg" = "model" ]; then
+        ACTIVE_MODEL="$val"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(emit_config_options)"
+      elif [ "$cfg" = "mode" ]; then
+        case "$val" in
+          default|accept-edits|auto|plan)
+            ACTIVE_MODE="$val"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(emit_config_options)"
+            ;;
+          silent-ignore-mode)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(emit_config_options)"
+            ;;
+          *)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown mode: %s"}}\n' "$id" "$val"
+            ;;
+        esac
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-mode-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"active=%s/%s/%s"}}}}\n' "$ACTIVE_MODEL" "$ACTIVE_THOUGHT" "$ACTIVE_MODE"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&modern_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let legacy_script = dir.path().join("mock-agy-modes-legacy.sh");
+        std::fs::write(
+            &legacy_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.20"
+  exit 0
+fi
+ACTIVE_MODE="default"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-legacy-1","models":{"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}]},"modes":{"currentModeId":"%s","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]}}}\n' "$id" "$ACTIVE_MODE"
+      ;;
+    *'"method":"session/set_mode"'*)
+      val=$(printf '%s' "$line" | sed -n 's/.*"modeId":"\([^"]*\)".*/\1/p')
+      case "$val" in
+        default|plan)
+          ACTIVE_MODE="$val"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown mode: %s"}}\n' "$id" "$val"
+          ;;
+      esac
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-legacy-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"legacy-mode=%s"}}}}\n' "$ACTIVE_MODE"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&legacy_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+
+        // 1. Modern ACP configOptions mode discovery, switch, preservation across model switch, and fail-closed checks.
+        let agy_modern = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: modern_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+        let catalog = agy_modern.discover_models().await?;
+        assert_eq!(catalog.modes.len(), 4);
+        assert_eq!(catalog.default_mode.as_deref(), Some("default"));
+        assert_eq!(catalog.modes[1].id, "accept-edits");
+
+        let sess = agy_modern
+            .start_session(
+                &SessionId::new("s-mode-modern")?,
+                &cwd,
+                "gemini-4-neon",
+                Some("high"),
+                &[],
+                &sandbox,
+            )
+            .await?;
+
+        let confirmed_plan = agy_modern
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "gemini-4-neon",
+                    reasoning_effort: Some("high"),
+                    mode_id: Some("plan"),
+                },
+            )
+            .await?;
+        assert_eq!(confirmed_plan.confirmed_mode_id.as_deref(), Some("plan"));
+        assert!(confirmed_plan.verified_by_runtime);
+
+        // Switching model preserves `plan` and executes on claude-opus-5-5/high/plan.
+        let out = agy_modern
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-mode-modern")?,
+                    workspace_root: cwd.clone(),
+                    turn_id: TurnId::new("t1")?,
+                    native_session: sess.clone(),
+                    model_id: "claude-opus-5-5".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    mode_id: Some("plan".to_owned()),
+                    handoff_context: None,
+                    prompt: "check active mode".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "active=claude-opus-5-5/high/plan");
+
+        // Unknown mode fails closed (-32602).
+        let bad_mode = agy_modern
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "claude-opus-5-5",
+                    reasoning_effort: Some("high"),
+                    mode_id: Some("__invalid_mode__"),
+                },
+            )
+            .await;
+        assert!(bad_mode.is_err());
+        assert!(
+            bad_mode
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("Unknown mode")
+        );
+
+        // Silent ignore by runtime fails closed.
+        let unconfirmed_mode = agy_modern
+            .configure_session(
+                &sess,
+                SessionConfigRequest {
+                    model_id: "claude-opus-5-5",
+                    reasoning_effort: Some("high"),
+                    mode_id: Some("silent-ignore-mode"),
+                },
+            )
+            .await;
+        assert!(unconfirmed_mode.is_err());
+        assert!(
+            unconfirmed_mode
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("active mode remains 'plan'")
+        );
+        agy_modern.shutdown().await?;
+
+        // 2. Legacy ACP `modes.availableModes` + `session/set_mode` fallback.
+        let agy_legacy = crate::antigravity::AntigravityAcpAdapter::new(
+            RuntimeId::new("antigravity")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::Acp,
+                command: legacy_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["acp".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+        let legacy_cat = agy_legacy.discover_models().await?;
+        assert_eq!(legacy_cat.modes.len(), 2);
+        assert_eq!(legacy_cat.default_mode.as_deref(), Some("default"));
+
+        let legacy_sess = agy_legacy
+            .start_session(
+                &SessionId::new("s-mode-legacy")?,
+                &cwd,
+                "gemini-4-neon",
+                None,
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let legacy_cfg = agy_legacy
+            .configure_session(
+                &legacy_sess,
+                SessionConfigRequest {
+                    model_id: "gemini-4-neon",
+                    reasoning_effort: None,
+                    mode_id: Some("plan"),
+                },
+            )
+            .await?;
+        assert_eq!(legacy_cfg.confirmed_mode_id.as_deref(), Some("plan"));
+
+        let legacy_out = agy_legacy
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-mode-legacy")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t1")?,
+                    native_session: legacy_sess,
+                    model_id: "gemini-4-neon".to_owned(),
+                    reasoning_effort: None,
+                    mode_id: Some("plan".to_owned()),
+                    handoff_context: None,
+                    prompt: "check legacy mode".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(legacy_out.state, TurnState::Completed);
+        assert_eq!(legacy_out.final_text, "legacy-mode=plan");
+        agy_legacy.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires real local codex/agy binaries and active user authentication"]
     async fn real_installed_runtimes_discover_models() -> Result<(), Box<dyn std::error::Error>> {
