@@ -75,13 +75,13 @@ kat0-nex0 context bench-retrieval
 
 Configuration is loaded from `~/.config/kat0-nex0/kat0-nex0.toml` (`schema_version = 1`, validated with `#[serde(deny_unknown_fields)]`; see [ADR-0006](docs/adr/0006-esquema-final-nex0-toml-v010.md)). Local persistence is stored in `~/.local/share/kat0-nex0/kat0-nex0.db` with owner-only Unix permissions (`0700` / `0600`).
 
-### Verifying the active runtime and model
+### Verifying the active runtime, model, and native mode
 
-Rather than asking the LLM to self-report its identity, `kat0-nex0` verifies model selection at the protocol boundary:
+Rather than asking the LLM to self-report its identity, `kat0-nex0` verifies model and mode selection at the protocol boundary:
 
-- **In Zed:** when starting a session or switching `(runtime, model, reasoning)`, `kat0-nex0` emits a concise, runtime-confirmed thought banner (`[kat0-nex0] active: <runtime> · <model> (confirmed by runtime)` or `[kat0-nex0] handoff: ...`), controlled by `session.announce_active_model` (default `true`) and never written into `session_events`.
+- **In Zed:** `kat0-nex0` exposes native `Model`, `Reasoning`, and `Mode` (`category: "mode"`, via `session/set_config_option` and `session/set_mode`) selectors strictly reflecting what each active runtime advertises (omitting unsupported options without synthesizing fake ones, while keeping `WorkspacePermissionManager` permissions strictly enforced as `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`). When starting a session or switching `(runtime, model, reasoning, mode)`, `kat0-nex0` emits a concise, runtime-confirmed thought banner (`[kat0-nex0] active: <runtime> · <model> (confirmed by runtime, ...)` or `[kat0-nex0] handoff: ...`), controlled by `session.announce_active_model` (default `true`) and never written into `session_events`.
 - **In the CLI:** `kat0-nex0 session show <session_id>` displays `@ <runtime>/<model>` for every persisted event and token-metric row (falling back to `@ <runtime>` on legacy pre-v5 rows).
-- **On the wire:** launch with `kat0-nex0 --trace-wire acp` to inspect secret-redacted JSON-RPC exchanges (`session/set_config_option`, `turn/start`, `session/prompt`) directly.
+- **On the wire:** launch with `kat0-nex0 --trace-wire acp` to inspect secret-redacted JSON-RPC exchanges (`session/set_config_option`, `session/set_mode`, `turn/start`, `session/prompt`) directly.
 
 ## Verification
 
