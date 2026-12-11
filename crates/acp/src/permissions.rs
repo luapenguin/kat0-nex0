@@ -23,7 +23,8 @@ use kat0_nex0_core::config::{FsBackend, PayloadLimits, PermissionsConfig, Worksp
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionAuditRecord,
-    PermissionDecision, TrustScope, WorkspacePolicyEvaluator, targets_git_metadata,
+    PermissionDecision, TrustScope, WorkspacePolicyEvaluator, WorkspaceRootSet,
+    targets_git_metadata,
 };
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
@@ -58,6 +59,8 @@ pub struct WorkspacePermissionManager {
     client_fs: Option<Arc<dyn ClientFsDelegate>>,
     elicitation_broker: Arc<ElicitationBroker>,
     session_trusts: RwLock<HashMap<(SessionId, CanonicalWorkspaceRoot), TrustScope>>,
+    session_roots: RwLock<HashMap<SessionId, WorkspaceRootSet>>,
+    session_parents: RwLock<HashMap<SessionId, SessionId>>,
     prompt_seq: AtomicU64,
 }
 
@@ -99,8 +102,56 @@ impl WorkspacePermissionManager {
             client_fs,
             elicitation_broker,
             session_trusts: RwLock::new(HashMap::new()),
+            session_roots: RwLock::new(HashMap::new()),
+            session_parents: RwLock::new(HashMap::new()),
             prompt_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Registers the active multi-root [`WorkspaceRootSet`] for `session_id`.
+    ///
+    /// Does not grant trust to any root; trust remains explicit and independent
+    /// per canonical root.
+    pub(crate) async fn register_session_roots(
+        &self,
+        session_id: SessionId,
+        roots: WorkspaceRootSet,
+    ) {
+        self.session_roots.write().await.insert(session_id, roots);
+    }
+
+    /// Registers `parent_session_id` as the policy parent of `child_session_id`
+    /// so every operation in the child is bounded by `child_policy ⊆ parent_policy`.
+    pub(crate) async fn register_subagent_parent(
+        &self,
+        child_session_id: SessionId,
+        parent_session_id: SessionId,
+    ) {
+        self.session_parents
+            .write()
+            .await
+            .insert(child_session_id, parent_session_id);
+    }
+
+    /// Resolves which canonical root in `session_id`'s registered
+    /// [`WorkspaceRootSet`] owns `candidate_path` (falling back to `fallback_root`
+    /// for relative paths or paths outside all registered roots).
+    pub(crate) async fn resolve_effective_root(
+        &self,
+        session_id: &SessionId,
+        fallback_root: &CanonicalWorkspaceRoot,
+        candidate_path: &str,
+    ) -> CanonicalWorkspaceRoot {
+        if !candidate_path.starts_with('/') {
+            return fallback_root.clone();
+        }
+        let guard = self.session_roots.read().await;
+        if let Some(roots) = guard.get(session_id)
+            && let Some(owning) = roots.resolve_owning_root(candidate_path)
+        {
+            return owning.clone();
+        }
+        fallback_root.clone()
     }
 
     /// Resolves effective trust strictly for the exact `(session_id, root)` pair
@@ -145,11 +196,16 @@ impl WorkspacePermissionManager {
         NativeSandboxPolicy::from_config(&self.permissions_cfg, trusted)
     }
 
-    /// Clears ephemeral session-scoped trust entries for a closed session without
-    /// altering persisted workspace trusts or other active sessions.
+    /// Clears ephemeral session-scoped trust, registered multi-root metadata,
+    /// and subagent parent linkage for a closed session without altering
+    /// persisted workspace trusts or other active sessions.
     pub(crate) async fn clear_session_trust(&self, session_id: &SessionId) {
-        let mut guard = self.session_trusts.write().await;
-        guard.retain(|(sid, _), _| sid != session_id);
+        {
+            let mut guard = self.session_trusts.write().await;
+            guard.retain(|(sid, _), _| sid != session_id);
+        }
+        self.session_roots.write().await.remove(session_id);
+        self.session_parents.write().await.remove(session_id);
     }
 
     /// Hot-revokes both in-memory session trust and persisted SQLite trust for `root`.
@@ -282,7 +338,8 @@ impl WorkspacePermissionManager {
                 "trust_persistent" | "allow_always" if self.workspace_cfg.persist_trust => {
                     Some(TrustScope::Persistent)
                 }
-                "deny_workspace" | "reject_once" | "reject_always" => Some(TrustScope::Denied),
+                "deny_workspace" | "reject_always" => Some(TrustScope::Denied),
+                "reject_once" => None,
                 _ => None,
             },
             RequestPermissionOutcome::Cancelled | _ => None,
@@ -442,10 +499,91 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             }
             let unicode_warning = unicode_audit.format_banner();
 
-            let mut trust = self.effective_trust(&session_id, &workspace_root).await?;
+            // Resolve the exact owning root within this session's multi-root set
+            // without inheriting trust from `primary`.
+            let effective_root = match &operation {
+                OperationKind::FilesystemRead { path }
+                | OperationKind::FilesystemWrite { path } => {
+                    self.resolve_effective_root(&session_id, &workspace_root, path)
+                        .await
+                }
+                _ => workspace_root,
+            };
+
+            // Subagent privilege intersection (`child_policy ⊆ parent_policy`):
+            // walk the parent chain; a subagent can never operate outside its
+            // parent's registered roots or escalate on an untrusted/denied root.
+            let parent_id = self.session_parents.read().await.get(&session_id).cloned();
+            let (mut trust, parent_decision_cap) = if let Some(ref pid) = parent_id {
+                let parent_owns_root = {
+                    let roots_guard = self.session_roots.read().await;
+                    roots_guard.get(pid).is_none_or(|roots| {
+                        roots.resolve_owning_root(effective_root.as_str()).is_some()
+                    })
+                };
+                if !parent_owns_root {
+                    let _ = self
+                        .store
+                        .record_permission_audit(PermissionAuditRecord {
+                            audit_id: None,
+                            workspace_root: effective_root,
+                            action: format!(
+                                "{}:subagent_root_escalation_denied",
+                                runtime_id.as_str()
+                            ),
+                            scope: PermissionDecision::Deny.as_str().to_owned(),
+                            recorded_at_ms: now_epoch_ms(),
+                        })
+                        .await;
+                    return Ok(PermissionDecision::Deny);
+                }
+
+                let parent_trust = self.effective_trust(pid, &effective_root).await?;
+                if !matches!(
+                    parent_trust,
+                    Some(TrustScope::Session | TrustScope::Persistent)
+                ) {
+                    let _ = self
+                        .store
+                        .record_permission_audit(PermissionAuditRecord {
+                            audit_id: None,
+                            workspace_root: effective_root,
+                            action: format!(
+                                "{}:subagent_parent_untrusted_denied",
+                                runtime_id.as_str()
+                            ),
+                            scope: PermissionDecision::Deny.as_str().to_owned(),
+                            recorded_at_ms: now_epoch_ms(),
+                        })
+                        .await;
+                    return Ok(PermissionDecision::Deny);
+                }
+
+                let parent_eval = self.evaluator.evaluate(
+                    &effective_root,
+                    parent_trust,
+                    &operation,
+                    runtime_decision,
+                );
+                let child_own_trust = self.effective_trust(&session_id, &effective_root).await?;
+                let bounded_trust = match child_own_trust {
+                    Some(TrustScope::Denied) => Some(TrustScope::Denied),
+                    _ => parent_trust,
+                };
+                (bounded_trust, Some(parent_eval.decision))
+            } else {
+                (
+                    self.effective_trust(&session_id, &effective_root).await?,
+                    None,
+                )
+            };
+
             let mut eval =
                 self.evaluator
-                    .evaluate(&workspace_root, trust, &operation, runtime_decision);
+                    .evaluate(&effective_root, trust, &operation, runtime_decision);
+            if let Some(parent_cap) = parent_decision_cap {
+                eval.decision = eval.decision.intersect(parent_cap);
+            }
             if unicode_audit.has_warnings() {
                 eval.decision = eval.decision.intersect(PermissionDecision::Ask);
                 if let Some(ref banner) = unicode_warning {
@@ -468,7 +606,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     .store
                     .record_permission_audit(PermissionAuditRecord {
                         audit_id: None,
-                        workspace_root,
+                        workspace_root: effective_root,
                         action: audit_action,
                         scope: PermissionDecision::Deny.as_str().to_owned(),
                         recorded_at_ms: now_epoch_ms(),
@@ -478,13 +616,14 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             }
 
             // Lazy initial workspace trust dialog on first mediated operation when untrusted.
-            if trust.is_none() && eval.decision == PermissionDecision::Ask {
+            // Subagents never prompt to expand workspace trust beyond their parent.
+            if parent_id.is_none() && trust.is_none() && eval.decision == PermissionDecision::Ask {
                 trust = self
-                    .prompt_lazy_workspace_trust(&session_id, &workspace_root, &runtime_id)
+                    .prompt_lazy_workspace_trust(&session_id, &effective_root, &runtime_id)
                     .await?;
                 eval =
                     self.evaluator
-                        .evaluate(&workspace_root, trust, &operation, runtime_decision);
+                        .evaluate(&effective_root, trust, &operation, runtime_decision);
                 if unicode_audit.has_warnings() {
                     eval.decision = eval.decision.intersect(PermissionDecision::Ask);
                     if let Some(ref banner) = unicode_warning {
@@ -503,7 +642,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                     } else {
                         self.prompt_operation_escalation(
                             &session_id,
-                            &workspace_root,
+                            &effective_root,
                             &runtime_id,
                             &operation,
                             &eval.reason,
@@ -527,7 +666,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 .store
                 .record_permission_audit(PermissionAuditRecord {
                     audit_id: None,
-                    workspace_root,
+                    workspace_root: effective_root,
                     action: audit_action,
                     scope: final_decision.as_str().to_owned(),
                     recorded_at_ms: now_epoch_ms(),
@@ -546,10 +685,13 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         path: String,
     ) -> BoxFuture<'_, Result<String, CoreError>> {
         Box::pin(async move {
+            let effective_root = self
+                .resolve_effective_root(&session_id, &workspace_root, &path)
+                .await;
             let decision = self
                 .authorize_operation(
                     session_id.clone(),
-                    workspace_root.clone(),
+                    effective_root.clone(),
                     runtime_id,
                     OperationKind::FilesystemRead { path: path.clone() },
                     PermissionDecision::Allow,
@@ -564,7 +706,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             if self.permissions_cfg.fs_backend == FsBackend::Client
                 && let Some(delegate) = &self.client_fs
                 && let Some(content) = delegate
-                    .try_read_text_file(session_id, workspace_root.clone(), path.clone())
+                    .try_read_text_file(session_id, effective_root.clone(), path.clone())
                     .await?
             {
                 return Ok(content);
@@ -572,7 +714,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             let max_bytes = self.limits.max_tool_output_bytes;
             let raw = tokio::task::spawn_blocking(move || {
-                let sandbox = WorkspaceSandbox::open(workspace_root)?;
+                let sandbox = WorkspaceSandbox::open(effective_root)?;
                 sandbox.read_text_file(&path, max_bytes)
             })
             .await
@@ -591,12 +733,15 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
         content: String,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
+            let effective_root = self
+                .resolve_effective_root(&session_id, &workspace_root, &path)
+                .await;
             if targets_git_metadata(&path) {
                 let _ = self
                     .store
                     .record_permission_audit(PermissionAuditRecord {
                         audit_id: None,
-                        workspace_root,
+                        workspace_root: effective_root,
                         action: format!("{}:git_metadata_write_blocked", runtime_id.as_str()),
                         scope: PermissionDecision::Deny.as_str().to_owned(),
                         recorded_at_ms: now_epoch_ms(),
@@ -610,7 +755,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let decision = self
                 .authorize_operation(
                     session_id.clone(),
-                    workspace_root.clone(),
+                    effective_root.clone(),
                     runtime_id,
                     OperationKind::FilesystemWrite { path: path.clone() },
                     PermissionDecision::Allow,
@@ -627,7 +772,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                 && delegate
                     .try_write_text_file(
                         session_id,
-                        workspace_root.clone(),
+                        effective_root.clone(),
                         path.clone(),
                         content.clone(),
                     )
@@ -639,7 +784,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
 
             let max_bytes = self.limits.max_message_bytes;
             tokio::task::spawn_blocking(move || {
-                let sandbox = WorkspaceSandbox::open(workspace_root)?;
+                let sandbox = WorkspaceSandbox::open(effective_root)?;
                 sandbox.write_text_file(&path, &content, max_bytes)
             })
             .await

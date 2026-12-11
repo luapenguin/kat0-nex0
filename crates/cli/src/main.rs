@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
-use kat0_nex0_acp::AcpServer;
+use kat0_nex0_acp::{AcpServer, DebugTraceRecord, TwoHopDebugLog, read_session_trace_records};
 use kat0_nex0_context::{
     ContextBenchmarkReport, HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor,
     RetrievalBenchmarkReport, count_tokens, run_context_benchmark, run_retrieval_benchmark,
@@ -64,7 +64,14 @@ enum Commands {
     /// Validate configuration, local SQLite WAL/FTS5 store, local MCP readiness, and native runtimes.
     Doctor,
     /// Start the Agent Client Protocol (ACP) stdio server for Zed and compatible clients.
-    Acp,
+    Acp {
+        /// Opt-in two-hop debug traffic inspector (disabled by default; writes 0600 rotating JSONL in ~/.local/share/kat0-nex0/traces/).
+        #[arg(long)]
+        debug_log: bool,
+        /// Optional explicit directory for --debug-log rotating JSONL traces.
+        #[arg(long)]
+        debug_log_dir: Option<PathBuf>,
+    },
     /// Inspect configured external runtimes.
     Agents {
         #[command(subcommand)]
@@ -156,6 +163,17 @@ enum SessionAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Inspect two-hop redacted traffic traces recorded by `kat0-nex0 acp --debug-log`.
+    Trace {
+        /// Logical session identifier to correlate across both protocol hops.
+        session_id: String,
+        /// Maximum number of recent correlated trace frames to display.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Optional explicit traces directory (defaults to ~/.local/share/kat0-nex0/traces/).
+        #[arg(long)]
+        traces_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -205,6 +223,7 @@ enum WorkspaceAction {
 struct AppPaths {
     config_path: PathBuf,
     db_path: PathBuf,
+    traces_dir: PathBuf,
 }
 
 fn resolve_paths(cli: &Cli) -> Result<AppPaths, CoreError> {
@@ -218,9 +237,11 @@ fn resolve_paths(cli: &Cli) -> Result<AppPaths, CoreError> {
         .db
         .clone()
         .unwrap_or_else(|| base.data_local_dir().join("kat0-nex0").join("kat0-nex0.db"));
+    let traces_dir = base.data_local_dir().join("kat0-nex0").join("traces");
     Ok(AppPaths {
         config_path,
         db_path,
+        traces_dir,
     })
 }
 
@@ -503,6 +524,41 @@ async fn format_session_show(
     Ok(out)
 }
 
+fn format_session_trace(
+    session_id: &SessionId,
+    traces_dir: &Path,
+    records: &[DebugTraceRecord],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Two-hop trace for session '{}' (dir: {})\n",
+        session_id.as_str(),
+        traces_dir.display()
+    ));
+    if records.is_empty() {
+        out.push_str(
+            "  (no correlated trace records found; launch with `kat0-nex0 acp --debug-log` to capture traffic)\n",
+        );
+        return out;
+    }
+    for rec in records {
+        let arrow = if rec.direction == "outbound" {
+            "-->"
+        } else {
+            "<--"
+        };
+        let method = rec.method.as_deref().unwrap_or("-");
+        let tp = rec.traceparent.as_deref().unwrap_or("-");
+        let payload_str = serde_json::to_string(&rec.payload).unwrap_or_default();
+        let preview = truncate_utf8_preview(&payload_str, 160);
+        out.push_str(&format!(
+            "  [{}] {} {} method={} traceparent={} {}\n",
+            rec.timestamp_ms, rec.channel, arrow, method, tp, preview
+        ));
+    }
+    out
+}
+
 fn format_runtime_model(
     runtime_id: &kat0_nex0_core::session::RuntimeId,
     model_id: Option<&str>,
@@ -741,6 +797,17 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
 
     let reports = probe_configured_runtimes(&config).await;
     let any_enabled_available = print_runtime_reports(&reports);
+    println!(
+        "[info] prerequisites: ACP Registry installs 'kat0-nex0' only — external runtimes ('codex', 'agy') must be installed and authenticated separately via their official CLIs ('codex login', 'agy login')."
+    );
+    for report in &reports {
+        if report.enabled && !report.available {
+            println!(
+                "       [hint] install '{}' on PATH and run '{} login' to enable the '{}' runtime",
+                report.command, report.command, report.name
+            );
+        }
+    }
 
     Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
 }
@@ -756,10 +823,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                 Ok(ExitCode::from(2))
             }
         }
-        Commands::Acp => {
+        Commands::Acp {
+            debug_log,
+            debug_log_dir,
+        } => {
             let (config, _) = load_config(&paths.config_path)?;
             let creds = EnvCredentialProvider;
-            let (redactor, tracer) = build_redactor_and_tracer(&config, cli.trace_wire, &creds)?;
+            let (redactor, mut tracer) =
+                build_redactor_and_tracer(&config, cli.trace_wire, &creds)?;
+            if debug_log {
+                let target_dir = debug_log_dir.unwrap_or_else(|| paths.traces_dir.clone());
+                let sink = TwoHopDebugLog::open(target_dir, redactor.clone())?;
+                tracer = tracer.with_sink(Arc::new(sink));
+            }
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
             let registry =
                 AgentRegistry::from_config(&config, tracer.clone(), Some(store.clone()))?;
@@ -972,6 +1048,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                     let id = SessionId::new(&session_id)?;
                     let report = format_session_show(&store, &id, limit).await?;
                     print!("{report}");
+                }
+                SessionAction::Trace {
+                    session_id,
+                    limit,
+                    traces_dir,
+                } => {
+                    let id = SessionId::new(&session_id)?;
+                    let dir = traces_dir.unwrap_or_else(|| paths.traces_dir.clone());
+                    let records = read_session_trace_records(&dir, id.as_str(), limit)?;
+                    print!("{}", format_session_trace(&id, &dir, &records));
                 }
             }
             Ok(ExitCode::SUCCESS)

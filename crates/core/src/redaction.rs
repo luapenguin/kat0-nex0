@@ -4,6 +4,7 @@
 //! and bounded protocol wire tracing (`--trace-wire`).
 
 use std::fmt;
+use std::sync::Arc;
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -154,15 +155,35 @@ impl WireDirection {
     }
 }
 
-/// Pure, secret-redacting wire tracer with UTF-8-safe bounded truncation.
+/// Optional structured sink receiving already-redacted protocol frames and
+/// child `stderr` lines for opt-in two-hop traffic inspection (`--debug-log`).
+pub trait WireTraceSink: Send + Sync {
+    /// Records a single redacted frame or child diagnostic line.
+    fn record_frame(&self, channel: &str, direction: WireDirection, payload: &str);
+}
+
+/// Pure, secret-redacting wire tracer with UTF-8-safe bounded truncation and
+/// optional structured `--debug-log` sink.
 ///
 /// Secrets are always masked **before** truncation so a split token suffix can
 /// never escape redaction.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WireTracer {
     enabled: bool,
     max_line_bytes: usize,
     redactor: SecretRedactor,
+    sink: Option<Arc<dyn WireTraceSink>>,
+}
+
+impl fmt::Debug for WireTracer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireTracer")
+            .field("enabled", &self.enabled)
+            .field("max_line_bytes", &self.max_line_bytes)
+            .field("redactor", &self.redactor)
+            .field("has_sink", &self.sink.is_some())
+            .finish()
+    }
 }
 
 impl WireTracer {
@@ -181,13 +202,27 @@ impl WireTracer {
             enabled,
             max_line_bytes,
             redactor,
+            sink: None,
         })
     }
 
-    /// Returns whether wire tracing is enabled.
+    /// Attaches an optional [`WireTraceSink`] (used by opt-in `--debug-log`).
+    #[must_use]
+    pub fn with_sink(mut self, sink: Arc<dyn WireTraceSink>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Returns whether stderr `--trace-wire` printing is enabled.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Returns whether a structured `--debug-log` sink is attached.
+    #[must_use]
+    pub fn has_sink(&self) -> bool {
+        self.sink.is_some()
     }
 
     /// Redacts registered secrets from diagnostic text (for example child `stderr`).
@@ -196,9 +231,19 @@ impl WireTracer {
         self.redactor.redact(input)
     }
 
-    /// Formats a single redacted, single-line diagnostic wire trace entry.
+    /// Records a redacted child `stderr` diagnostic line to the attached sink,
+    /// if any.
+    pub fn record_stderr(&self, channel: &str, raw_line: &str) {
+        if let Some(sink) = &self.sink {
+            let redacted = self.redactor.redact(raw_line);
+            sink.record_frame(channel, WireDirection::Inbound, &redacted);
+        }
+    }
+
+    /// Formats a single redacted, single-line diagnostic wire trace entry and
+    /// forwards the redacted payload to any attached [`WireTraceSink`].
     ///
-    /// Returns `None` when tracing is disabled.
+    /// Returns `None` when stderr `--trace-wire` printing is disabled.
     #[must_use]
     pub fn format_frame(
         &self,
@@ -206,10 +251,16 @@ impl WireTracer {
         direction: WireDirection,
         payload: &str,
     ) -> Option<String> {
-        if !self.enabled {
+        if !self.enabled && self.sink.is_none() {
             return None;
         }
         let redacted = self.redactor.redact(payload);
+        if let Some(sink) = &self.sink {
+            sink.record_frame(channel, direction, &redacted);
+        }
+        if !self.enabled {
+            return None;
+        }
         let single_line = redacted.replace('\r', "\\r").replace('\n', "\\n");
         let bounded = truncate_utf8(&single_line, self.max_line_bytes);
         Some(format!("[wire:{channel}] {} {bounded}", direction.arrow()))

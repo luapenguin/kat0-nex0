@@ -166,6 +166,107 @@ impl CanonicalWorkspaceRoot {
     }
 }
 
+/// Hard upper bound on additional workspace roots attached to a single ACP
+/// session alongside its primary `cwd` (see ADR-0008).
+pub const MAX_ADDITIONAL_ROOTS: usize = 8;
+
+/// Multi-root workspace scope bound to an ACP session: one primary canonical
+/// root (`cwd`) plus up to [`MAX_ADDITIONAL_ROOTS`] explicitly validated
+/// additional canonical roots.
+///
+/// Security invariant: trust is **never** inherited from `primary` to any entry
+/// in `additional`. Each root requires its own independent explicit trust in
+/// `WorkspacePermissionManager`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRootSet {
+    primary: CanonicalWorkspaceRoot,
+    additional: Vec<CanonicalWorkspaceRoot>,
+}
+
+impl WorkspaceRootSet {
+    /// Constructs a validated [`WorkspaceRootSet`], deduplicating `additional`
+    /// while preserving order, omitting entries identical to `primary`, and
+    /// rejecting more than [`MAX_ADDITIONAL_ROOTS`] unique additional roots.
+    pub fn new(
+        primary: CanonicalWorkspaceRoot,
+        additional: Vec<CanonicalWorkspaceRoot>,
+    ) -> Result<Self, CoreError> {
+        let mut deduped = Vec::new();
+        for root in additional {
+            if root == primary || deduped.contains(&root) {
+                continue;
+            }
+            if deduped.len() >= MAX_ADDITIONAL_ROOTS {
+                return Err(CoreError::InvalidPath(format!(
+                    "additionalDirectories exceeds maximum of {MAX_ADDITIONAL_ROOTS} unique roots"
+                )));
+            }
+            deduped.push(root);
+        }
+        Ok(Self {
+            primary,
+            additional: deduped,
+        })
+    }
+
+    /// Constructs a single-root [`WorkspaceRootSet`] containing only `primary`.
+    #[must_use]
+    pub fn single(primary: CanonicalWorkspaceRoot) -> Self {
+        Self {
+            primary,
+            additional: Vec::new(),
+        }
+    }
+
+    /// Returns the primary canonical root (`cwd`).
+    #[must_use]
+    pub fn primary(&self) -> &CanonicalWorkspaceRoot {
+        &self.primary
+    }
+
+    /// Returns the deduplicated additional canonical roots.
+    #[must_use]
+    pub fn additional(&self) -> &[CanonicalWorkspaceRoot] {
+        &self.additional
+    }
+
+    /// Iterates over the primary root followed by every additional root.
+    pub fn all_roots(&self) -> impl Iterator<Item = &CanonicalWorkspaceRoot> {
+        std::iter::once(&self.primary).chain(self.additional.iter())
+    }
+
+    /// Returns `true` when `root` equals either the primary root or one of the
+    /// additional roots.
+    #[must_use]
+    pub fn contains_root(&self, root: &CanonicalWorkspaceRoot) -> bool {
+        self.all_roots().any(|r| r == root)
+    }
+
+    /// Resolves the most specific (longest-prefix) canonical root in this set
+    /// that lexically contains `candidate_path`.
+    ///
+    /// Returns `None` if `candidate_path` lies outside every root in the set or
+    /// contains `..` / NUL bytes.
+    #[must_use]
+    pub fn resolve_owning_root(&self, candidate_path: &str) -> Option<&CanonicalWorkspaceRoot> {
+        self.all_roots()
+            .filter(|root| root.strictly_contains_lexical(candidate_path))
+            .max_by_key(|root| root.as_str().len())
+    }
+
+    /// Returns `true` strictly when every root in `child` is lexically
+    /// contained within at least one root of `self` (`child ⊆ self`).
+    ///
+    /// Used to guarantee that a subagent can never widen its parent's workspace
+    /// boundaries.
+    #[must_use]
+    pub fn contains_subset(&self, child: &Self) -> bool {
+        child
+            .all_roots()
+            .all(|child_root| self.resolve_owning_root(child_root.as_str()).is_some())
+    }
+}
+
 /// Validated linked Git worktree metadata pairing a canonical worktree root
 /// with its strictly read-only resolved `gitdir` (`.../.git/worktrees/<name>`).
 ///
@@ -1121,5 +1222,53 @@ mod tests {
         assert!(!targets_git_metadata("/repo/.gitignore"));
         assert!(!targets_git_metadata("/repo/.github/workflows/ci.yml"));
         assert!(!targets_git_metadata("src/git_helpers.rs"));
+    }
+
+    #[test]
+    fn workspace_root_set_enforces_cap_deduplicates_and_checks_subsets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = CanonicalWorkspaceRoot::new("/ws/app")?;
+        let lib_a = CanonicalWorkspaceRoot::new("/ws/lib-a")?;
+        let lib_b = CanonicalWorkspaceRoot::new("/ws/lib-b")?;
+
+        // Duplicates of primary or repeated additional entries collapse cleanly.
+        let set = WorkspaceRootSet::new(
+            primary.clone(),
+            vec![primary.clone(), lib_a.clone(), lib_a.clone(), lib_b.clone()],
+        )?;
+        assert_eq!(set.primary(), &primary);
+        assert_eq!(set.additional(), &[lib_a.clone(), lib_b.clone()]);
+        assert_eq!(
+            set.resolve_owning_root("/ws/lib-a/src/lib.rs"),
+            Some(&lib_a)
+        );
+        assert_eq!(
+            set.resolve_owning_root("/ws/app/Cargo.toml"),
+            Some(&primary)
+        );
+        // Sibling prefix must never match.
+        assert_eq!(set.resolve_owning_root("/ws/app2/secret.txt"), None);
+        assert_eq!(set.resolve_owning_root("/ws/lib-a/../etc/passwd"), None);
+
+        // Subset enforcement for subagent containment.
+        let child_ok = WorkspaceRootSet::new(
+            CanonicalWorkspaceRoot::new("/ws/app/crates/sub")?,
+            vec![lib_a.clone()],
+        )?;
+        assert!(set.contains_subset(&child_ok));
+
+        let child_escape = WorkspaceRootSet::new(
+            primary.clone(),
+            vec![CanonicalWorkspaceRoot::new("/ws/outside")?],
+        )?;
+        assert!(!set.contains_subset(&child_escape));
+
+        // More than MAX_ADDITIONAL_ROOTS unique additional entries must fail.
+        let mut too_many = Vec::new();
+        for idx in 0..=MAX_ADDITIONAL_ROOTS {
+            too_many.push(CanonicalWorkspaceRoot::new(format!("/ws/extra-{idx}"))?);
+        }
+        assert!(WorkspaceRootSet::new(primary, too_many).is_err());
+        Ok(())
     }
 }

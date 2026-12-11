@@ -875,7 +875,7 @@ mod tests {
 
         let store = SqliteStore::open(&db_path)?;
         let health = store.health_check()?;
-        assert_eq!(health.schema_version, 6);
+        assert!(health.schema_version >= 6);
         assert!(health.fts5_ready);
 
         // Verify backfill: ws-a-1 updated_at_ms = 5500 (from event), ws-a-2 = 2000 (from created_at_ms).
@@ -1026,6 +1026,31 @@ mod tests {
         })?;
         assert_eq!(store.list_events_after(&parent, None)?.len(), 2);
         assert_eq!(store.list_events_after(&child, None)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v7_persists_parent_child_subagent_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open_in_memory()?;
+        let health = store.health_check()?;
+        assert_eq!(health.schema_version, 7);
+
+        let parent = SessionId::new("parent-main")?;
+        let child_a = SessionId::new("sub-a")?;
+        let child_b = SessionId::new("sub-b")?;
+        let root = CanonicalWorkspaceRoot::new("/workspace/subagents")?;
+
+        store.ensure_session(&parent, Some(&root), 1_000)?;
+        store.ensure_session(&child_a, Some(&root), 1_010)?;
+        store.ensure_session(&child_b, Some(&root), 1_020)?;
+
+        store.set_session_parent(&child_a, &parent)?;
+        store.set_session_parent(&child_b, &parent)?;
+        assert!(store.set_session_parent(&parent, &parent).is_err());
+
+        let children = store.list_child_sessions(&parent)?;
+        assert_eq!(children, vec![child_a, child_b]);
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use kat0_nex0_core::capabilities::TraceParent;
 use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::session::{
     EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, SessionId, SessionTitle, format_epoch_ms_iso8601,
@@ -27,6 +28,49 @@ use crate::server::{
     process_client_forwarded_mcp_state, random_session_nonce,
 };
 use crate::updates::emit_usage_update;
+
+/// Parses and validates optional ACP `additionalDirectories` into a bounded
+/// [`WorkspaceRootSet`] (`1` primary root + up to `MAX_ADDITIONAL_ROOTS = 8`
+/// canonical additional directories).
+///
+/// Rejects non-arrays, non-strings, non-existent/non-directory paths, and
+/// lists exceeding `MAX_ADDITIONAL_ROOTS` with `ERR_INVALID_PARAMS`.
+pub(crate) fn parse_additional_directories(
+    params: &Value,
+    primary: &CanonicalWorkspaceRoot,
+) -> Result<WorkspaceRootSet, JsonRpcError> {
+    let Some(raw) = params.get("additionalDirectories") else {
+        return Ok(WorkspaceRootSet::single(primary.clone()));
+    };
+    if raw.is_null() {
+        return Ok(WorkspaceRootSet::single(primary.clone()));
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "'additionalDirectories' must be an array of absolute directory paths",
+        ));
+    };
+    let mut additional = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(raw_path) = entry.as_str() else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "every entry in 'additionalDirectories' must be a string path",
+            ));
+        };
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("additional directory '{raw_path}' must be an absolute path"),
+            ));
+        }
+        additional.push(canonicalize_cwd(Path::new(trimmed))?);
+    }
+    WorkspaceRootSet::new(primary.clone(), additional)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))
+}
 
 /// Handles ACP `session/list` with strict canonical `cwd` workspace isolation,
 /// validated opaque keyset pagination (`OpaqueListCursor`), and bounded page
@@ -96,6 +140,22 @@ pub(crate) async fn handle_session_list(
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     let redactor = state.redactor.read().await.clone();
+    let active_additional: std::collections::HashMap<SessionId, Vec<String>> = {
+        let sessions_guard = state.sessions.lock().await;
+        sessions_guard
+            .iter()
+            .filter(|(_, s)| !s.additional_roots.is_empty())
+            .map(|(sid, s)| {
+                (
+                    sid.clone(),
+                    s.additional_roots
+                        .iter()
+                        .map(|r| r.as_str().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
     let mut sessions = Vec::with_capacity(page.sessions.len());
     for summary in page.sessions {
         let Some(ws) = summary.workspace_root else {
@@ -110,6 +170,14 @@ pub(crate) async fn handle_session_list(
             && let Some(obj) = entry.as_object_mut()
         {
             obj.insert("title".to_owned(), Value::String(redactor.redact(&title)));
+        }
+        if let Some(extra) = active_additional.get(&summary.session_id)
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert(
+                "additionalDirectories".to_owned(),
+                Value::Array(extra.iter().cloned().map(Value::String).collect()),
+            );
         }
         sessions.push(entry);
     }
@@ -216,6 +284,7 @@ pub(crate) async fn handle_session_resume(
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
     let cwd = canonicalize_cwd(Path::new(raw_cwd))?;
+    let root_set = parse_additional_directories(&params, &cwd)?;
     if let Some(ref tp) = traceparent {
         tracing::debug!(
             session_id = %session_id,
@@ -260,6 +329,12 @@ pub(crate) async fn handle_session_resume(
         mcp_mgr.bind_session(Some(session_id.clone())).await;
     }
 
+    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+        perm_mgr
+            .register_session_roots(session_id.clone(), root_set.clone())
+            .await;
+    }
+
     let negotiated_caps = *state.client_capabilities.read().await;
     let (config_options, active_model) = {
         let mut sessions = state.sessions.lock().await;
@@ -275,6 +350,7 @@ pub(crate) async fn handle_session_resume(
             )
         });
         entry.cwd = cwd;
+        entry.additional_roots = root_set.additional().to_vec();
         for (handle, status) in persisted_runtime_sessions {
             if status == "active" {
                 entry
@@ -334,12 +410,22 @@ pub(crate) async fn handle_session_close(
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let removed = {
+    // Cascade close cleanly to any active descendant subagents first, then close `session_id`.
+    let mut to_close = state.subagents.descendants_of(&session_id).await;
+    to_close.push(session_id);
+
+    let removed_sessions: Vec<LogicalSessionState> = {
         let mut sessions = state.sessions.lock().await;
-        sessions.remove(&session_id)
+        let mut out = Vec::new();
+        for sid in &to_close {
+            if let Some(s) = sessions.remove(sid) {
+                out.push(s);
+            }
+        }
+        out
     };
 
-    if let Some(mut closed) = removed {
+    for mut closed in removed_sessions {
         closed.lifecycle.mark_cancelling();
         closed.turn_released.notify_waiters();
         if let Some(active) = closed.active_turn
@@ -350,16 +436,24 @@ pub(crate) async fn handle_session_close(
     }
 
     if let Some(broker) = state.elicitation_broker.read().await.clone() {
-        broker.cancel_session_elicitations(&session_id).await;
+        for sid in &to_close {
+            broker.cancel_session_elicitations(sid).await;
+        }
     }
     if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
-        perm_mgr.clear_session_trust(&session_id).await;
+        for sid in &to_close {
+            perm_mgr.clear_session_trust(sid).await;
+        }
     }
-    state
-        .pending_forwarded_mcp_consent
-        .lock()
-        .await
-        .remove(&session_id);
+    {
+        let mut pending = state.pending_forwarded_mcp_consent.lock().await;
+        for sid in &to_close {
+            pending.remove(sid);
+        }
+    }
+    for sid in &to_close {
+        state.subagents.release_slot(sid).await;
+    }
 
     Ok(json!({}))
 }
@@ -486,16 +580,22 @@ pub(crate) async fn handle_session_fork(
     };
     let config_options = build_config_options_json(&catalog, &initial_selection, negotiated_caps);
 
+    let fork_root_set = parse_additional_directories(&params, &target_cwd)?;
+    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+        perm_mgr
+            .register_session_roots(new_session_id.clone(), fork_root_set.clone())
+            .await;
+    }
+
     {
         let mut sessions = state.sessions.lock().await;
-        sessions.insert(
-            new_session_id.clone(),
-            LogicalSessionState::new(
-                target_cwd.clone(),
-                initial_selection,
-                source_summary.title.is_some(),
-            ),
+        let mut forked_state = LogicalSessionState::new(
+            target_cwd.clone(),
+            initial_selection,
+            source_summary.title.is_some(),
         );
+        forked_state.additional_roots = fork_root_set.additional().to_vec();
+        sessions.insert(new_session_id.clone(), forked_state);
     }
 
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {

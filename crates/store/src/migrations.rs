@@ -6,7 +6,7 @@ use kat0_nex0_core::error::CoreError;
 use rusqlite::{Connection, params};
 
 /// Latest SQLite schema version supported by this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 6;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 7;
 
 pub(crate) const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -203,6 +203,13 @@ CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated
     ON sessions(workspace_root, updated_at_ms DESC, session_id DESC);
 "#;
 
+const MIGRATION_V7: &str = r#"
+ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(session_id);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_parent
+    ON sessions(parent_session_id);
+"#;
+
 /// Applies pending SQLite schema migrations atomically up to [`LATEST_SCHEMA_VERSION`].
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     conn.execute_batch(
@@ -244,6 +251,9 @@ pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<(), CoreError> {
     }
     if current_version < 6 {
         apply_step(conn, 6, MIGRATION_V6)?;
+    }
+    if current_version < 7 {
+        apply_step(conn, 7, MIGRATION_V7)?;
     }
 
     Ok(())
