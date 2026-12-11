@@ -15,7 +15,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::error_handling::HandleErrorLayer;
@@ -25,7 +25,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{BoxError, Router};
 use constant_time_eq::constant_time_eq;
-use kat0_nex0_core::config::{McpPermissions, PayloadLimits};
+use kat0_nex0_core::config::{McpPermissions, PayloadLimits, ToolDiscoveryMode};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{
     McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
@@ -34,7 +34,8 @@ use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
 use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use kat0_nex0_core::session::{ContentHash, SessionId};
-use kat0_nex0_store::AsyncSqliteStore;
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_core::traits::McpBrokerStore;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -64,33 +65,6 @@ const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
 const APPROVAL_ARGS_PREVIEW_BYTES: usize = 512;
 const MAX_DIRECT_DESCRIPTION_BYTES: usize = 2_048;
-
-/// Environment variable name used solely for passing the ephemeral per-session
-/// local broker authentication token (NEVER an upstream MCPHub credential).
-pub const BROKER_SESSION_TOKEN_ENV: &str = "KAT0_NEX0_MCP_SESSION_TOKEN";
-
-/// Tool discovery exposure mode advertised by [`McpBrokerService`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpDiscoveryMode {
-    /// Expose `nex0_search_tools`, `nex0_describe_tool`, and `nex0_call_tool`
-    /// to keep model tool catalogs compact.
-    Progressive,
-    /// Expose all discovered local MCP tools directly while still enforcing
-    /// policy, approvals, redaction, and auditing on every call.
-    Direct,
-}
-
-impl McpDiscoveryMode {
-    /// Parses a `kat0-nex0.toml` `mcp.tool_discovery` string.
-    #[must_use]
-    pub fn from_config_str(value: &str) -> Self {
-        if value.eq_ignore_ascii_case("direct") {
-            Self::Direct
-        } else {
-            Self::Progressive
-        }
-    }
-}
 
 /// Request sent to the frontend ACP client (`session/request_permission`) when
 /// an MCP tool invocation evaluates to [`PermissionDecision::Ask`].
@@ -178,7 +152,7 @@ impl ToolEventRecorder for NoopToolEventRecorder {
 #[derive(Debug, Clone)]
 pub struct McpBrokerServiceConfig {
     /// Progressive vs direct tool advertisement.
-    pub discovery_mode: McpDiscoveryMode,
+    pub discovery_mode: ToolDiscoveryMode,
     /// Workspace MCP permission defaults.
     pub permissions: McpPermissions,
     /// Bounded output payload limits.
@@ -187,7 +161,7 @@ pub struct McpBrokerServiceConfig {
 
 /// Generates a 256-bit cryptographically random hex token for per-session
 /// authentication of the local loopback broker.
-pub fn generate_ephemeral_session_token() -> Result<SecretString, CoreError> {
+fn generate_ephemeral_session_token() -> Result<SecretString, CoreError> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| {
         CoreError::Credential(format!(
@@ -222,7 +196,7 @@ pub struct McpBrokerService {
     registry: ToolRegistry,
     config: McpBrokerServiceConfig,
     redactor: SharedRedactor,
-    store: Option<AsyncSqliteStore>,
+    store: Option<Arc<dyn McpBrokerStore>>,
     default_context: Arc<RwLock<DefaultBrokerContext>>,
     prompter: Arc<dyn McpPermissionPrompter>,
     recorder: Arc<dyn ToolEventRecorder>,
@@ -247,7 +221,7 @@ impl McpBrokerService {
         registry: ToolRegistry,
         config: McpBrokerServiceConfig,
         redactor: impl Into<SharedRedactor>,
-        store: Option<AsyncSqliteStore>,
+        store: Option<Arc<dyn McpBrokerStore>>,
         workspace_root: Option<CanonicalWorkspaceRoot>,
         prompter: Arc<dyn McpPermissionPrompter>,
         recorder: Arc<dyn ToolEventRecorder>,
@@ -951,8 +925,8 @@ impl ServerHandler for McpBrokerService {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let mut tools = match self.config.discovery_mode {
-            McpDiscoveryMode::Progressive => build_progressive_tools(),
-            McpDiscoveryMode::Direct => self
+            ToolDiscoveryMode::Progressive => build_progressive_tools(),
+            ToolDiscoveryMode::Direct => self
                 .registry
                 .list_all()
                 .await
@@ -993,7 +967,7 @@ impl ServerHandler for McpBrokerService {
                 .await;
         }
         match self.config.discovery_mode {
-            McpDiscoveryMode::Progressive => match name {
+            ToolDiscoveryMode::Progressive => match name {
                 PROGRESSIVE_SEARCH_TOOL => self.handle_progressive_search(request.arguments).await,
                 PROGRESSIVE_DESCRIBE_TOOL => {
                     self.handle_progressive_describe(request.arguments).await
@@ -1009,7 +983,7 @@ impl ServerHandler for McpBrokerService {
                     None,
                 )),
             },
-            McpDiscoveryMode::Direct => {
+            ToolDiscoveryMode::Direct => {
                 self.execute_target_tool(name, request.arguments, explicit_binding.as_ref())
                     .await
             }
@@ -1503,12 +1477,4 @@ fn slice_utf8_window(input: &str, offset: usize, max_bytes: usize) -> (&str, usi
     let slice = truncate_utf8(tail, max_bytes);
     let end = start + slice.len();
     (slice, start, end)
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

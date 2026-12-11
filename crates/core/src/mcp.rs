@@ -305,7 +305,7 @@ pub fn summarize_client_mcp_server_names(params: &Value) -> Vec<String> {
 /// traces or diagnostic logs.
 ///
 /// Returns `true` when at least one sensitive entry was scrubbed.
-pub fn scrub_inbound_mcp_secrets_in_json(frame: &mut Value) -> bool {
+fn scrub_inbound_mcp_secrets_in_json(frame: &mut Value) -> bool {
     let Some(entries) = frame
         .get_mut("params")
         .and_then(Value::as_object_mut)

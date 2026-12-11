@@ -102,7 +102,7 @@ impl TurnId {
 pub struct EventId(pub u64);
 
 /// Maximum UTF-8 byte length allowed for a logical session title.
-pub const MAX_SESSION_TITLE_BYTES: usize = 120;
+const MAX_SESSION_TITLE_BYTES: usize = 120;
 
 /// Hard upper bound on sessions returned per `session/list` page.
 pub const MAX_LIST_PAGE_SIZE: usize = 50;
@@ -612,6 +612,45 @@ impl TokenBudget {
     }
 }
 
+/// Lifecycle status of a native runtime session mapping stored in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSessionStatus {
+    /// Native runtime session handle is believed to be live and reusable.
+    Active,
+    /// Native runtime session expired or was rejected by the runtime and must be reconstructed.
+    Lost,
+}
+
+impl RuntimeSessionStatus {
+    /// Stable database and diagnostic string tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Lost => "lost",
+        }
+    }
+
+    /// Parses a stored runtime session status tag.
+    pub fn parse(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "lost" => Ok(Self::Lost),
+            _ => Err(CoreError::InvalidIdentifier {
+                kind: "RuntimeSessionStatus",
+                reason: "unknown runtime session status",
+            }),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeSessionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Lifecycle status of a tracked task inside a logical session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1019,5 +1058,20 @@ mod tests {
             format_epoch_ms_iso8601(1_709_210_096_789),
             "2024-02-29T12:34:56.789Z"
         );
+    }
+
+    #[test]
+    fn runtime_session_status_roundtrips_and_rejects_unknown_tags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            RuntimeSessionStatus::parse(RuntimeSessionStatus::Active.as_str())?,
+            RuntimeSessionStatus::Active
+        );
+        assert_eq!(
+            RuntimeSessionStatus::parse(RuntimeSessionStatus::Lost.as_str())?,
+            RuntimeSessionStatus::Lost
+        );
+        assert!(RuntimeSessionStatus::parse("stale").is_err());
+        Ok(())
     }
 }

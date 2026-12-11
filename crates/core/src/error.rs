@@ -37,9 +37,19 @@ pub enum CoreError {
         limit: usize,
     },
 
-    /// Persistence layer failure.
+    /// Persistence layer failure without an attached underlying error source.
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// Persistence layer failure preserving the typed underlying error cause.
+    #[error("storage error: {context}: {source}")]
+    StorageCause {
+        /// High-level operation context (never contains secret values).
+        context: String,
+        /// Underlying persistence or I/O cause.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 
     /// Compression backend failure.
     #[error("compression error: {0}")]
@@ -74,4 +84,40 @@ pub enum CoreError {
     /// Native session/thread expired or was lost by the external runtime prior to execution.
     #[error("native runtime session lost: {0}")]
     NativeSessionLost(String),
+}
+
+impl CoreError {
+    /// Wraps a storage or persistence failure while preserving its typed underlying
+    /// `std::error::Error` source chain.
+    #[must_use]
+    pub fn storage(
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::StorageCause {
+            context: context.into(),
+            source: Box::new(source),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn storage_cause_preserves_underlying_error_source_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk read-only");
+        let wrapped = CoreError::storage("failed to open sqlite db", io_err);
+        let source = wrapped.source().ok_or("expected preserved error source")?;
+        let downcast = source
+            .downcast_ref::<std::io::Error>()
+            .ok_or("expected std::io::Error source")?;
+        assert_eq!(downcast.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(wrapped.to_string().contains("failed to open sqlite db"));
+        Ok(())
+    }
 }

@@ -27,7 +27,9 @@ use std::time::Duration;
 use kat0_nex0_core::config::{AgentConfig, Nex0Config, RuntimeType};
 use tokio::task::JoinSet;
 
-use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+use crate::supervisor::{
+    ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError, ProcessSpawnSpec,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -75,16 +77,16 @@ pub(crate) async fn probe_runtime_with_timeout(
     }
 
     let version_arg = vec!["--version".to_owned()];
-    let process = match ManagedProcess::spawn_with_policy(
-        &cfg.command,
-        &version_arg,
-        None,
-        ChildEnvPolicy::InheritExcluding(&blocked_env_vars),
-        &[],
-        Stdio::null(),
-        Stdio::piped(),
-        Stdio::piped(),
-    ) {
+    let process = match ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
+        program: &cfg.command,
+        args: &version_arg,
+        current_dir: None,
+        env_policy: ChildEnvPolicy::InheritExcluding(&blocked_env_vars),
+        extra_env: &[],
+        stdin: Stdio::null(),
+        stdout: Stdio::piped(),
+        stderr: Stdio::piped(),
+    }) {
         Ok(proc_handle) => proc_handle,
         Err(err) => {
             return RuntimeProbeReport {
@@ -356,13 +358,42 @@ mod tests {
 
         use kat0_nex0_core::error::CoreError;
         use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+        use kat0_nex0_core::runtime::CachedCatalogRecord;
         use kat0_nex0_core::runtime::{
             BoxFuture, ModelDescriptor, NativeSessionHandle, PromptInput, RuntimeAdapter,
             RuntimeCapabilities, RuntimeCatalog, TurnEventSink, TurnOutcome,
         };
         use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
-        use kat0_nex0_store::AsyncSqliteStore;
+        use kat0_nex0_core::traits::CatalogCache;
+        use std::collections::HashMap;
         use tokio::sync::Mutex;
+
+        #[derive(Default)]
+        struct InMemoryCatalogCache {
+            entries: Mutex<HashMap<RuntimeId, CachedCatalogRecord>>,
+        }
+
+        impl CatalogCache for InMemoryCatalogCache {
+            fn get_cached_catalog(
+                &self,
+                runtime_id: RuntimeId,
+            ) -> BoxFuture<'_, Result<Option<CachedCatalogRecord>, CoreError>> {
+                Box::pin(async move { Ok(self.entries.lock().await.get(&runtime_id).cloned()) })
+            }
+
+            fn put_cached_catalog(
+                &self,
+                record: CachedCatalogRecord,
+            ) -> BoxFuture<'_, Result<(), CoreError>> {
+                Box::pin(async move {
+                    self.entries
+                        .lock()
+                        .await
+                        .insert(record.runtime_id.clone(), record);
+                    Ok(())
+                })
+            }
+        }
 
         struct StubAdapter {
             id: RuntimeId,
@@ -471,14 +502,14 @@ mod tests {
             shutdown_calls: AtomicUsize::new(0),
         });
 
-        let store = AsyncSqliteStore::open_in_memory().await?;
+        let cache: Arc<dyn CatalogCache> = Arc::new(InMemoryCatalogCache::default());
         let registry = AgentRegistry::with_adapters(
             vec![
                 Arc::clone(&healthy) as Arc<dyn RuntimeAdapter>,
                 Arc::clone(&broken) as Arc<dyn RuntimeAdapter>,
             ],
             300,
-            Some(store),
+            Some(cache),
         );
 
         let first = registry.discover_all(false).await;

@@ -48,7 +48,7 @@ pub fn detect_duplicate_mcp_configs(
 
 /// Path-injectable version of [`detect_duplicate_mcp_configs`] for deterministic testing.
 #[must_use]
-pub fn detect_duplicate_mcp_configs_in_paths(
+fn detect_duplicate_mcp_configs_in_paths(
     managed_servers: &BTreeMap<String, McpServerConfig>,
     codex_config: &Path,
     gemini_mcp_config: &Path,

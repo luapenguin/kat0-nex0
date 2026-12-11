@@ -8,24 +8,25 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kat0_nex0_core::capabilities::TraceParent;
+use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
 use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
 use kat0_nex0_core::redaction::SecretRedactor;
 use kat0_nex0_core::session::{
-    EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, SessionId, SessionTitle, format_epoch_ms_iso8601,
+    EventId, MAX_LIST_PAGE_SIZE, OpaqueListCursor, RuntimeSessionStatus, SessionId, SessionTitle,
+    format_epoch_ms_iso8601,
 };
+use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_runtimes::UnifiedCatalog;
-use kat0_nex0_runtimes::jsonrpc::{
-    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification,
-};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::commands::build_available_commands_notification;
 use crate::config_options::{SessionSelection, build_config_options_json};
+use crate::errors::core_to_rpc;
 use crate::server::{
-    LogicalSessionState, ServerState, canonicalize_cwd, now_epoch_ms,
-    process_client_forwarded_mcp_state, random_session_nonce,
+    LogicalSessionState, ServerState, canonicalize_cwd, process_client_forwarded_mcp_state,
+    random_session_nonce,
 };
 use crate::updates::emit_usage_update;
 
@@ -137,7 +138,7 @@ pub(crate) async fn handle_session_list(
         .store
         .list_session_summaries(workspace_filter, decoded_cursor, limit)
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let redactor = state.redactor.snapshot();
     let active_additional: std::collections::HashMap<SessionId, Vec<String>> = {
@@ -225,7 +226,7 @@ pub(crate) async fn handle_session_set_title(
         .store
         .update_session_title(session_id.clone(), title.clone(), updated_at_ms)
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     if !updated {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
@@ -297,7 +298,7 @@ pub(crate) async fn handle_session_resume(
         .store
         .get_session_summary(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
     else {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
@@ -322,7 +323,7 @@ pub(crate) async fn handle_session_resume(
         .store
         .list_runtime_sessions(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
         mcp_mgr
@@ -353,7 +354,7 @@ pub(crate) async fn handle_session_resume(
         entry.cwd = cwd;
         entry.additional_roots = root_set.additional().to_vec();
         for (handle, status) in persisted_runtime_sessions {
-            if status == "active" {
+            if status == RuntimeSessionStatus::Active {
                 entry
                     .native_sessions
                     .entry(handle.runtime_id.clone())
@@ -489,7 +490,7 @@ pub(crate) async fn handle_session_fork(
         .store
         .get_session_summary(source_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
     else {
         return Err(JsonRpcError::new(
             ERR_INVALID_PARAMS,
@@ -542,10 +543,9 @@ pub(crate) async fn handle_session_fork(
     let up_to_event_id = cursor_cutoff.or(explicit_cutoff);
 
     let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-    let nonce =
-        random_session_nonce().map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let new_session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let copied_events = state
         .store
@@ -557,7 +557,7 @@ pub(crate) async fn handle_session_fork(
             now_epoch_ms(),
         )
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     tracing::debug!(
         source = %source_id,

@@ -20,7 +20,9 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::runtime::MediatedCommandOutput;
 use tokio::sync::mpsc;
 
-use crate::supervisor::{ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError};
+use crate::supervisor::{
+    ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError, ProcessSpawnSpec,
+};
 
 /// Default timeout for sandboxed workspace terminal commands.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -310,16 +312,16 @@ impl WorkspaceSandbox {
         max_output_bytes: usize,
         chunk_tx: Option<mpsc::Sender<String>>,
     ) -> Result<MediatedCommandOutput, CoreError> {
-        let proc = ManagedProcess::spawn_with_policy(
-            command,
+        let proc = ManagedProcess::spawn_with_policy(ProcessSpawnSpec {
+            program: command,
             args,
-            Some(Path::new(root.as_str())),
-            ChildEnvPolicy::AllowlistOnly { blocked: &[] },
-            &[],
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
-        )
+            current_dir: Some(Path::new(root.as_str())),
+            env_policy: ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+            extra_env: &[],
+            stdin: Stdio::null(),
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+        })
         .map_err(|err| {
             CoreError::Runtime(format!(
                 "failed to spawn sandboxed command '{command}': {err}"

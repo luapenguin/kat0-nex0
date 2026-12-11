@@ -23,6 +23,7 @@ use kat0_nex0_core::config::{
     AgentConfig, ClientForwardedMcpPolicy, FsBackend, Nex0Config, RuntimeType,
 };
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, MAX_ADDITIONAL_ROOTS, PermissionDecision, TrustScope,
@@ -34,7 +35,6 @@ use kat0_nex0_core::runtime::{
 };
 use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId};
 use kat0_nex0_runtimes::AgentRegistry;
-use kat0_nex0_runtimes::jsonrpc::ERR_INVALID_PARAMS;
 use kat0_nex0_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -112,7 +112,7 @@ async fn build_test_server(
     redactor: SecretRedactor,
     trace_enabled: bool,
 ) -> TestResult<AcpServer> {
-    let registry = AgentRegistry::with_adapters(adapters, 300, Some(store.clone()));
+    let registry = AgentRegistry::with_adapters(adapters, 300, Some(Arc::new(store.clone())));
     let tracer = WireTracer::new(trace_enabled, 4096, redactor.clone())?;
     Ok(AcpServer::new(config, store, registry, redactor, tracer))
 }
@@ -829,7 +829,7 @@ done
     let store = AsyncSqliteStore::open_in_memory().await?;
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
+    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(Arc::new(store.clone())))?;
     let server = AcpServer::new(cfg, store, registry, redactor, tracer);
 
     let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
@@ -1313,7 +1313,7 @@ done
     let store = AsyncSqliteStore::open_in_memory().await?;
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
+    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(Arc::new(store.clone())))?;
     let server = AcpServer::new(cfg, store, registry, redactor, tracer);
 
     let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
@@ -3540,7 +3540,8 @@ done
         let store = AsyncSqliteStore::open_in_memory().await?;
         let redactor = SecretRedactor::new();
         let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-        let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
+        let registry =
+            AgentRegistry::from_config(&cfg, tracer.clone(), Some(Arc::new(store.clone())))?;
         let server = AcpServer::new(cfg, store, registry, redactor, tracer);
 
         let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
@@ -4838,7 +4839,7 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
 
@@ -5388,7 +5389,7 @@ async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() 
     let registry = AgentRegistry::with_adapters(
         vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let server = AcpServer::new(cfg, store, registry, shared, tracer);
 

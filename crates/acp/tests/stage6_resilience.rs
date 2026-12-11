@@ -297,7 +297,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             Arc::clone(&agy_a) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store_a.clone()),
+        Some(Arc::new(store_a.clone())),
     );
     let reg_b = AgentRegistry::with_adapters(
         vec![
@@ -305,7 +305,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             Arc::clone(&agy_b) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store_b.clone()),
+        Some(Arc::new(store_b.clone())),
     );
 
     let redactor_a = SecretRedactor::new();
@@ -453,7 +453,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
             Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
         ],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
@@ -756,7 +756,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
     let registry = AgentRegistry::with_adapters(
         vec![rt as Arc<dyn RuntimeAdapter>],
         300,
-        Some(store.clone()),
+        Some(Arc::new(store.clone())),
     );
     let mut redactor = SecretRedactor::new();
     redactor.register("UPSTREAM_SECRET_SHOULD_NEVER_LEAK".into());
@@ -864,7 +864,7 @@ done
     let store = AsyncSqliteStore::open_in_memory().await?;
     let redactor = SecretRedactor::new();
     let tracer = WireTracer::new(false, 4096, redactor.clone())?;
-    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(store.clone()))?;
+    let registry = AgentRegistry::from_config(&cfg, tracer.clone(), Some(Arc::new(store.clone())))?;
     let server = AcpServer::new(cfg, store, registry, redactor, tracer);
 
     let (mut c2s, s_in) = tokio::io::duplex(64 * 1024);

@@ -12,6 +12,18 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+/// Explicit spawn specification for [`ManagedProcess::spawn_with_policy`].
+pub(crate) struct ProcessSpawnSpec<'a> {
+    pub(crate) program: &'a str,
+    pub(crate) args: &'a [String],
+    pub(crate) current_dir: Option<&'a Path>,
+    pub(crate) env_policy: ChildEnvPolicy<'a>,
+    pub(crate) extra_env: &'a [(String, String)],
+    pub(crate) stdin: Stdio,
+    pub(crate) stdout: Stdio,
+    pub(crate) stderr: Stdio,
+}
+
 /// Controls which parent environment variables a supervised child process may inherit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ChildEnvPolicy<'a> {
@@ -76,40 +88,28 @@ impl ManagedProcess {
         stdout: Stdio,
         stderr: Stdio,
     ) -> Result<Self, std::io::Error> {
-        Self::spawn_with_policy(
+        Self::spawn_with_policy(ProcessSpawnSpec {
             program,
             args,
-            None,
-            ChildEnvPolicy::AllowlistOnly { blocked: &[] },
-            &[],
+            current_dir: None,
+            env_policy: ChildEnvPolicy::AllowlistOnly { blocked: &[] },
+            extra_env: &[],
             stdin,
             stdout,
             stderr,
-        )
+        })
     }
 
-    /// Spawns `program` with separated `args`, optional working directory, explicit
-    /// environment policy, and explicit extra environment variables inside its own
-    /// Unix process group.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_with_policy(
-        program: &str,
-        args: &[String],
-        current_dir: Option<&Path>,
-        env_policy: ChildEnvPolicy<'_>,
-        extra_env: &[(String, String)],
-        stdin: Stdio,
-        stdout: Stdio,
-        stderr: Stdio,
-    ) -> Result<Self, std::io::Error> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr)
+    /// Spawns a child process according to `spec` inside its own Unix process group.
+    pub(crate) fn spawn_with_policy(spec: ProcessSpawnSpec<'_>) -> Result<Self, std::io::Error> {
+        let mut cmd = Command::new(spec.program);
+        cmd.args(spec.args)
+            .stdin(spec.stdin)
+            .stdout(spec.stdout)
+            .stderr(spec.stderr)
             .kill_on_drop(true);
 
-        match env_policy {
+        match spec.env_policy {
             ChildEnvPolicy::InheritExcluding(blocked) => {
                 for key in blocked {
                     cmd.env_remove(key);
@@ -126,11 +126,11 @@ impl ManagedProcess {
             }
         }
 
-        for (key, value) in extra_env {
+        for (key, value) in spec.extra_env {
             cmd.env(key, value);
         }
 
-        if let Some(dir) = current_dir {
+        if let Some(dir) = spec.current_dir {
             cmd.current_dir(dir);
         }
 

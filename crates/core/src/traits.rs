@@ -11,9 +11,9 @@ use crate::permissions::{
 };
 use crate::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{
-    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId, SessionEvent,
-    SessionId, SessionListPage, SessionSummary, SessionTitle, TaskItem, TokenBudget,
-    TokenMetricRecord, WorkspaceSnapshot,
+    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
+    RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
+    TaskItem, TokenBudget, TokenMetricRecord, WorkspaceSnapshot,
 };
 
 /// Input payload used to append a new event into a logical session.
@@ -167,7 +167,7 @@ pub trait SessionStore {
         &self,
         session_id: &SessionId,
         handle: &NativeSessionHandle,
-        status: &str,
+        status: RuntimeSessionStatus,
         updated_at_ms: i64,
     ) -> Result<(), CoreError>;
 
@@ -182,7 +182,7 @@ pub trait SessionStore {
     fn list_runtime_sessions(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError>;
+    ) -> Result<Vec<(NativeSessionHandle, RuntimeSessionStatus)>, CoreError>;
 
     /// Lists all confirmed checkpoints for `session_id`.
     fn list_checkpoints(&self, session_id: &SessionId) -> Result<Vec<Checkpoint>, CoreError>;
@@ -292,10 +292,79 @@ pub trait SessionStore {
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).
-pub trait PromptCompressor {
+pub trait PromptCompressor: Send + Sync {
     /// Compresses non-critical narrative `text` toward `budget`.
     fn compress(&self, text: &str, budget: TokenBudget) -> Result<String, CoreError>;
 }
+
+/// Narrow asynchronous cache role trait consumed by `kat0-nex0-runtimes`
+/// without depending on concrete storage implementations.
+pub trait CatalogCache: Send + Sync {
+    /// Fetches a cached model catalog entry for `runtime_id`, if present.
+    fn get_cached_catalog(
+        &self,
+        runtime_id: RuntimeId,
+    ) -> BoxFuture<'_, Result<Option<CachedCatalogRecord>, CoreError>>;
+
+    /// Upserts a cached model catalog entry for a runtime.
+    fn put_cached_catalog(
+        &self,
+        record: CachedCatalogRecord,
+    ) -> BoxFuture<'_, Result<(), CoreError>>;
+}
+
+/// Narrow asynchronous grant persistence role trait consumed by `kat0-nex0-mcp`
+/// without depending on concrete storage implementations.
+pub trait McpGrantStore: Send + Sync {
+    /// Fetches a persisted MCP tool grant for `(workspace_root, tool_name)`, if any.
+    fn get_mcp_tool_grant(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+    ) -> BoxFuture<'_, Result<Option<McpToolGrant>, CoreError>>;
+
+    /// Persists or updates a workspace-scoped MCP tool authorization grant.
+    fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// Revokes every persisted MCP tool grant for `workspace_root`, returning the count removed.
+    fn revoke_all_mcp_tool_grants(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+    ) -> BoxFuture<'_, Result<usize, CoreError>>;
+}
+
+/// Narrow asynchronous session-recall role trait consumed by `kat0-nex0-mcp`
+/// for built-in read-only `session_recall` and `resolve_payload_ref` tools.
+pub trait SessionRecallStore: Send + Sync {
+    /// Searches events within `session_id` using full-text matching.
+    fn search_events(
+        &self,
+        session_id: SessionId,
+        query: String,
+        limit: usize,
+        max_event_id: Option<EventId>,
+    ) -> BoxFuture<'_, Result<Vec<SessionEvent>, CoreError>>;
+
+    /// Retrieves a previously stored payload blob by its BLAKE3 hash.
+    fn get_payload_blob(
+        &self,
+        blob_hash: ContentHash,
+    ) -> BoxFuture<'_, Result<Option<PayloadBlob>, CoreError>>;
+
+    /// Returns `true` if any persisted event in `session_id` references `blob_hash`.
+    fn session_references_blob(
+        &self,
+        session_id: SessionId,
+        blob_hash: ContentHash,
+    ) -> BoxFuture<'_, Result<bool, CoreError>>;
+}
+
+/// Combined role trait for stores providing both MCP grant persistence and
+/// session-scoped recall to the local MCP manager/broker.
+pub trait McpBrokerStore: McpGrantStore + SessionRecallStore {}
+
+impl<T> McpBrokerStore for T where T: McpGrantStore + SessionRecallStore + ?Sized {}
 
 /// Credential resolution boundary for MCPHub tokens.
 pub trait CredentialProvider {

@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::build_notification;
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
 use kat0_nex0_core::redaction::{SecretRedactor, StreamingRedactor};
 use kat0_nex0_core::runtime::MediatedCommandOutput;
 use kat0_nex0_core::session::SessionId;
 use kat0_nex0_runtimes::WorkspaceSandbox;
-use kat0_nex0_runtimes::jsonrpc::build_notification;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -348,24 +348,42 @@ fn emit_terminal_output_frame(
     let _ = out_tx.try_send(notif);
 }
 
+/// Parameters for [`run_sandbox_command_with_live_terminal`].
+pub(crate) struct LiveTerminalRunParams<'a> {
+    pub(crate) caps: NegotiatedClientCapabilities,
+    pub(crate) out_tx: &'a mpsc::Sender<Value>,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) workspace_root: &'a CanonicalWorkspaceRoot,
+    pub(crate) call_id: &'a str,
+    pub(crate) terminal_id: &'a str,
+    pub(crate) command: &'a str,
+    pub(crate) args: &'a [String],
+    pub(crate) timeout: Duration,
+    pub(crate) max_output_bytes: usize,
+    pub(crate) max_stream_bytes: usize,
+    pub(crate) redactor: &'a SecretRedactor,
+}
+
 /// Executes an authorized command strictly inside [`WorkspaceSandbox`] while
 /// streaming live redacted output via `_meta.terminal_*` when the connected ACP
 /// client advertised `clientCapabilities._meta.terminal_output = true`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_sandbox_command_with_live_terminal(
-    caps: NegotiatedClientCapabilities,
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    workspace_root: &CanonicalWorkspaceRoot,
-    call_id: &str,
-    terminal_id: &str,
-    command: &str,
-    args: &[String],
-    timeout: Duration,
-    max_output_bytes: usize,
-    max_stream_bytes: usize,
-    redactor: &SecretRedactor,
+    params: LiveTerminalRunParams<'_>,
 ) -> Result<MediatedCommandOutput, CoreError> {
+    let LiveTerminalRunParams {
+        caps,
+        out_tx,
+        session_id,
+        workspace_root,
+        call_id,
+        terminal_id,
+        command,
+        args,
+        timeout,
+        max_output_bytes,
+        max_stream_bytes,
+        redactor,
+    } = params;
     if !caps.terminal_output_meta {
         return WorkspaceSandbox::run_command(
             workspace_root,
@@ -509,23 +527,23 @@ mod tests {
             ..NegotiatedClientCapabilities::default()
         };
 
-        let result = run_sandbox_command_with_live_terminal(
+        let result = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
             caps,
-            &out_tx,
-            &sid,
-            &root,
-            "call-term-1",
-            "term-1",
-            "/bin/sh",
-            &[
+            out_tx: &out_tx,
+            session_id: &sid,
+            workspace_root: &root,
+            call_id: "call-term-1",
+            terminal_id: "term-1",
+            command: "/bin/sh",
+            args: &[
                 "-c".to_owned(),
                 "printf 'hello-live-terminal\\n'".to_owned(),
             ],
-            Duration::from_secs(5),
-            64 * 1024,
-            64 * 1024,
-            &SecretRedactor::new(),
-        )
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 64 * 1024,
+            max_stream_bytes: 64 * 1024,
+            redactor: &SecretRedactor::new(),
+        })
         .await?;
         assert_eq!(result.exit_code, Some(0));
 

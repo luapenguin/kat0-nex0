@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
@@ -16,18 +15,18 @@ use kat0_nex0_context::{
     ContextBenchmarkReport, HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor,
     RetrievalBenchmarkReport, count_tokens, run_context_benchmark, run_retrieval_benchmark,
 };
-use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION};
+use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
 use kat0_nex0_core::session::{SessionId, TokenBudget};
+use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_core::traits::CredentialProvider;
 use kat0_nex0_mcp::{
     BrokerBindTarget, BrokerCredentialResolver, DenyOnAskPrompter, EnvCredentialProvider,
-    McpBrokerService, McpBrokerServiceConfig, McpDiscoveryMode, McpPolicyEvaluator,
-    NoopToolEventRecorder, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
-    PROGRESSIVE_SEARCH_TOOL, ToolRegistry, build_local_upstream_client,
-    detect_duplicate_mcp_configs, serve_stdio_bridge,
+    McpBrokerService, McpBrokerServiceConfig, McpPolicyEvaluator, NoopToolEventRecorder,
+    PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL, ToolRegistry,
+    build_local_upstream_client, detect_duplicate_mcp_configs, serve_stdio_bridge,
 };
 use kat0_nex0_runtimes::{
     AgentRegistry, DiscoveryFailure, RuntimeCatalogEntry, RuntimeProbeReport,
@@ -303,14 +302,6 @@ fn build_redactor_and_tracer(
     let shared = SharedRedactor::new(redactor);
     let tracer = WireTracer::new(enabled, config.limits.max_trace_line_bytes, shared.clone())?;
     Ok((shared, tracer))
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn canonicalize_workspace(path: &Path) -> Result<CanonicalWorkspaceRoot, CoreError> {
@@ -787,7 +778,7 @@ async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreErro
         config.mcp.access_mode.as_str(),
         config.mcp.tool_discovery,
     );
-    if config.mcp.tool_discovery == "progressive" {
+    if config.mcp.tool_discovery == ToolDiscoveryMode::Progressive {
         println!(
             "       progressive tools: {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}"
         );
@@ -864,7 +855,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             }
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
             let registry =
-                AgentRegistry::from_config(&config, tracer.clone(), Some(store.clone()))?;
+                AgentRegistry::from_config(&config, tracer.clone(), Some(Arc::new(store.clone())))?;
             let server = AcpServer::with_mcp_paths(
                 config,
                 store,
@@ -990,12 +981,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             let service = McpBrokerService::new(
                 registry.clone(),
                 McpBrokerServiceConfig {
-                    discovery_mode: McpDiscoveryMode::from_config_str(&config.mcp.tool_discovery),
+                    discovery_mode: config.mcp.tool_discovery,
                     permissions: config.permissions.mcp.clone(),
                     limits: config.limits,
                 },
                 redactor,
-                Some(store),
+                Some(Arc::new(store)),
                 None,
                 Arc::new(DenyOnAskPrompter),
                 Arc::new(NoopToolEventRecorder),
@@ -1051,7 +1042,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             let creds = EnvCredentialProvider;
             let (_redactor, tracer) = build_redactor_and_tracer(&config, cli.trace_wire, &creds)?;
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
-            let registry = AgentRegistry::from_config(&config, tracer, Some(store))?;
+            let registry = AgentRegistry::from_config(&config, tracer, Some(Arc::new(store)))?;
             let catalog = registry.discover_all(refresh).await;
             print_unified_catalog(&catalog.runtimes, &catalog.failures);
             registry.shutdown_all().await;
@@ -1327,7 +1318,7 @@ mod tests {
                     runtime_id: codex.clone(),
                     native_session_id: "thread-42".to_owned(),
                 },
-                "active",
+                kat0_nex0_core::session::RuntimeSessionStatus::Active,
                 1_700_000_000_010,
             )
             .await?;

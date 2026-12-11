@@ -57,7 +57,7 @@ impl CredentialProvider for EnvCredentialProvider {
 }
 
 /// Dependency-inversion boundary for OS desktop keyring lookups.
-pub trait KeyringBackend: Send + Sync {
+pub(crate) trait KeyringBackend: Send + Sync {
     /// Looks up a secret stored under `(service, account)`.
     fn get_password(&self, service: &str, account: &str)
     -> Result<Option<SecretString>, CoreError>;
@@ -65,7 +65,7 @@ pub trait KeyringBackend: Send + Sync {
 
 /// Native OS keyring implementation backed by the `keyring` crate (no OpenSSL).
 #[derive(Debug, Default, Clone, Copy)]
-pub struct OsKeyringBackend;
+pub(crate) struct OsKeyringBackend;
 
 impl KeyringBackend for OsKeyringBackend {
     fn get_password(
@@ -98,7 +98,7 @@ impl KeyringBackend for OsKeyringBackend {
 
 /// Resolved credential paired with a safe, non-secret origin label.
 #[derive(Clone)]
-pub struct ResolvedCredential {
+pub(crate) struct ResolvedCredential {
     /// Safe human-readable source identifier (never contains the secret value).
     pub source: String,
     /// Resolved secret value wrapped for automatic zeroization.
@@ -140,7 +140,7 @@ impl fmt::Debug for BrokerCredentialResolver {
 impl BrokerCredentialResolver {
     /// Creates a credential resolver backed by `keyring`.
     #[must_use]
-    pub fn new(keyring: Arc<dyn KeyringBackend>) -> Self {
+    pub(crate) fn new(keyring: Arc<dyn KeyringBackend>) -> Self {
         Self {
             env_provider: EnvCredentialProvider,
             keyring,
@@ -152,7 +152,7 @@ impl BrokerCredentialResolver {
     ///
     /// Returns `Ok(None)` when the server configures no credential sources.
     /// Every resolved secret is immediately registered in `redactor`.
-    pub async fn resolve_optional(
+    pub(crate) async fn resolve_optional(
         &self,
         server_name: &str,
         server: &McpServerConfig,

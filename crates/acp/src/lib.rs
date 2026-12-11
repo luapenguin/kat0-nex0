@@ -14,6 +14,7 @@ mod commands;
 mod config_options;
 mod debug_log;
 mod elicitation;
+mod errors;
 mod fs_bridge;
 mod mcp_bridge;
 mod permissions;
@@ -25,7 +26,5 @@ mod terminal_stream;
 mod unstable_v2;
 mod updates;
 
-pub use debug_log::{
-    DebugTraceRecord, MAX_RING_BUFFER_ENTRIES, TwoHopDebugLog, read_session_trace_records,
-};
+pub use debug_log::{DebugTraceRecord, TwoHopDebugLog, read_session_trace_records};
 pub use server::AcpServer;

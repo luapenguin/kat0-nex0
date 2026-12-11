@@ -4,10 +4,11 @@
 //! transports for deterministic contract tests).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[cfg(not(feature = "acp-unstable-v2"))]
 use agent_client_protocol::schema::ProtocolVersion;
@@ -24,8 +25,14 @@ use kat0_nex0_context::{
     read_peak_rss_kb,
 };
 use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
-use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config, PayloadLimits};
+use kat0_nex0_core::config::{
+    ClientForwardedMcpPolicy, Nex0Config, PayloadLimits, ToolDiscoveryMode,
+};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError,
+    build_notification, build_response_err, build_response_ok, parse_frame,
+};
 use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp_server_names};
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTracer};
@@ -37,16 +44,13 @@ use kat0_nex0_core::runtime::{
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
-    RuntimeId, SessionEvent, SessionId, TaskItem, TaskStatus, TokenBudget, TokenMetricRecord,
-    TokenSavingsBreakdown, ToolOutputRef, TurnId, TurnState, WorkspaceSnapshot,
+    RuntimeId, RuntimeSessionStatus, SessionEvent, SessionId, TaskItem, TaskStatus, TokenBudget,
+    TokenMetricRecord, TokenSavingsBreakdown, ToolOutputRef, TurnId, TurnState, WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::NewSessionEvent;
-use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager};
-use kat0_nex0_runtimes::jsonrpc::{
-    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, InboundFrame, JsonRpcError,
-    build_notification, build_response_err, build_response_ok, parse_frame, read_bounded_line,
-    write_bounded_frame,
-};
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_core::traits::{NewSessionEvent, PromptCompressor};
+use kat0_nex0_mcp::{BrokerCredentialResolver, LocalMcpManager, LocalMcpStartOptions};
+use kat0_nex0_runtimes::jsonrpc::{read_bounded_line, write_bounded_frame};
 use kat0_nex0_runtimes::{
     AgentRegistry, UnifiedCatalog, capture_workspace_snapshot, probe_configured_runtimes,
     resolve_linked_git_worktree,
@@ -65,11 +69,12 @@ use crate::config_options::{
     build_config_options_json,
 };
 use crate::elicitation::ElicitationBroker;
+use crate::errors::{core_to_rpc, core_to_rpc_with_config};
 use crate::fs_bridge::{ClientFsBridge, resolve_contained_workspace_path};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
 };
-use crate::permissions::WorkspacePermissionManager;
+use crate::permissions::{PermissionManagerInit, WorkspacePermissionManager};
 use crate::session_lifecycle::{
     handle_session_close, handle_session_fork, handle_session_list, handle_session_resume,
     handle_session_set_title, maybe_auto_title_session,
@@ -88,6 +93,16 @@ const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Embedded text resources larger than this threshold are spilled to
 /// `payload_blobs` (`blake3`) when persisting `UserPrompt` in `session_events`.
 const RESOURCE_SPILL_THRESHOLD_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length for synthesized blocked task titles and tool output previews.
+const MAX_COMPACT_PREVIEW_BYTES: usize = 160;
+/// Maximum UTF-8 byte length for persisted per-turn tool activity summaries.
+const MAX_TOOL_SUMMARY_BYTES: usize = 1_536;
+/// Number of intermediary meta-tools advertised in progressive MCP discovery mode.
+const PROGRESSIVE_DISCOVERY_META_TOOL_COUNT: usize = 3;
+/// Conservative average schema token footprint saved per hidden upstream MCP tool.
+const ESTIMATED_TOKENS_PER_MCP_SCHEMA: usize = 120;
+/// Maximum UTF-8 byte length for spilled payload previews included in handoffs.
+const MAX_PAYLOAD_REF_PREVIEW_BYTES: usize = 120;
 
 #[derive(Debug)]
 pub(crate) struct ActiveTurn {
@@ -186,11 +201,11 @@ impl LogicalSessionState {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct ServerState {
     pub(crate) config: Nex0Config,
     pub(crate) store: AsyncSqliteStore,
     pub(crate) registry: AgentRegistry,
+    pub(crate) compressor: Arc<dyn PromptCompressor>,
     pub(crate) redactor: SharedRedactor,
     pub(crate) catalog: Mutex<Option<UnifiedCatalog>>,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
@@ -208,6 +223,28 @@ pub(crate) struct ServerState {
     pub(crate) next_session_seq: AtomicU64,
     pub(crate) next_turn_seq: AtomicU64,
     pub(crate) next_compaction_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for ServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerState")
+            .field("registry", &self.registry)
+            .field("initialized", &self.initialized.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+fn build_configured_compressor(config: &Nex0Config) -> Arc<dyn PromptCompressor> {
+    if config
+        .context
+        .compression
+        .backend
+        .eq_ignore_ascii_case("noop")
+    {
+        Arc::new(NoopCompressor)
+    } else {
+        Arc::new(Llmlingua2Compressor::local_default())
+    }
 }
 
 /// Frontend ACP v1 server bridging Zed (or any ACP client) to `kat0-nex0`'s
@@ -244,6 +281,7 @@ impl AcpServer {
         config_path: Option<PathBuf>,
         db_path: Option<PathBuf>,
     ) -> Self {
+        let compressor = build_configured_compressor(&config);
         let max_parallel_agents = config.orchestrator.max_parallel_agents;
         let shared_redactor = tracer.shared_redactor();
         let initial_redactor: SharedRedactor = redactor.into();
@@ -253,6 +291,7 @@ impl AcpServer {
                 config,
                 store,
                 registry,
+                compressor,
                 redactor: shared_redactor,
                 catalog: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
@@ -273,6 +312,16 @@ impl AcpServer {
             }),
             tracer,
         }
+    }
+
+    /// Overrides the injected [`PromptCompressor`] used for non-critical handoff
+    /// narrative compression (for custom backends or deterministic tests).
+    #[must_use]
+    pub fn with_compressor(mut self, compressor: Arc<dyn PromptCompressor>) -> Self {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            state.compressor = compressor;
+        }
+        self
     }
 
     /// Serves ACP JSON-RPC 2.0 over process `stdin` / `stdout` until `EOF`,
@@ -322,18 +371,18 @@ impl AcpServer {
             self.state.config.limits,
             self.state.redactor.clone(),
         ));
-        let perm_manager = Arc::new(WorkspacePermissionManager::new(
-            self.state.config.permissions.clone(),
-            self.state.config.workspace.clone(),
-            self.state.config.limits,
-            self.state.store.clone(),
-            self.state.redactor.clone(),
-            Arc::clone(&outbound_rpc),
-            out_tx.clone(),
-            Arc::clone(&self.state.client_capabilities),
-            Some(fs_bridge),
+        let perm_manager = Arc::new(WorkspacePermissionManager::new(PermissionManagerInit {
+            permissions_cfg: self.state.config.permissions.clone(),
+            workspace_cfg: self.state.config.workspace.clone(),
+            limits: self.state.config.limits,
+            store: self.state.store.clone(),
+            redactor: self.state.redactor.clone(),
+            rpc: Arc::clone(&outbound_rpc),
+            out_tx: out_tx.clone(),
+            client_capabilities: Arc::clone(&self.state.client_capabilities),
+            client_fs: Some(fs_bridge),
             elicitation_broker,
-        ));
+        }));
         {
             let mut slot = self.state.permission_manager.write().await;
             *slot = Some(perm_manager);
@@ -350,17 +399,17 @@ impl AcpServer {
             Arc::clone(&self.state.active_turn_attribution),
         ));
         let cred_resolver = BrokerCredentialResolver::default();
-        match LocalMcpManager::start(
-            &self.state.config,
-            Some(self.state.store.clone()),
-            &self.state.redactor,
-            &cred_resolver,
+        match LocalMcpManager::start(LocalMcpStartOptions {
+            config: &self.state.config,
+            store: Some(Arc::new(self.state.store.clone())),
+            redactor: &self.state.redactor,
+            credential_resolver: &cred_resolver,
             prompter,
             recorder,
-            None,
-            self.state.config_path.clone(),
-            self.state.db_path.clone(),
-        )
+            self_binary: None,
+            config_path: self.state.config_path.clone(),
+            db_path: self.state.db_path.clone(),
+        })
         .await
         {
             Ok((manager, report)) => {
@@ -785,10 +834,10 @@ impl AcpServer {
         }
 
         let seq = self.state.next_session_seq.fetch_add(1, Ordering::Relaxed);
-        let nonce = random_session_nonce()
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        let nonce =
+            random_session_nonce().map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
         let session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
 
         if let Some(ref tp) = traceparent {
             tracing::debug!(
@@ -802,7 +851,7 @@ impl AcpServer {
             .store
             .ensure_session(session_id.clone(), Some(cwd.clone()), now_epoch_ms())
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
 
         let negotiated_caps = *self.state.client_capabilities.read().await;
         let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
@@ -883,7 +932,7 @@ impl AcpServer {
             .store
             .list_sessions()
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
         if !known_sessions.contains(&session_id) {
             return Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
@@ -897,7 +946,7 @@ impl AcpServer {
             .store
             .list_events_after(session_id.clone(), None)
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
         for event in events {
             let update = match event.kind {
                 EventKind::UserPrompt => Some(SessionUpdate::UserMessageChunk(ContentChunk::new(
@@ -924,7 +973,7 @@ impl AcpServer {
             .store
             .list_runtime_sessions(session_id.clone())
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
 
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
             mcp_mgr
@@ -937,7 +986,7 @@ impl AcpServer {
             .store
             .get_session_summary(session_id.clone())
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
         let has_existing_title = persisted_summary
             .as_ref()
             .and_then(|s| s.title.as_ref())
@@ -967,7 +1016,7 @@ impl AcpServer {
             entry.cwd = cwd;
             entry.additional_roots = root_set.additional().to_vec();
             for (handle, status) in persisted_runtime_sessions {
-                if status == "active" {
+                if status == RuntimeSessionStatus::Active {
                     entry
                         .native_sessions
                         .entry(handle.runtime_id.clone())
@@ -1163,11 +1212,11 @@ impl AcpServer {
                         .upsert_runtime_session(
                             session_id.clone(),
                             native_handle.clone(),
-                            "lost",
+                            RuntimeSessionStatus::Lost,
                             now_epoch_ms(),
                         )
                         .await
-                        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                        .map_err(|err| core_to_rpc(&err, &self.state.redactor))?;
                     lost_native = Some(native_handle.clone());
                 }
                 Err(err) => {
@@ -1449,10 +1498,9 @@ async fn execute_session_prompt(
 
     let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
     let turn_id = TurnId::new(format!("turn-{turn_seq}"))
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    let (cwd, model, reasoning, mode, compression_enabled, force_fresh_handoff, existing_native) =
-        reserve_turn_slot(state, &session_id, &turn_id).await?;
+    let reserved = reserve_turn_slot(state, &session_id, &turn_id).await?;
 
     let negotiated_caps = *state.client_capabilities.read().await;
     emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
@@ -1462,17 +1510,13 @@ async fn execute_session_prompt(
         out_tx,
         session_id.clone(),
         turn_id,
-        cwd,
-        model,
-        reasoning,
-        mode,
-        compression_enabled,
-        force_fresh_handoff,
-        existing_native,
-        prompt_text,
-        prompt_images,
-        prompt_resources,
-        traceparent,
+        reserved,
+        PromptPayload {
+            text: prompt_text,
+            images: prompt_images,
+            resources: prompt_resources,
+            traceparent,
+        },
     )
     .await;
 
@@ -1491,15 +1535,22 @@ async fn execute_session_prompt(
     result
 }
 
-type ReservedTurnContext = (
-    CanonicalWorkspaceRoot,
-    kat0_nex0_core::runtime::ModelDescriptor,
-    Option<String>,
-    Option<String>,
-    bool,
-    bool,
-    Option<NativeSessionHandle>,
-);
+struct ReservedTurnPlan {
+    cwd: CanonicalWorkspaceRoot,
+    model: kat0_nex0_core::runtime::ModelDescriptor,
+    reasoning: Option<String>,
+    mode: Option<String>,
+    compression_enabled: bool,
+    force_fresh_handoff: bool,
+    existing_native: Option<NativeSessionHandle>,
+}
+
+struct PromptPayload {
+    text: String,
+    images: Vec<PromptImage>,
+    resources: Vec<PromptResource>,
+    traceparent: Option<TraceParent>,
+}
 
 /// Acquires the exclusive turn slot for `session_id` with bounded "Send now"
 /// cancel-drain waiting (`CANCEL_DRAIN_TIMEOUT`) and optional bounded FIFO
@@ -1508,7 +1559,7 @@ async fn reserve_turn_slot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
     turn_id: &TurnId,
-) -> Result<ReservedTurnContext, JsonRpcError> {
+) -> Result<ReservedTurnPlan, JsonRpcError> {
     let max_queued = state.config.session.max_queued_prompts;
     let queue_timeout = Duration::from_secs(state.config.orchestrator.turn_max_timeout_secs);
     let mut queued_slot_held = false;
@@ -1540,15 +1591,15 @@ async fn reserve_turn_slot(
                 let existing = session.native_sessions.get(&model.runtime_id).cloned();
                 let fresh = session.selection.force_fresh_handoff;
                 session.selection.force_fresh_handoff = false;
-                return Ok((
-                    session.cwd.clone(),
+                return Ok(ReservedTurnPlan {
+                    cwd: session.cwd.clone(),
                     model,
-                    session.selection.reasoning.clone(),
-                    session.selection.mode.clone(),
-                    session.selection.compression_enabled,
-                    fresh,
-                    existing,
-                ));
+                    reasoning: session.selection.reasoning.clone(),
+                    mode: session.selection.mode.clone(),
+                    compression_enabled: session.selection.compression_enabled,
+                    force_fresh_handoff: fresh,
+                    existing_native: existing,
+                });
             }
 
             if session.lifecycle.is_cancelling() {
@@ -1613,24 +1664,29 @@ async fn reserve_turn_slot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_reserved_prompt(
     state: &Arc<ServerState>,
     out_tx: &mpsc::Sender<Value>,
     session_id: SessionId,
     turn_id: TurnId,
-    cwd: CanonicalWorkspaceRoot,
-    model: kat0_nex0_core::runtime::ModelDescriptor,
-    reasoning: Option<String>,
-    mode: Option<String>,
-    compression_enabled: bool,
-    force_fresh_handoff: bool,
-    existing_native: Option<NativeSessionHandle>,
-    prompt_text: String,
-    prompt_images: Vec<PromptImage>,
-    prompt_resources: Vec<PromptResource>,
-    traceparent: Option<TraceParent>,
+    plan: ReservedTurnPlan,
+    payload: PromptPayload,
 ) -> Result<Value, JsonRpcError> {
+    let ReservedTurnPlan {
+        cwd,
+        model,
+        reasoning,
+        mode,
+        compression_enabled,
+        force_fresh_handoff,
+        existing_native,
+    } = plan;
+    let PromptPayload {
+        text: prompt_text,
+        images: prompt_images,
+        resources: prompt_resources,
+        traceparent,
+    } = payload;
     let Some(adapter) = state.registry.adapter(&model.runtime_id) else {
         return Err(JsonRpcError::new(
             ERR_INTERNAL,
@@ -1666,14 +1722,16 @@ async fn execute_reserved_prompt(
     let mut active_handoff = build_handoff_if_needed(
         state,
         out_tx,
-        &session_id,
-        &model.runtime_id,
-        &prompt_text,
-        active_workspace.as_ref(),
-        force_fresh_handoff,
-        existing_native.is_none() || force_fresh_handoff,
-        compression_enabled,
-        None,
+        HandoffBuildRequest {
+            session_id: &session_id,
+            runtime_id: &model.runtime_id,
+            prompt_text: &prompt_text,
+            active_workspace: active_workspace.as_ref(),
+            force_reconstruct: force_fresh_handoff,
+            ignore_checkpoint: existing_native.is_none() || force_fresh_handoff,
+            compression_enabled,
+            exclude_event_id: None,
+        },
     )
     .await?;
 
@@ -1692,7 +1750,7 @@ async fn execute_reserved_prompt(
                 created_at_ms: now_epoch_ms(),
             })
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     }
 
     // 3. Persist attached images and oversized embedded `@` resources in payload_blobs
@@ -1706,7 +1764,7 @@ async fn execute_reserved_prompt(
             .store
             .put_payload_blob(blob)
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
         attachment_refs.push(format!(
             "[image: {}, ~{} bytes, payload_ref:{}]",
             img.mime_type(),
@@ -1723,7 +1781,7 @@ async fn execute_reserved_prompt(
                     .store
                     .put_payload_blob(blob)
                     .await
-                    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                    .map_err(|err| core_to_rpc(&err, &state.redactor))?;
                 attachment_refs.push(format!(
                     "[embedded_resource: {}, {} bytes, payload_ref:{}]",
                     res.uri(),
@@ -1768,7 +1826,7 @@ async fn execute_reserved_prompt(
             created_at_ms: now_epoch_ms(),
         })
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     maybe_auto_title_session(state, out_tx, &session_id, &prompt_text).await;
     let stream_message_id = format!("msg-ev-{}", user_prompt_event.event_id.0);
@@ -1856,11 +1914,11 @@ async fn execute_reserved_prompt(
                             .upsert_runtime_session(
                                 session_id.clone(),
                                 handle.clone(),
-                                "lost",
+                                RuntimeSessionStatus::Lost,
                                 now_epoch_ms(),
                             )
                             .await
-                            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
                         let started = start_and_register_native_session(
                             state,
@@ -1897,14 +1955,16 @@ async fn execute_reserved_prompt(
                         let reconstructed = build_handoff_if_needed(
                             state,
                             out_tx,
-                            &session_id,
-                            &model.runtime_id,
-                            &prompt_text,
-                            active_workspace.as_ref(),
-                            true,
-                            true,
-                            compression_enabled,
-                            Some(user_prompt_event.event_id),
+                            HandoffBuildRequest {
+                                session_id: &session_id,
+                                runtime_id: &model.runtime_id,
+                                prompt_text: &prompt_text,
+                                active_workspace: active_workspace.as_ref(),
+                                force_reconstruct: true,
+                                ignore_checkpoint: true,
+                                compression_enabled,
+                                exclude_event_id: Some(user_prompt_event.event_id),
+                            },
                         )
                         .await?;
                         if let Some((pkg, _backend)) = &reconstructed {
@@ -1922,7 +1982,7 @@ async fn execute_reserved_prompt(
                                     created_at_ms: now_epoch_ms(),
                                 })
                                 .await
-                                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                                .map_err(|err| core_to_rpc(&err, &state.redactor))?;
                         }
                         active_handoff = reconstructed;
                         (started, verified, eff_reasoning, eff_mode)
@@ -2053,16 +2113,16 @@ async fn execute_reserved_prompt(
     let outcome = match adapter
         .run_turn(
             input,
-            make_turn_sink(
-                negotiated_caps,
+            make_turn_sink(TurnSinkContext {
+                caps: negotiated_caps,
                 out_tx,
-                &session_id,
-                &cwd,
-                state.config.limits,
-                &turn_redactor,
-                &activity,
-                stream_message_id.clone(),
-            ),
+                session_id: &session_id,
+                cwd: &cwd,
+                limits: state.config.limits,
+                redactor: &turn_redactor,
+                tracker: &activity,
+                message_id: stream_message_id.clone(),
+            }),
         )
         .await
     {
@@ -2092,11 +2152,11 @@ async fn execute_reserved_prompt(
                 .upsert_runtime_session(
                     session_id.clone(),
                     native_session.clone(),
-                    "lost",
+                    RuntimeSessionStatus::Lost,
                     now_epoch_ms(),
                 )
                 .await
-                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
             native_session = start_and_register_native_session(
                 state,
@@ -2119,14 +2179,16 @@ async fn execute_reserved_prompt(
             let reconstructed = build_handoff_if_needed(
                 state,
                 out_tx,
-                &session_id,
-                &model.runtime_id,
-                &prompt_text,
-                active_workspace.as_ref(),
-                true,
-                true,
-                compression_enabled,
-                Some(user_prompt_event.event_id),
+                HandoffBuildRequest {
+                    session_id: &session_id,
+                    runtime_id: &model.runtime_id,
+                    prompt_text: &prompt_text,
+                    active_workspace: active_workspace.as_ref(),
+                    force_reconstruct: true,
+                    ignore_checkpoint: true,
+                    compression_enabled,
+                    exclude_event_id: Some(user_prompt_event.event_id),
+                },
             )
             .await?;
 
@@ -2145,7 +2207,7 @@ async fn execute_reserved_prompt(
                         created_at_ms: now_epoch_ms(),
                     })
                     .await
-                    .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                    .map_err(|err| core_to_rpc(&err, &state.redactor))?;
             }
 
             let retry_handoff_context = reconstructed.as_ref().map(|(pkg, _)| pkg.rendered.clone());
@@ -2171,21 +2233,19 @@ async fn execute_reserved_prompt(
             adapter
                 .run_turn(
                     retry_input,
-                    make_turn_sink(
-                        negotiated_caps,
+                    make_turn_sink(TurnSinkContext {
+                        caps: negotiated_caps,
                         out_tx,
-                        &session_id,
-                        &cwd,
-                        state.config.limits,
-                        &turn_redactor,
-                        &activity,
-                        stream_message_id.clone(),
-                    ),
+                        session_id: &session_id,
+                        cwd: &cwd,
+                        limits: state.config.limits,
+                        redactor: &turn_redactor,
+                        tracker: &activity,
+                        message_id: stream_message_id.clone(),
+                    }),
                 )
                 .await
-                .map_err(|err| {
-                    format_actionable_runtime_error(&state.config, &turn_redactor, err)
-                })?
+                .map_err(|err| core_to_rpc_with_config(&err, &state.config, &state.redactor))?
         }
         Err(err) => {
             if let CoreError::RuntimeAuthRequired { ref runtime, .. } = err {
@@ -2216,10 +2276,10 @@ async fn execute_reserved_prompt(
                 )
                 .await;
             }
-            return Err(format_actionable_runtime_error(
+            return Err(core_to_rpc_with_config(
+                &err,
                 &state.config,
-                &turn_redactor,
-                err,
+                &state.redactor,
             ));
         }
     };
@@ -2255,7 +2315,7 @@ async fn execute_reserved_prompt(
                 created_at_ms: now_epoch_ms(),
             })
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
         last_event_id = assistant_event.event_id;
     }
 
@@ -2279,7 +2339,7 @@ async fn execute_reserved_prompt(
                 created_at_ms: now_epoch_ms(),
             })
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
         last_event_id = tool_summary_event.event_id;
     }
 
@@ -2305,7 +2365,7 @@ async fn execute_reserved_prompt(
         }
     } else if outcome.state != TurnState::Completed {
         let single_line = user_prompt_event.content.replace(['\r', '\n'], " ");
-        let safe_title = truncate_utf8(single_line.trim(), 160).to_owned();
+        let safe_title = truncate_utf8(single_line.trim(), MAX_COMPACT_PREVIEW_BYTES).to_owned();
         if !safe_title.is_empty() {
             let _ = state
                 .store
@@ -2331,7 +2391,7 @@ async fn execute_reserved_prompt(
                 updated_at_ms: now_epoch_ms(),
             })
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     }
 
     // 8. Record disaggregated token telemetry strictly separating estimated handoff
@@ -2409,35 +2469,6 @@ fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
         .unwrap_or_else(|| format!("{runtime} login"))
 }
 
-fn format_actionable_runtime_error(
-    config: &Nex0Config,
-    redactor: &SecretRedactor,
-    err: CoreError,
-) -> JsonRpcError {
-    match err {
-        CoreError::RuntimeAuthRequired { runtime, detail } => {
-            let safe = redactor.redact(&detail);
-            let login_cmd = runtime_login_command(config, &runtime);
-            JsonRpcError::new(
-                ERR_INTERNAL,
-                format!(
-                    "runtime '{runtime}' requires authentication ({safe}). Action: run '{login_cmd}' in your terminal or select another authenticated runtime."
-                ),
-            )
-        }
-        CoreError::RuntimeQuotaExhausted { runtime, detail } => {
-            let safe = redactor.redact(&detail);
-            JsonRpcError::new(
-                ERR_INTERNAL,
-                format!(
-                    "runtime '{runtime}' quota or rate limit exceeded ({safe}). Action: switch to another model/runtime in the selector or wait for quota reset."
-                ),
-            )
-        }
-        other => JsonRpcError::new(ERR_INTERNAL, redactor.redact(&other.to_string())),
-    }
-}
-
 async fn start_and_register_native_session(
     state: &Arc<ServerState>,
     adapter: &dyn kat0_nex0_core::runtime::RuntimeAdapter,
@@ -2469,17 +2500,17 @@ async fn start_and_register_native_session(
     let started = adapter
         .start_session(session_id, cwd, model_id, reasoning, &injections, &sandbox)
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc_with_config(&err, &state.config, &state.redactor))?;
     state
         .store
         .upsert_runtime_session(
             session_id.clone(),
             started.clone(),
-            "active",
+            RuntimeSessionStatus::Active,
             now_epoch_ms(),
         )
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let mut sessions = state.sessions.lock().await;
     if let Some(session) = sessions.get_mut(session_id) {
         session
@@ -2551,7 +2582,10 @@ impl TurnActivitySnapshot {
             }
         }
         let joined = lines.join("\n");
-        Some((truncate_utf8(&joined, 1_536).to_owned(), had_failure))
+        Some((
+            truncate_utf8(&joined, MAX_TOOL_SUMMARY_BYTES).to_owned(),
+            had_failure,
+        ))
     }
 }
 
@@ -2608,7 +2642,7 @@ impl TurnActivityTracker {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let preview = output.map(|o| {
             let single = o.replace(['\r', '\n'], " ");
-            truncate_utf8(single.trim(), 160).to_owned()
+            truncate_utf8(single.trim(), MAX_COMPACT_PREVIEW_BYTES).to_owned()
         });
         if let Some(existing) = guard.tools.iter_mut().find(|t| t.call_id == call_id) {
             if let Some(t) = title {
@@ -2730,17 +2764,28 @@ fn sanitize_tool_diff(
     Some(ToolCallContent::Diff(acp_diff))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_turn_sink(
+struct TurnSinkContext<'a> {
     caps: NegotiatedClientCapabilities,
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    cwd: &CanonicalWorkspaceRoot,
+    out_tx: &'a mpsc::Sender<Value>,
+    session_id: &'a SessionId,
+    cwd: &'a CanonicalWorkspaceRoot,
     limits: PayloadLimits,
-    redactor: &SecretRedactor,
-    tracker: &TurnActivityTracker,
+    redactor: &'a SecretRedactor,
+    tracker: &'a TurnActivityTracker,
     message_id: String,
-) -> TurnEventSink {
+}
+
+fn make_turn_sink(ctx: TurnSinkContext<'_>) -> TurnEventSink {
+    let TurnSinkContext {
+        caps,
+        out_tx,
+        session_id,
+        cwd,
+        limits,
+        redactor,
+        tracker,
+        message_id,
+    } = ctx;
     let chunk_tx = out_tx.clone();
     let acp_session_id = AcpSessionId::new(session_id.as_str());
     let sink_cwd = cwd.clone();
@@ -2966,7 +3011,7 @@ async fn capture_and_record_workspace_drift(
         .store
         .latest_workspace_snapshot(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let drifted = prev_snap
         .as_ref()
@@ -2977,7 +3022,7 @@ async fn capture_and_record_workspace_drift(
             .store
             .record_workspace_snapshot(latest_snap)
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?
     } else {
         latest_snap
     };
@@ -2997,7 +3042,7 @@ async fn capture_and_record_workspace_drift(
                 created_at_ms: now_epoch_ms(),
             })
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     }
 
     let has_git_info = effective_snap.git_head.is_some()
@@ -3015,19 +3060,32 @@ fn selected_compressor_label(config: &Nex0Config) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_handoff_if_needed(
-    state: &Arc<ServerState>,
-    out_tx: &mpsc::Sender<Value>,
-    session_id: &SessionId,
-    runtime_id: &RuntimeId,
-    prompt_text: &str,
-    active_workspace: Option<&WorkspaceSnapshot>,
+struct HandoffBuildRequest<'a> {
+    session_id: &'a SessionId,
+    runtime_id: &'a RuntimeId,
+    prompt_text: &'a str,
+    active_workspace: Option<&'a WorkspaceSnapshot>,
     force_reconstruct: bool,
     ignore_checkpoint: bool,
     compression_enabled: bool,
     exclude_event_id: Option<EventId>,
+}
+
+async fn build_handoff_if_needed(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    req: HandoffBuildRequest<'_>,
 ) -> Result<Option<(HandoffPackage, String)>, JsonRpcError> {
+    let HandoffBuildRequest {
+        session_id,
+        runtime_id,
+        prompt_text,
+        active_workspace,
+        force_reconstruct,
+        ignore_checkpoint,
+        compression_enabled,
+        exclude_event_id,
+    } = req;
     if !state.config.session.context_handoff && !force_reconstruct {
         return Ok(None);
     }
@@ -3039,7 +3097,7 @@ async fn build_handoff_if_needed(
             .store
             .get_checkpoint(session_id.clone(), runtime_id.clone())
             .await
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?
+            .map_err(|err| core_to_rpc(&err, &state.redactor))?
     };
 
     let min_confirmed = checkpoint
@@ -3053,7 +3111,7 @@ async fn build_handoff_if_needed(
         .store
         .list_events_after(session_id.clone(), None)
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     if let Some(excluded) = exclude_event_id {
         all_events.retain(|ev| ev.event_id != excluded);
@@ -3076,7 +3134,7 @@ async fn build_handoff_if_needed(
         .store
         .list_tasks(session_id.clone())
         .await
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
     let retrieved_events = if state.config.context.retrieval.enabled && min_confirmed > 0 {
         state
@@ -3116,21 +3174,22 @@ async fn build_handoff_if_needed(
         .iter()
         .any(|ev| ev.kind == EventKind::WorkspaceDiff);
 
-    let mcp_progressive_saved_tokens =
-        if state.config.mcp.enabled && state.config.mcp.tool_discovery == "progressive" {
-            match state.mcp_manager.read().await.as_ref() {
-                Some(mgr) => mgr
-                    .discovered_tool_count()
-                    .saturating_sub(3)
-                    .saturating_mul(120),
-                None => 0,
-            }
-        } else {
-            0
-        };
+    let mcp_progressive_saved_tokens = if state.config.mcp.enabled
+        && state.config.mcp.tool_discovery == ToolDiscoveryMode::Progressive
+    {
+        match state.mcp_manager.read().await.as_ref() {
+            Some(mgr) => mgr
+                .discovered_tool_count()
+                .saturating_sub(PROGRESSIVE_DISCOVERY_META_TOOL_COUNT)
+                .saturating_mul(ESTIMATED_TOKENS_PER_MCP_SCHEMA),
+            None => 0,
+        }
+    } else {
+        0
+    };
 
     let budget = TokenBudget::new(state.config.context.max_handoff_tokens)
-        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
     let deduplicate = state.config.context.deduplicate;
     let use_local_llmlingua = compression_enabled
         && !state
@@ -3144,6 +3203,7 @@ async fn build_handoff_if_needed(
     } else {
         "noop".to_owned()
     };
+    let injected_compressor = Arc::clone(&state.compressor);
     let session_id_owned = session_id.clone();
     let runtime_id_owned = runtime_id.clone();
     let workspace_owned = if delta_has_workspace_diff {
@@ -3169,8 +3229,7 @@ async fn build_handoff_if_needed(
             mcp_progressive_saved_tokens,
         };
         if use_local_llmlingua {
-            let compressor = Llmlingua2Compressor::local_default();
-            builder.build(input, &compressor)
+            builder.build(input, injected_compressor.as_ref())
         } else {
             builder.build(input, &NoopCompressor)
         }
@@ -3265,7 +3324,7 @@ async fn collect_payload_refs_from_events(
                 && let Ok(Some(blob)) = store.get_payload_blob(hash.clone()).await
             {
                 let full_text = String::from_utf8_lossy(&blob.content_bytes);
-                let preview = truncate_utf8(&full_text, 120).to_owned();
+                let preview = truncate_utf8(&full_text, MAX_PAYLOAD_REF_PREVIEW_BYTES).to_owned();
                 let full_tokens = count_tokens(&full_text);
                 let preview_tokens = count_tokens(&preview);
                 saved_tokens =
@@ -3509,15 +3568,84 @@ pub(crate) fn random_session_nonce() -> Result<String, CoreError> {
         .map_err(|err| CoreError::Runtime(format!("CSPRNG failed for session id: {err}")))?;
     let mut out = String::with_capacity(16);
     for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
 }
 
-pub(crate) fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    struct CountingCompressor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PromptCompressor for CountingCompressor {
+        fn compress(&self, text: &str, _budget: TokenBudget) -> Result<String, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("[injected] {text}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_server_uses_injected_prompt_compressor_in_handoffs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let registry = AgentRegistry::with_adapters(Vec::new(), 300, Some(Arc::new(store.clone())));
+        let redactor = SharedRedactor::default();
+        let tracer = WireTracer::new(false, 2048, redactor.clone())?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = AcpServer::new(
+            Nex0Config::default(),
+            store.clone(),
+            registry,
+            redactor,
+            tracer,
+        )
+        .with_compressor(Arc::new(CountingCompressor {
+            calls: Arc::clone(&calls),
+        }));
+
+        let sid = SessionId::new("sess-injected-comp")?;
+        let rt = RuntimeId::new("codex")?;
+        store.ensure_session(sid.clone(), None, 1_000).await?;
+        store
+            .append_event(NewSessionEvent {
+                session_id: sid.clone(),
+                turn_id: TurnId::new("t-1")?,
+                runtime_id: rt.clone(),
+                model_id: None,
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Compressible,
+                content: "Verbose narrative context ".repeat(40),
+                created_at_ms: 1_001,
+            })
+            .await?;
+
+        let (out_tx, _out_rx) = mpsc::channel::<Value>(16);
+        let built = build_handoff_if_needed(
+            &server.state,
+            &out_tx,
+            HandoffBuildRequest {
+                session_id: &sid,
+                runtime_id: &rt,
+                prompt_text: "continue",
+                active_workspace: None,
+                force_reconstruct: true,
+                ignore_checkpoint: true,
+                compression_enabled: true,
+                exclude_event_id: None,
+            },
+        )
+        .await
+        .map_err(|e| e.message)?
+        .ok_or("expected handoff package")?;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(built.0.rendered.contains("[injected]"));
+        Ok(())
+    }
 }

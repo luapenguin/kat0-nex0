@@ -29,14 +29,16 @@ use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::PermissionDecision;
 
 pub use broker::{
-    BROKER_SESSION_TOKEN_ENV, DenyOnAskPrompter, LocalHttpBroker, McpApprovalOutcome,
-    McpApprovalRequest, McpBrokerService, McpBrokerServiceConfig, McpDiscoveryMode,
-    McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder, serve_stdio_bridge,
+    DenyOnAskPrompter, LocalHttpBroker, McpApprovalOutcome, McpApprovalRequest, McpBrokerService,
+    McpBrokerServiceConfig, McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
+    serve_stdio_bridge,
 };
 pub use bypass::{DuplicateMcpWarning, detect_duplicate_mcp_configs};
 pub use client::{McpToolInvocationResult, McpUpstreamClient, ToolRegistry};
 pub use credentials::{BrokerCredentialResolver, EnvCredentialProvider};
-pub use manager::{LocalMcpManager, LocalMcpStartupReport, build_local_upstream_client};
+pub use manager::{
+    LocalMcpManager, LocalMcpStartOptions, LocalMcpStartupReport, build_local_upstream_client,
+};
 
 /// Reserved intermediary tool names for progressive MCP tool discovery.
 pub const PROGRESSIVE_SEARCH_TOOL: &str = "nex0_search_tools";
@@ -45,9 +47,9 @@ pub const PROGRESSIVE_DESCRIBE_TOOL: &str = "nex0_describe_tool";
 /// Reserved intermediary tool name to invoke an authorized MCP tool.
 pub const PROGRESSIVE_CALL_TOOL: &str = "nex0_call_tool";
 /// Built-in read-only local MCP tool to search the active session's FTS5 event history.
-pub const SESSION_RECALL_TOOL: &str = "session_recall";
+pub(crate) const SESSION_RECALL_TOOL: &str = "session_recall";
 /// Built-in read-only local MCP tool to resolve a `payload_ref:<hash>` belonging to the active session.
-pub const RESOLVE_PAYLOAD_REF_TOOL: &str = "resolve_payload_ref";
+pub(crate) const RESOLVE_PAYLOAD_REF_TOOL: &str = "resolve_payload_ref";
 
 /// Validated local listener binding for the local MCP broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,12 +356,12 @@ mod tests {
         let service = McpBrokerService::new(
             registry,
             McpBrokerServiceConfig {
-                discovery_mode: McpDiscoveryMode::Progressive,
+                discovery_mode: kat0_nex0_core::config::ToolDiscoveryMode::Progressive,
                 permissions: McpPermissions::default(),
                 limits: PayloadLimits::default(),
             },
             redactor,
-            Some(store.clone()),
+            Some(Arc::new(store.clone())),
             Some(ws.clone()),
             Arc::clone(&prompter) as Arc<dyn McpPermissionPrompter>,
             Arc::clone(&recorder) as Arc<dyn ToolEventRecorder>,
@@ -488,17 +490,17 @@ mod tests {
         // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
         let default_cfg = Nex0Config::default();
         let redactor = SharedRedactor::default();
-        let (none_mgr, none_report) = LocalMcpManager::start(
-            &default_cfg,
-            None,
-            &redactor,
-            &resolver,
-            Arc::clone(&prompter),
-            Arc::clone(&recorder),
-            None,
-            None,
-            None,
-        )
+        let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
+            config: &default_cfg,
+            store: None,
+            redactor: &redactor,
+            credential_resolver: &resolver,
+            prompter: Arc::clone(&prompter),
+            recorder: Arc::clone(&recorder),
+            self_binary: None,
+            config_path: None,
+            db_path: None,
+        })
         .await?;
         assert!(none_mgr.injections().is_empty());
         assert_eq!(none_report.enabled_servers, 0);
@@ -542,17 +544,17 @@ mod tests {
                 token_command: None,
             },
         );
-        let (indiv_mgr, indiv_report) = LocalMcpManager::start(
-            &indiv_cfg,
-            None,
-            &redactor,
-            &resolver,
-            Arc::clone(&prompter),
-            Arc::clone(&recorder),
-            None,
-            None,
-            None,
-        )
+        let (indiv_mgr, indiv_report) = LocalMcpManager::start(LocalMcpStartOptions {
+            config: &indiv_cfg,
+            store: None,
+            redactor: &redactor,
+            credential_resolver: &resolver,
+            prompter: Arc::clone(&prompter),
+            recorder: Arc::clone(&recorder),
+            self_binary: None,
+            config_path: None,
+            db_path: None,
+        })
         .await?;
         assert_eq!(indiv_report.enabled_servers, 2);
         assert_eq!(indiv_mgr.injections().len(), 2);
@@ -615,17 +617,17 @@ mod tests {
             },
         );
 
-        let (broker_mgr, broker_report) = LocalMcpManager::start(
-            &broker_cfg,
-            None,
-            &redactor,
-            &resolver,
+        let (broker_mgr, broker_report) = LocalMcpManager::start(LocalMcpStartOptions {
+            config: &broker_cfg,
+            store: None,
+            redactor: &redactor,
+            credential_resolver: &resolver,
             prompter,
             recorder,
-            None,
-            None,
-            None,
-        )
+            self_binary: None,
+            config_path: None,
+            db_path: None,
+        })
         .await?;
         assert_eq!(broker_report.enabled_servers, 1);
         assert_eq!(broker_mgr.injections().len(), 1);
@@ -771,7 +773,7 @@ done
         let service = McpBrokerService::new(
             ToolRegistry::new(Vec::new()),
             McpBrokerServiceConfig {
-                discovery_mode: McpDiscoveryMode::Progressive,
+                discovery_mode: kat0_nex0_core::config::ToolDiscoveryMode::Progressive,
                 permissions: McpPermissions::default(),
                 limits: PayloadLimits {
                     max_tool_output_bytes: 2048,
@@ -779,7 +781,7 @@ done
                 },
             },
             redactor,
-            Some(store.clone()),
+            Some(Arc::new(store.clone())),
             None,
             Arc::new(DenyOnAskPrompter),
             Arc::new(NoopToolEventRecorder),
@@ -1057,12 +1059,12 @@ done
         let service = McpBrokerService::new(
             registry,
             McpBrokerServiceConfig {
-                discovery_mode: McpDiscoveryMode::Progressive,
+                discovery_mode: kat0_nex0_core::config::ToolDiscoveryMode::Progressive,
                 permissions: McpPermissions::default(),
                 limits,
             },
             shared_redactor.clone(),
-            Some(store.clone()),
+            Some(Arc::new(store.clone())),
             None,
             prompter,
             Arc::new(NoopToolEventRecorder),

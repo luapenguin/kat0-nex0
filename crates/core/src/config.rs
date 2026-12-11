@@ -27,7 +27,7 @@ const MAX_TRACE_LINE_BYTES_CAP: usize = 1024 * 1024;
 const MAX_TERMINAL_STREAM_BYTES_CAP: usize = 32 * 1024 * 1024;
 
 /// Minimum backward-compatible `kat0-nex0.toml` schema version.
-pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Latest supported `kat0-nex0.toml` schema version (ADR-0007).
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
@@ -194,12 +194,6 @@ impl Nex0Config {
                 "mcp.allow_manual_runtime_config must remain false so kat0-nex0 manages local MCP injection centrally"
                     .to_owned(),
             ));
-        }
-        if !matches!(self.mcp.tool_discovery.as_str(), "progressive" | "direct") {
-            return Err(CoreError::InvalidConfig(format!(
-                "mcp.tool_discovery must be 'progressive' or 'direct', got '{}'",
-                self.mcp.tool_discovery
-            )));
         }
         if !matches!(
             self.mcp.broker.transport.as_str(),
@@ -516,6 +510,35 @@ impl ClientForwardedMcpPolicy {
     }
 }
 
+/// Tool discovery mode exposed by the local MCP broker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDiscoveryMode {
+    /// Exposes lightweight discovery/invocation meta-tools to avoid flooding
+    /// agent context with hundreds of upstream JSON schemas (default).
+    #[default]
+    Progressive,
+    /// Exposes every discovered upstream MCP tool directly in `tools/list`.
+    Direct,
+}
+
+impl ToolDiscoveryMode {
+    /// Stable configuration and diagnostic string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Progressive => "progressive",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+impl std::fmt::Display for ToolDiscoveryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Centralized local MCP manager configuration.
 ///
 /// MCP servers are completely optional: leaving `servers` empty or setting
@@ -534,8 +557,8 @@ pub struct McpConfig {
     #[serde(default = "default_true")]
     pub auto_inject: bool,
     /// Tool discovery strategy (`progressive` or `direct`).
-    #[serde(default = "default_tool_discovery")]
-    pub tool_discovery: String,
+    #[serde(default)]
+    pub tool_discovery: ToolDiscoveryMode,
     /// Delivery mode (`local-broker` or `local-individual`).
     #[serde(default = "default_access_mode")]
     pub access_mode: McpAccessMode,
@@ -561,7 +584,7 @@ impl Default for McpConfig {
             enabled: true,
             auto_discover: true,
             auto_inject: true,
-            tool_discovery: default_tool_discovery(),
+            tool_discovery: ToolDiscoveryMode::Progressive,
             access_mode: McpAccessMode::LocalBroker,
             allow_manual_runtime_config: false,
             client_forwarded: ClientForwardedMcpPolicy::Notify,
@@ -569,10 +592,6 @@ impl Default for McpConfig {
             servers: BTreeMap::new(),
         }
     }
-}
-
-fn default_tool_discovery() -> String {
-    "progressive".to_owned()
 }
 
 const fn default_access_mode() -> McpAccessMode {
@@ -1680,5 +1699,22 @@ schema_version = 2
 require_session_auth = false
 "#;
         assert!(Nex0Config::from_toml_str(disabled_broker_auth).is_err());
+    }
+
+    #[test]
+    fn tool_discovery_mode_enum_deserializes_valid_variants_and_rejects_invalid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let direct =
+            Nex0Config::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"direct\"\n")?;
+        assert_eq!(direct.mcp.tool_discovery, ToolDiscoveryMode::Direct);
+        let prog = Nex0Config::from_toml_str(
+            "schema_version = 2\n[mcp]\ntool_discovery = \"progressive\"\n",
+        )?;
+        assert_eq!(prog.mcp.tool_discovery, ToolDiscoveryMode::Progressive);
+        assert!(
+            Nex0Config::from_toml_str("schema_version = 2\n[mcp]\ntool_discovery = \"magic\"\n")
+                .is_err()
+        );
+        Ok(())
     }
 }

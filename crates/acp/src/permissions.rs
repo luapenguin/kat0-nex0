@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
@@ -30,6 +30,7 @@ use kat0_nex0_core::permissions::{
 use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nex0_core::session::{RuntimeId, SessionId};
+use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_core::traits::ClientFsDelegate;
 use kat0_nex0_core::unicode::{
     UnicodeAuditReport, audit_segments_for_confusables, audit_text_for_confusables,
@@ -42,13 +43,27 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::elicitation::ElicitationBroker;
 use crate::mcp_bridge::OutboundClientRpc;
-use crate::terminal_stream::run_sandbox_command_with_live_terminal;
+use crate::terminal_stream::{LiveTerminalRunParams, run_sandbox_command_with_live_terminal};
 
 const PERMISSION_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Initialization dependencies for [`WorkspacePermissionManager::new`].
+pub(crate) struct PermissionManagerInit {
+    pub(crate) permissions_cfg: PermissionsConfig,
+    pub(crate) workspace_cfg: WorkspaceConfig,
+    pub(crate) limits: PayloadLimits,
+    pub(crate) store: AsyncSqliteStore,
+    pub(crate) redactor: SharedRedactor,
+    pub(crate) rpc: Arc<OutboundClientRpc>,
+    pub(crate) out_tx: mpsc::Sender<Value>,
+    pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
+    pub(crate) client_fs: Option<Arc<dyn ClientFsDelegate>>,
+    pub(crate) elicitation_broker: Arc<ElicitationBroker>,
+}
+
 /// Centralized bidirectional Workspace Permission Manager mediating runtime
 /// approval callbacks, `cap-std` filesystem containment, and sandboxed commands.
-pub struct WorkspacePermissionManager {
+pub(crate) struct WorkspacePermissionManager {
     evaluator: WorkspacePolicyEvaluator,
     permissions_cfg: PermissionsConfig,
     workspace_cfg: WorkspaceConfig,
@@ -76,21 +91,21 @@ impl std::fmt::Debug for WorkspacePermissionManager {
 }
 
 impl WorkspacePermissionManager {
-    /// Creates a new [`WorkspacePermissionManager`] backed by `store` and `rpc`.
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a new [`WorkspacePermissionManager`] backed by `init.store` and `init.rpc`.
     #[must_use]
-    pub(crate) fn new(
-        permissions_cfg: PermissionsConfig,
-        workspace_cfg: WorkspaceConfig,
-        limits: PayloadLimits,
-        store: AsyncSqliteStore,
-        redactor: SharedRedactor,
-        rpc: Arc<OutboundClientRpc>,
-        out_tx: mpsc::Sender<Value>,
-        client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
-        client_fs: Option<Arc<dyn ClientFsDelegate>>,
-        elicitation_broker: Arc<ElicitationBroker>,
-    ) -> Self {
+    pub(crate) fn new(init: PermissionManagerInit) -> Self {
+        let PermissionManagerInit {
+            permissions_cfg,
+            workspace_cfg,
+            limits,
+            store,
+            redactor,
+            rpc,
+            out_tx,
+            client_capabilities,
+            client_fs,
+            elicitation_broker,
+        } = init;
         Self {
             evaluator: WorkspacePolicyEvaluator::new(permissions_cfg.clone()),
             permissions_cfg,
@@ -387,17 +402,19 @@ impl WorkspacePermissionManager {
     /// Prompts Zed for an explicit single-operation escalation (`git commit`,
     /// `git push`, destructive command, outside-workspace access, etc.) without
     /// expanding the underlying workspace trust scope.
-    #[allow(clippy::too_many_arguments)]
     async fn prompt_operation_escalation(
         &self,
-        session_id: &SessionId,
-        root: &CanonicalWorkspaceRoot,
-        runtime_id: &RuntimeId,
-        operation: &OperationKind,
-        category: OperationCategory,
-        reason: &str,
-        unicode_warning: Option<&str>,
+        req: OperationEscalation<'_>,
     ) -> PermissionDecision {
+        let OperationEscalation {
+            session_id,
+            root,
+            runtime_id,
+            operation,
+            category,
+            reason,
+            unicode_warning,
+        } = req;
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed);
         let (title, kind, raw_input) =
             describe_operation(operation, category, runtime_id, reason, unicode_warning);
@@ -676,15 +693,15 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
                         // User cancelled or failed to grant workspace trust.
                         PermissionDecision::Deny
                     } else {
-                        self.prompt_operation_escalation(
-                            &session_id,
-                            &effective_root,
-                            &runtime_id,
-                            &operation,
-                            eval.category,
-                            &eval.reason,
-                            unicode_warning.as_deref(),
-                        )
+                        self.prompt_operation_escalation(OperationEscalation {
+                            session_id: &session_id,
+                            root: &effective_root,
+                            runtime_id: &runtime_id,
+                            operation: &operation,
+                            category: eval.category,
+                            reason: &eval.reason,
+                            unicode_warning: unicode_warning.as_deref(),
+                        })
                         .await
                     }
                 }
@@ -880,20 +897,20 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let caps = *self.client_capabilities.read().await;
             let redactor = self.redactor.snapshot();
 
-            let mut out = run_sandbox_command_with_live_terminal(
+            let mut out = run_sandbox_command_with_live_terminal(LiveTerminalRunParams {
                 caps,
-                &self.out_tx,
-                &session_id,
-                &workspace_root,
-                &call_id,
-                &terminal_id,
-                &command,
-                &args,
-                DEFAULT_COMMAND_TIMEOUT,
-                self.limits.max_tool_output_bytes,
-                self.limits.max_terminal_stream_bytes,
-                &redactor,
-            )
+                out_tx: &self.out_tx,
+                session_id: &session_id,
+                workspace_root: &workspace_root,
+                call_id: &call_id,
+                terminal_id: &terminal_id,
+                command: &command,
+                args: &args,
+                timeout: DEFAULT_COMMAND_TIMEOUT,
+                max_output_bytes: self.limits.max_tool_output_bytes,
+                max_stream_bytes: self.limits.max_terminal_stream_bytes,
+                redactor: &redactor,
+            })
             .await?;
             out.output = redactor.redact(&out.output);
             Ok(out)
@@ -1058,6 +1075,16 @@ fn describe_operation(
     (base_title, kind, raw_input)
 }
 
+struct OperationEscalation<'a> {
+    session_id: &'a SessionId,
+    root: &'a CanonicalWorkspaceRoot,
+    runtime_id: &'a RuntimeId,
+    operation: &'a OperationKind,
+    category: OperationCategory,
+    reason: &'a str,
+    unicode_warning: Option<&'a str>,
+}
+
 fn short_op_label(operation: &OperationKind) -> String {
     match operation {
         OperationKind::FilesystemRead { .. } => "fs_read".to_owned(),
@@ -1065,12 +1092,4 @@ fn short_op_label(operation: &OperationKind) -> String {
         OperationKind::TerminalCommand { command, .. } => format!("cmd:{command}"),
         OperationKind::McpTool { tool_name, .. } => format!("mcp:{tool_name}"),
     }
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

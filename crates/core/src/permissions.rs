@@ -284,7 +284,7 @@ pub struct LinkedGitWorktree {
 /// to an arbitrary Unix domain socket (`AF_UNIX`), such as `curl --unix-socket`,
 /// `nc -U`, or `socat UNIX-CONNECT:...`.
 #[must_use]
-pub fn targets_arbitrary_unix_socket(base_cmd: &str, args: &[String]) -> bool {
+fn targets_arbitrary_unix_socket(base_cmd: &str, args: &[String]) -> bool {
     let cmd = base_cmd.to_ascii_lowercase();
     if matches!(cmd.as_str(), "curl") {
         return args.iter().any(|arg| {
@@ -1072,7 +1072,7 @@ fn contains_privilege_escalation_token(arg: &str) -> bool {
 
 /// Returns `true` when `program` (bare name or path) identifies a shell interpreter.
 #[must_use]
-pub fn is_shell_program(program: &str) -> bool {
+pub(crate) fn is_shell_program(program: &str) -> bool {
     let base = program
         .rsplit(['/', '\\'])
         .next()

@@ -10,13 +10,15 @@ use kat0_nex0_core::mcp::McpToolGrant;
 use kat0_nex0_core::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
-use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
+use kat0_nex0_core::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
 use kat0_nex0_core::session::{
-    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId, SessionEvent,
-    SessionId, SessionListPage, SessionSummary, SessionTitle, TaskItem, TokenMetricRecord,
-    WorkspaceSnapshot,
+    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId,
+    RuntimeSessionStatus, SessionEvent, SessionId, SessionListPage, SessionSummary, SessionTitle,
+    TaskItem, TokenMetricRecord, WorkspaceSnapshot,
 };
-use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
+use kat0_nex0_core::traits::{
+    CatalogCache, McpGrantStore, NewSessionEvent, SessionRecallStore, SessionStore,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::sqlite::{SqliteStore, StoreHealth};
@@ -134,7 +136,7 @@ enum StoreCommand {
     UpsertRuntimeSession {
         session_id: SessionId,
         handle: NativeSessionHandle,
-        status: String,
+        status: RuntimeSessionStatus,
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
@@ -145,7 +147,7 @@ enum StoreCommand {
     },
     ListRuntimeSessions {
         session_id: SessionId,
-        reply: oneshot::Sender<Result<Vec<(NativeSessionHandle, String)>, CoreError>>,
+        reply: oneshot::Sender<Result<Vec<(NativeSessionHandle, RuntimeSessionStatus)>, CoreError>>,
     },
     ListCheckpoints {
         session_id: SessionId,
@@ -463,10 +465,9 @@ impl AsyncSqliteStore {
         &self,
         session_id: SessionId,
         handle: NativeSessionHandle,
-        status: impl Into<String>,
+        status: RuntimeSessionStatus,
         updated_at_ms: i64,
     ) -> Result<(), CoreError> {
-        let status = status.into();
         self.request(|reply| StoreCommand::UpsertRuntimeSession {
             session_id,
             handle,
@@ -495,7 +496,7 @@ impl AsyncSqliteStore {
     pub async fn list_runtime_sessions(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<(NativeSessionHandle, String)>, CoreError> {
+    ) -> Result<Vec<(NativeSessionHandle, RuntimeSessionStatus)>, CoreError> {
         self.request(|reply| StoreCommand::ListRuntimeSessions { session_id, reply })
             .await
     }
@@ -923,7 +924,7 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
             let _ = reply.send(store.upsert_runtime_session(
                 &session_id,
                 &handle,
-                &status,
+                status,
                 updated_at_ms,
             ));
         }
@@ -1009,5 +1010,78 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
         StoreCommand::ListTokenMetrics { session_id, reply } => {
             let _ = reply.send(store.list_token_metrics(&session_id));
         }
+    }
+}
+
+impl CatalogCache for AsyncSqliteStore {
+    fn get_cached_catalog(
+        &self,
+        runtime_id: RuntimeId,
+    ) -> BoxFuture<'_, Result<Option<CachedCatalogRecord>, CoreError>> {
+        Box::pin(async move { AsyncSqliteStore::get_cached_catalog(self, runtime_id).await })
+    }
+
+    fn put_cached_catalog(
+        &self,
+        record: CachedCatalogRecord,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move { AsyncSqliteStore::put_cached_catalog(self, record).await })
+    }
+}
+
+impl McpGrantStore for AsyncSqliteStore {
+    fn get_mcp_tool_grant(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        tool_name: String,
+    ) -> BoxFuture<'_, Result<Option<McpToolGrant>, CoreError>> {
+        Box::pin(async move {
+            AsyncSqliteStore::get_mcp_tool_grant(self, workspace_root, tool_name).await
+        })
+    }
+
+    fn set_mcp_tool_grant(&self, grant: McpToolGrant) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move { AsyncSqliteStore::set_mcp_tool_grant(self, grant).await })
+    }
+
+    fn revoke_all_mcp_tool_grants(
+        &self,
+        workspace_root: CanonicalWorkspaceRoot,
+        revoked_at_ms: i64,
+    ) -> BoxFuture<'_, Result<usize, CoreError>> {
+        Box::pin(async move {
+            AsyncSqliteStore::revoke_all_mcp_tool_grants(self, workspace_root, revoked_at_ms).await
+        })
+    }
+}
+
+impl SessionRecallStore for AsyncSqliteStore {
+    fn search_events(
+        &self,
+        session_id: SessionId,
+        query: String,
+        limit: usize,
+        max_event_id: Option<EventId>,
+    ) -> BoxFuture<'_, Result<Vec<SessionEvent>, CoreError>> {
+        Box::pin(async move {
+            AsyncSqliteStore::search_events(self, session_id, query, limit, max_event_id).await
+        })
+    }
+
+    fn get_payload_blob(
+        &self,
+        blob_hash: ContentHash,
+    ) -> BoxFuture<'_, Result<Option<PayloadBlob>, CoreError>> {
+        Box::pin(async move { AsyncSqliteStore::get_payload_blob(self, blob_hash).await })
+    }
+
+    fn session_references_blob(
+        &self,
+        session_id: SessionId,
+        blob_hash: ContentHash,
+    ) -> BoxFuture<'_, Result<bool, CoreError>> {
+        Box::pin(async move {
+            AsyncSqliteStore::session_references_blob(self, session_id, blob_hash).await
+        })
     }
 }
