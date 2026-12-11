@@ -545,6 +545,9 @@ while IFS= read -r line; do
     *'"method":"model/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"gpt-5.3-codex","displayName":"GPT-5.3 Codex","supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"high"}]}}\n' "$id"
       ;;
+    *'"method":"collaborationMode/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      ;;
     *'"method":"thread/start"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-mock-1"}}}\n' "$id"
       ;;
@@ -2276,6 +2279,170 @@ done
         assert_eq!(legacy_out.state, TurnState::Completed);
         assert_eq!(legacy_out.final_text, "legacy-mode=plan");
         agy_legacy.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_discovers_collaboration_modes_degrades_on_method_not_found_and_applies_mode_in_turn_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use kat0_nex0_core::config::{PayloadLimits, PermissionsConfig};
+        use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+        use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+        use kat0_nex0_core::runtime::{PromptInput, RuntimeAdapter};
+        use kat0_nex0_core::session::{RuntimeId, SessionId, TurnId, TurnState};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let modes_script = dir.path().join("mock-codex-modes.sh");
+        std::fs::write(
+            &modes_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.175.0"
+  exit 0
+fi
+HAS_EXP=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in
+        *'"experimentalApi":true'*) HAS_EXP=1 ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"mock-codex/0.175.0"}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"gpt-5.3-codex","displayName":"GPT-5.3 Codex","supportedReasoningEfforts":["medium","high"],"defaultReasoningEffort":"high"}]}}\n' "$id"
+      ;;
+    *'"method":"collaborationMode/list"'*)
+      if [ "$HAS_EXP" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"name":"Plan","mode":"plan","model":null,"reasoning_effort":"medium"},{"name":"Default","mode":"default","model":null,"reasoning_effort":null}]}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32600,"message":"collaborationMode/list requires experimentalApi capability"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-mode-1"},"model":"gpt-5.3-codex"}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      cmode=$(printf '%s' "$line" | sed -n 's/.*"collaborationMode":{"mode":"\([^"]*\)".*/\1/p')
+      model=$(printf '%s' "$line" | sed -n 's/.*"settings":{[^}]*"model":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1","model":"%s"}}}\n' "$id" "$model"
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"codex-mode=%s/%s"}}\n' "$cmode" "$model"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed","usage":{"inputTokens":15,"outputTokens":6}}}\n'
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&modes_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let legacy_script = dir.path().join("mock-codex-no-modes.sh");
+        std::fs::write(
+            &legacy_script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.140.0"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"mock-codex/0.140.0"}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"gpt-5.3-codex","displayName":"GPT-5.3 Codex"}]}}\n' "$id"
+      ;;
+    *'"method":"collaborationMode/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&legacy_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
+        let cwd = CanonicalWorkspaceRoot::new(
+            dir.path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("non-utf8 tempdir")?,
+        )?;
+        let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
+
+        let codex = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: modes_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer.clone(),
+        );
+        let catalog = codex.discover_models().await?;
+        assert_eq!(catalog.modes.len(), 2);
+        assert_eq!(catalog.modes[0].id, "plan");
+        assert_eq!(catalog.modes[1].id, "default");
+        assert_eq!(catalog.default_mode.as_deref(), Some("default"));
+
+        let sess = codex
+            .start_session(
+                &SessionId::new("s-codex-modes")?,
+                &cwd,
+                "gpt-5.3-codex",
+                Some("high"),
+                &[],
+                &sandbox,
+            )
+            .await?;
+        let out = codex
+            .run_turn(
+                PromptInput {
+                    session_id: SessionId::new("s-codex-modes")?,
+                    workspace_root: cwd,
+                    turn_id: TurnId::new("t1")?,
+                    native_session: sess,
+                    model_id: "gpt-5.3-codex".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                    mode_id: Some("plan".to_owned()),
+                    handoff_context: None,
+                    prompt: "plan refactor".to_owned(),
+                    images: Vec::new(),
+                    host_mediator: None,
+                },
+                Box::new(|_| {}),
+            )
+            .await?;
+        assert_eq!(out.state, TurnState::Completed);
+        assert_eq!(out.final_text, "codex-mode=plan/gpt-5.3-codex");
+        codex.shutdown().await?;
+
+        // Older Codex version returning MethodNotFound degrades silently to empty modes.
+        let codex_legacy = crate::codex::CodexAppServerAdapter::new(
+            RuntimeId::new("codex")?,
+            AgentConfig {
+                enabled: true,
+                runtime_type: RuntimeType::CodexAppServer,
+                command: legacy_script.to_str().ok_or("utf8")?.to_owned(),
+                args: vec!["app-server".to_owned()],
+                discover_models: true,
+            },
+            PayloadLimits::default(),
+            tracer,
+        );
+        let legacy_cat = codex_legacy.discover_models().await?;
+        assert_eq!(legacy_cat.models.len(), 1);
+        assert!(legacy_cat.modes.is_empty());
+        assert_eq!(legacy_cat.default_mode, None);
+        codex_legacy.shutdown().await?;
         Ok(())
     }
 

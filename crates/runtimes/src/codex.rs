@@ -17,7 +17,7 @@ use kat0_nex0_core::permissions::{
 };
 use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
-    BoxFuture, ConfirmedSessionConfig, ModelDescriptor, NativeSessionHandle, PlanStep,
+    BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle, PlanStep,
     PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
     RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
     ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
@@ -35,6 +35,7 @@ use crate::probe_runtime_with_timeout;
 use crate::supervisor::DEFAULT_SHUTDOWN_GRACE;
 
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const CODEX_MODES_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CODEX_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_CODEX_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(1_800);
 
@@ -119,11 +120,30 @@ impl CodexAppServerAdapter {
                 "clientInfo": {
                     "name": "kat0-nex0",
                     "version": env!("CARGO_PKG_VERSION"),
-                }
+                },
+                "capabilities": {
+                    "experimentalApi": true,
+                },
             });
-            let _ = spawned
+            if let Err(err) = spawned
                 .send_request("initialize", init_params, CODEX_RPC_TIMEOUT, |_, _| {})
-                .await?;
+                .await
+            {
+                let msg = err.to_string().to_ascii_lowercase();
+                if msg.contains("-32602") || msg.contains("invalid params") {
+                    let legacy_init = json!({
+                        "clientInfo": {
+                            "name": "kat0-nex0",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    });
+                    let _ = spawned
+                        .send_request("initialize", legacy_init, CODEX_RPC_TIMEOUT, |_, _| {})
+                        .await?;
+                } else {
+                    return Err(err);
+                }
+            }
             let _ = spawned.send_notification("initialized", json!({})).await;
             let cancel_handle = spawned.stdin_handle();
             {
@@ -179,6 +199,33 @@ impl RuntimeAdapter for CodexAppServerAdapter {
             let models = parse_codex_models(&self.runtime_id, &result);
             let has_reasoning = models.iter().any(|m| !m.reasoning_options.is_empty());
 
+            let (modes, default_mode) = match client
+                .send_request(
+                    "collaborationMode/list",
+                    json!({}),
+                    CODEX_MODES_TIMEOUT,
+                    |_, _| {},
+                )
+                .await
+            {
+                Ok(raw_modes) => parse_codex_collaboration_modes(&raw_modes),
+                Err(err) => {
+                    tracing::debug!(
+                        "codex collaborationMode/list unavailable (degrading to no modes): {err}"
+                    );
+                    if is_runtime_timeout_error(&err) {
+                        {
+                            let mut writer_slot = self.cancel_stdin.lock().await;
+                            *writer_slot = None;
+                        }
+                        if let Some(mut stale) = guard.take() {
+                            let _ = stale.shutdown(DEFAULT_SHUTDOWN_GRACE).await;
+                        }
+                    }
+                    (Vec::new(), None)
+                }
+            };
+
             Ok(RuntimeCatalog {
                 runtime_id: self.runtime_id.clone(),
                 binary_version: version,
@@ -189,8 +236,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     mcp_injection: true,
                 },
                 models,
-                modes: Vec::new(),
-                default_mode: None,
+                modes,
+                default_mode,
                 discovered_at_ms: now_epoch_ms(),
             })
         })
@@ -293,16 +340,13 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     "url": img.to_data_url(),
                 }));
             }
-            let mut params = json!({
-                "threadId": input.native_session.native_session_id,
-                "model": input.model_id,
-                "input": input_items,
-            });
-            if let Some(effort) = input.reasoning_effort
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("effort".to_owned(), Value::String(effort));
-            }
+            let params = build_codex_turn_start_params(
+                &input.native_session.native_session_id,
+                &input.model_id,
+                input.reasoning_effort.as_deref(),
+                input.mode_id.as_deref(),
+                input_items,
+            );
 
             let session_id = input.session_id.clone();
             let workspace_root = input.workspace_root.clone();
@@ -664,6 +708,94 @@ fn parse_codex_plan_steps(params: &Value) -> Option<Vec<PlanStep>> {
         });
     }
     Some(steps)
+}
+
+fn build_codex_turn_start_params(
+    thread_id: &str,
+    model_id: &str,
+    reasoning_effort: Option<&str>,
+    mode_id: Option<&str>,
+    input_items: Vec<Value>,
+) -> Value {
+    let mut params = json!({
+        "threadId": thread_id,
+        "model": model_id,
+        "input": input_items,
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(effort) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
+            obj.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
+        // Per official `codex app-server 0.175.0` `TurnStartParams.json`:
+        // `collaborationMode` takes precedence over top-level `model`, `effort`,
+        // and `developer_instructions`. Always carry the active `model_id` and
+        // `reasoning_effort` inside `settings` with `developer_instructions: null`
+        // (use built-in instructions for the selected mode), leaving `approvalPolicy`
+        // and `sandboxPolicy` strictly governed by `WorkspacePermissionManager`.
+        if let Some(mode) = mode_id.filter(|m| !m.trim().is_empty())
+            && !model_id.trim().is_empty()
+        {
+            let effort_val = reasoning_effort
+                .filter(|e| !e.trim().is_empty())
+                .map_or(Value::Null, |e| Value::String(e.to_owned()));
+            obj.insert(
+                "collaborationMode".to_owned(),
+                json!({
+                    "mode": mode,
+                    "settings": {
+                        "model": model_id,
+                        "reasoning_effort": effort_val,
+                        "developer_instructions": Value::Null,
+                    }
+                }),
+            );
+        }
+    }
+    params
+}
+
+fn parse_codex_collaboration_modes(result: &Value) -> (Vec<ModeOption>, Option<String>) {
+    let entries = result
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| result.get("modes").and_then(Value::as_array))
+        .or_else(|| result.as_array());
+
+    let Some(entries) = entries else {
+        return (Vec::new(), None);
+    };
+
+    let mut modes: Vec<ModeOption> = Vec::with_capacity(entries.len());
+    for item in entries {
+        let Some(id) = extract_string_field(item, &["mode", "id"]) else {
+            continue;
+        };
+        if modes.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let label =
+            extract_string_field(item, &["name", "label"]).unwrap_or_else(|| capitalize_label(&id));
+        let description = extract_string_field(item, &["description"]);
+        modes.push(ModeOption {
+            id,
+            label,
+            description,
+        });
+    }
+
+    if modes.is_empty() {
+        return (modes, None);
+    }
+
+    // `codex app-server 0.175.0` returns `["plan", "default"]`; prefer `"default"`
+    // explicitly when present so new sessions never start in Plan mode by accident.
+    let default_mode = modes
+        .iter()
+        .find(|m| m.id == "default")
+        .or_else(|| modes.first())
+        .map(|m| m.id.clone());
+
+    (modes, default_mode)
 }
 
 fn parse_codex_models(runtime_id: &RuntimeId, result: &Value) -> Vec<ModelDescriptor> {
@@ -1166,5 +1298,68 @@ mod tests {
                     && steps[0].status == TaskStatus::Completed
                     && steps[1].status == TaskStatus::InProgress
         ));
+    }
+
+    #[test]
+    fn parse_codex_collaboration_modes_prefers_default_and_skips_null_entries() {
+        // Sanitized Phase 0 Fixture C observed from `codex app-server 0.175.0`.
+        let payload = json!({
+            "data": [
+                { "name": "Plan", "mode": "plan", "model": null, "reasoning_effort": "medium" },
+                { "name": "Broken", "mode": null, "model": null, "reasoning_effort": null },
+                { "name": "Default", "mode": "default", "model": null, "reasoning_effort": null },
+                { "name": "Plan Dup", "mode": "plan", "model": null, "reasoning_effort": null }
+            ]
+        });
+
+        let (modes, default_mode) = parse_codex_collaboration_modes(&payload);
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].id, "plan");
+        assert_eq!(modes[0].label, "Plan");
+        assert_eq!(modes[1].id, "default");
+        assert_eq!(modes[1].label, "Default");
+        // Must explicitly prefer `"default"` even though `"plan"` is listed first.
+        assert_eq!(default_mode.as_deref(), Some("default"));
+
+        let (empty_modes, empty_default) = parse_codex_collaboration_modes(&json!({ "data": [] }));
+        assert!(empty_modes.is_empty());
+        assert_eq!(empty_default, None);
+    }
+
+    #[test]
+    fn build_codex_turn_start_params_propagates_collaboration_mode_without_weakening_permissions() {
+        let with_mode = build_codex_turn_start_params(
+            "thread-1",
+            "gpt-5.3-codex",
+            Some("high"),
+            Some("plan"),
+            vec![json!({ "type": "text", "text": "outline plan" })],
+        );
+        assert_eq!(with_mode["threadId"], "thread-1");
+        assert_eq!(with_mode["model"], "gpt-5.3-codex");
+        assert_eq!(with_mode["effort"], "high");
+        assert_eq!(with_mode["collaborationMode"]["mode"], "plan");
+        assert_eq!(
+            with_mode["collaborationMode"]["settings"]["model"],
+            "gpt-5.3-codex"
+        );
+        assert_eq!(
+            with_mode["collaborationMode"]["settings"]["reasoning_effort"],
+            "high"
+        );
+        assert!(with_mode["collaborationMode"]["settings"]["developer_instructions"].is_null());
+        // Must never inject approvalPolicy or sandboxPolicy escalations into turn/start.
+        assert!(with_mode.get("approvalPolicy").is_none());
+        assert!(with_mode.get("sandboxPolicy").is_none());
+
+        let without_mode = build_codex_turn_start_params(
+            "thread-1",
+            "gpt-5.3-codex",
+            None,
+            None,
+            vec![json!({ "type": "text", "text": "hello" })],
+        );
+        assert!(without_mode.get("collaborationMode").is_none());
+        assert!(without_mode.get("effort").is_none());
     }
 }
