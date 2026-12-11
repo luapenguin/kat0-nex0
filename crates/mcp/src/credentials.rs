@@ -9,6 +9,7 @@
 //! exposed in `Debug`, or forwarded into child runtime environments.
 
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,11 +18,12 @@ use std::time::Duration;
 use kat0_nex0_core::config::McpServerConfig;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::is_allowed_subprocess_env_key;
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::traits::CredentialProvider;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 const TOKEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
@@ -32,9 +34,9 @@ pub struct EnvCredentialProvider;
 
 impl CredentialProvider for EnvCredentialProvider {
     fn resolve(&self, key: &str) -> Result<SecretString, CoreError> {
-        let value = std::env::var(key).map_err(|_| {
+        let value = Zeroizing::new(std::env::var(key).map_err(|_| {
             CoreError::Credential(format!("environment variable '{key}' is not set"))
-        })?;
+        })?);
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return Err(CoreError::Credential(format!(
@@ -46,7 +48,10 @@ impl CredentialProvider for EnvCredentialProvider {
 
     fn is_available(&self, key: &str) -> bool {
         std::env::var(key)
-            .map(|v| !v.trim().is_empty())
+            .map(|v| {
+                let z = Zeroizing::new(v);
+                !z.trim().is_empty()
+            })
             .unwrap_or(false)
     }
 }
@@ -74,7 +79,8 @@ impl KeyringBackend for OsKeyringBackend {
             ))
         })?;
         match entry.get_password() {
-            Ok(secret) => {
+            Ok(raw) => {
+                let secret = Zeroizing::new(raw);
                 let trimmed = secret.trim();
                 if trimmed.is_empty() {
                     Ok(None)
@@ -109,7 +115,7 @@ impl fmt::Debug for ResolvedCredential {
 }
 
 /// Resolves optional upstream MCP credentials strictly inside `kat0-nex0` and
-/// registers every discovered secret in [`SecretRedactor`].
+/// registers every discovered secret in [`SharedRedactor`].
 #[derive(Clone)]
 pub struct BrokerCredentialResolver {
     env_provider: EnvCredentialProvider,
@@ -150,7 +156,7 @@ impl BrokerCredentialResolver {
         &self,
         server_name: &str,
         server: &McpServerConfig,
-        redactor: &mut SecretRedactor,
+        redactor: &SharedRedactor,
     ) -> Result<Option<ResolvedCredential>, CoreError> {
         if !server.has_credential_source() {
             return Ok(None);
@@ -267,13 +273,7 @@ impl BrokerCredentialResolver {
     }
 }
 
-fn verify_restricted_file_permissions(path: &Path) -> Result<(), CoreError> {
-    let metadata = std::fs::metadata(path).map_err(|err| {
-        CoreError::Credential(format!(
-            "failed to inspect token_file '{}': {err}",
-            path.display()
-        ))
-    })?;
+fn verify_token_file_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result<(), CoreError> {
     if !metadata.is_file() {
         return Err(CoreError::Credential(format!(
             "token_file '{}' is not a regular file",
@@ -282,7 +282,7 @@ fn verify_restricted_file_permissions(path: &Path) -> Result<(), CoreError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let mode = metadata.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(CoreError::Credential(format!(
@@ -290,24 +290,78 @@ fn verify_restricted_file_permissions(path: &Path) -> Result<(), CoreError> {
                 path.display()
             )));
         }
+        let expected_uid = rustix::process::geteuid().as_raw();
+        if metadata.uid() != expected_uid {
+            return Err(CoreError::Credential(format!(
+                "token_file '{}' is owned by uid {}, expected current effective uid {expected_uid}",
+                path.display(),
+                metadata.uid()
+            )));
+        }
     }
     Ok(())
 }
 
-fn read_restricted_token_file(path: &Path) -> Result<SecretString, CoreError> {
-    verify_restricted_file_permissions(path)?;
-    let raw = std::fs::read_to_string(path).map_err(|err| {
+fn verify_restricted_file_permissions(path: &Path) -> Result<(), CoreError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|err| {
         CoreError::Credential(format!(
-            "failed to read token_file '{}': {err}",
+            "failed to inspect token_file '{}': {err}",
             path.display()
         ))
     })?;
-    if raw.len() > MAX_TOKEN_BYTES {
+    if metadata.file_type().is_symlink() {
+        return Err(CoreError::Credential(format!(
+            "token_file '{}' must not be a symlink",
+            path.display()
+        )));
+    }
+    verify_token_file_metadata(path, &metadata)
+}
+
+fn read_restricted_token_file(path: &Path) -> Result<SecretString, CoreError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    let file = opts.open(path).map_err(|err| {
+        CoreError::Credential(format!(
+            "failed to open token_file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let metadata = file.metadata().map_err(|err| {
+        CoreError::Credential(format!(
+            "failed to inspect open token_file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    verify_token_file_metadata(path, &metadata)?;
+
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((MAX_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CoreError::Credential(format!(
+                "failed to read token_file '{}': {err}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > MAX_TOKEN_BYTES {
         return Err(CoreError::Credential(format!(
             "token_file '{}' exceeds maximum allowed size ({MAX_TOKEN_BYTES} bytes)",
             path.display()
         )));
     }
+    let raw = Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
+        CoreError::Credential(format!(
+            "token_file '{}' contains non-UTF-8 bytes",
+            path.display()
+        ))
+    })?);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Credential(format!(
@@ -361,7 +415,7 @@ async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
     })?;
 
     let read_future = async {
-        let mut buf = Vec::new();
+        let mut buf = Zeroizing::new(Vec::new());
         let mut limited = (&mut stdout).take((MAX_TOKEN_BYTES + 1) as u64);
         limited.read_to_end(&mut buf).await.map_err(|err| {
             CoreError::Credential(format!(
@@ -373,10 +427,10 @@ async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
                 "failed waiting for token_command '{program}': {err}"
             ))
         })?;
-        Ok::<(Vec<u8>, std::process::ExitStatus), CoreError>((buf, status))
+        Ok::<(Zeroizing<Vec<u8>>, std::process::ExitStatus), CoreError>((buf, status))
     };
 
-    let (buf, status) = tokio::time::timeout(TOKEN_COMMAND_TIMEOUT, read_future)
+    let (mut buf, status) = tokio::time::timeout(TOKEN_COMMAND_TIMEOUT, read_future)
         .await
         .map_err(|_| {
             CoreError::Credential(format!(
@@ -396,11 +450,11 @@ async fn run_token_command(argv: &[String]) -> Result<SecretString, CoreError> {
         )));
     }
 
-    let raw = String::from_utf8(buf).map_err(|_| {
+    let raw = Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
         CoreError::Credential(format!(
             "token_command '{program}' emitted non-UTF-8 output"
         ))
-    })?;
+    })?);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Credential(format!(
@@ -466,9 +520,9 @@ mod tests {
         let resolver = BrokerCredentialResolver::new(Arc::new(MockKeyring {
             values: BTreeMap::new(),
         }));
-        let mut redactor = SecretRedactor::new();
+        let redactor = SharedRedactor::default();
         let resolved = resolver
-            .resolve_optional("local_tool", &base_http_server(), &mut redactor)
+            .resolve_optional("local_tool", &base_http_server(), &redactor)
             .await?;
         assert!(resolved.is_none());
         Ok(())
@@ -493,12 +547,12 @@ mod tests {
         let resolver = BrokerCredentialResolver::new(Arc::new(MockKeyring {
             values: BTreeMap::new(),
         }));
-        let mut redactor = SecretRedactor::new();
+        let redactor = SharedRedactor::default();
 
         #[cfg(unix)]
         assert!(
             resolver
-                .resolve_optional("mcphub", &cfg, &mut redactor)
+                .resolve_optional("mcphub", &cfg, &redactor)
                 .await
                 .is_err()
         );
@@ -510,7 +564,7 @@ mod tests {
         }
 
         let resolved = resolver
-            .resolve_optional("mcphub", &cfg, &mut redactor)
+            .resolve_optional("mcphub", &cfg, &redactor)
             .await?
             .ok_or("expected resolved credential")?;
         assert_eq!(resolved.secret.expose_secret(), "super-secret-local-token");
@@ -536,9 +590,9 @@ mod tests {
         cfg.keyring_service = Some("kat0-nex0".to_owned());
         cfg.keyring_account = Some("local-hub".to_owned());
 
-        let mut redactor = SecretRedactor::new();
+        let redactor = SharedRedactor::default();
         let resolved = resolver
-            .resolve_optional("local-hub", &cfg, &mut redactor)
+            .resolve_optional("local-hub", &cfg, &redactor)
             .await?
             .ok_or("expected keyring secret")?;
         assert_eq!(resolved.secret.expose_secret(), "keyring-secret-value");
@@ -554,7 +608,7 @@ mod tests {
             "printf 'cmd-secret-token-42\\n'".to_owned(),
         ]);
         let cmd_resolved = resolver
-            .resolve_optional("local-hub", &cmd_cfg, &mut redactor)
+            .resolve_optional("local-hub", &cmd_cfg, &redactor)
             .await?
             .ok_or("expected command secret")?;
         assert_eq!(cmd_resolved.secret.expose_secret(), "cmd-secret-token-42");
@@ -585,6 +639,37 @@ mod tests {
         ];
         let secret = run_token_command(&argv).await?;
         assert_eq!(secret.expose_secret(), "clean-token");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_token_file_rejects_symlinks_via_o_nofollow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new()?;
+        let real_file = dir.path().join("real.token");
+        std::fs::write(&real_file, "real-secret-value\n")?;
+        std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o600))?;
+
+        let link_file = dir.path().join("link.token");
+        symlink(&real_file, &link_file)?;
+
+        let mut cfg = base_http_server();
+        cfg.token_file = Some(link_file.to_string_lossy().into_owned());
+
+        let resolver = BrokerCredentialResolver::new(Arc::new(MockKeyring {
+            values: BTreeMap::new(),
+        }));
+        let redactor = SharedRedactor::default();
+        assert!(
+            resolver
+                .resolve_optional("mcphub", &cfg, &redactor)
+                .await
+                .is_err(),
+            "symlink token_file must be rejected by O_NOFOLLOW"
+        );
         Ok(())
     }
 }

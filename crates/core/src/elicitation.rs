@@ -13,6 +13,7 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::error::CoreError;
+use crate::redaction::SharedRedactor;
 
 /// Maximum serialized UTF-8 byte length accepted for an elicitation `requestedSchema`.
 pub const MAX_ELICITATION_SCHEMA_BYTES: usize = 16 * 1024;
@@ -205,27 +206,110 @@ fn validate_form_schema(schema: &Value) -> Result<(), CoreError> {
                 "form elicitation may not request sensitive credential field '{field_name}'; use out-of-band 'url' mode instead"
             )));
         }
-        if let Some(field_obj) = field_schema.as_object() {
-            if let Some(format_val) = field_obj.get("format").and_then(Value::as_str)
-                && format_val.eq_ignore_ascii_case("password")
+        let Some(field_obj) = field_schema.as_object() else {
+            return Err(CoreError::InvalidConfig(format!(
+                "form elicitation property '{field_name}' must be a JSON Schema object"
+            )));
+        };
+        let Some(prop_type) = field_obj.get("type").and_then(Value::as_str) else {
+            return Err(CoreError::InvalidConfig(format!(
+                "form elicitation property '{field_name}' must declare a primitive 'type'"
+            )));
+        };
+        if !matches!(prop_type, "string" | "number" | "integer" | "boolean") {
+            return Err(CoreError::InvalidConfig(format!(
+                "form elicitation property '{field_name}' uses non-primitive type '{prop_type}' (only string, number, integer, boolean are allowed)"
+            )));
+        }
+        if let Some(format_val) = field_obj.get("format").and_then(Value::as_str)
+            && format_val.eq_ignore_ascii_case("password")
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "form elicitation field '{field_name}' uses forbidden format 'password'"
+            )));
+        }
+        for meta_key in ["title", "description"] {
+            if let Some(text) = field_obj.get(meta_key).and_then(Value::as_str)
+                && is_forbidden_secret_text(text)
             {
                 return Err(CoreError::PermissionDenied(format!(
-                    "form elicitation field '{field_name}' uses forbidden format 'password'"
+                    "form elicitation field '{field_name}' appears to request credentials or secrets via '{meta_key}'"
                 )));
-            }
-            for meta_key in ["title", "description"] {
-                if let Some(text) = field_obj.get(meta_key).and_then(Value::as_str)
-                    && is_forbidden_secret_text(text)
-                {
-                    return Err(CoreError::PermissionDenied(format!(
-                        "form elicitation field '{field_name}' appears to request credentials or secrets via '{meta_key}'"
-                    )));
-                }
             }
         }
     }
 
     Ok(())
+}
+
+/// Redacts registered secrets across user-visible fields of an `elicitation/create`
+/// JSON `params` object, including `message`, `requestedSchema` metadata
+/// (`title`, `description`, `default`, string `enum`/`examples`), and `url` query
+/// parameter values.
+pub fn redact_elicitation_params(params: &mut Value, redactor: &SharedRedactor) {
+    let snap = redactor.snapshot();
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(msg)) = obj.get_mut("message") {
+        *msg = snap.redact(msg);
+    }
+    if let Some(schema) = obj.get_mut("requestedSchema") {
+        redact_schema_value(schema, &snap);
+    }
+    if let Some(Value::String(raw_url)) = obj.get_mut("url") {
+        *raw_url = redact_url_query_and_text(raw_url, &snap);
+    }
+}
+
+fn redact_schema_value(value: &mut Value, redactor: &crate::redaction::SecretRedactor) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "title" | "description" | "default") {
+                    if let Value::String(s) = v {
+                        *s = redactor.redact(s);
+                    } else {
+                        redact_schema_value(v, redactor);
+                    }
+                } else if matches!(k.as_str(), "enum" | "examples") {
+                    if let Value::Array(items) = v {
+                        for item in items {
+                            if let Value::String(s) = item {
+                                *s = redactor.redact(s);
+                            }
+                        }
+                    }
+                } else {
+                    redact_schema_value(v, redactor);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_schema_value(item, redactor);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_url_query_and_text(raw_url: &str, redactor: &crate::redaction::SecretRedactor) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return redactor.redact(raw_url);
+    };
+    if parsed.query().is_some() {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (redactor.redact(&k), redactor.redact(&v)))
+            .collect();
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    if let Some(fragment) = parsed.fragment() {
+        let redacted_frag = redactor.redact(fragment);
+        parsed.set_fragment(Some(&redacted_frag));
+    }
+    redactor.redact(parsed.as_str())
 }
 
 /// Validates that an out-of-band `url` elicitation uses `https://` or strictly
@@ -279,24 +363,36 @@ pub fn validate_elicitation_url(raw_url: &str) -> Result<String, CoreError> {
 
 fn is_forbidden_secret_field(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const FORBIDDEN: &[&str] = &[
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
         "password",
         "passwd",
         "passphrase",
+        "passcode",
         "secret",
         "token",
         "api_key",
+        "api-key",
         "apikey",
         "access_key",
+        "access-key",
         "private_key",
+        "private-key",
         "ssh_key",
+        "ssh-key",
         "oauth",
         "credential",
         "bearer",
         "cookie",
         "authorization",
+        "totp",
     ];
-    FORBIDDEN.iter().any(|kw| lower.contains(kw))
+    if FORBIDDEN_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    const FORBIDDEN_SEGMENTS: &[&str] = &["pwd", "otp", "pin", "mfa", "cvv", "ssn"];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|seg| FORBIDDEN_SEGMENTS.contains(&seg))
 }
 
 fn is_forbidden_secret_text(text: &str) -> bool {
@@ -304,13 +400,19 @@ fn is_forbidden_secret_text(text: &str) -> bool {
     const FORBIDDEN: &[&str] = &[
         "api key",
         "api_key",
+        "api-key",
         "oauth token",
         "access token",
         "bearer token",
         "private key",
         "password",
         "passphrase",
+        "passcode",
         "client secret",
+        "one-time password",
+        "mfa code",
+        "otp code",
+        "pin code",
     ];
     FORBIDDEN.iter().any(|kw| lower.contains(kw))
 }
@@ -442,5 +544,91 @@ mod tests {
                 "expected '{bad_url}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn stage2_elicitation_rejects_non_primitives_expanded_secrets_and_redacts_schema_and_url() {
+        // Non-primitive object/array properties are rejected.
+        assert!(
+            validate_elicitation_request(&json!({
+                "mode": "form",
+                "message": "Nested form",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "nested": { "type": "object", "properties": {} }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Expanded secret denylist catches api-key, pwd, otp, pin, mfa while allowing "mapping".
+        for bad_field in [
+            "user_api-key",
+            "account_pwd",
+            "login_otp",
+            "card_pin",
+            "mfa",
+        ] {
+            assert!(
+                validate_elicitation_request(&json!({
+                    "mode": "form",
+                    "message": "Confirm",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            bad_field: { "type": "string", "title": "Value" }
+                        }
+                    }
+                }))
+                .is_err(),
+                "expected '{bad_field}' to be blocked"
+            );
+        }
+        assert!(
+            validate_elicitation_request(&json!({
+                "mode": "form",
+                "message": "Confirm",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mapping": { "type": "string", "title": "Path mapping" }
+                    }
+                }
+            }))
+            .is_ok()
+        );
+
+        // Redact secrets inside message, requestedSchema metadata, and url query parameters.
+        let shared = SharedRedactor::default();
+        shared.register(secrecy::SecretString::from("SECRET_VAL_4242".to_owned()));
+        let mut form_params = json!({
+            "mode": "form",
+            "message": "Using SECRET_VAL_4242",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": {
+                        "type": "string",
+                        "title": "Env SECRET_VAL_4242",
+                        "description": "Desc SECRET_VAL_4242",
+                        "default": "SECRET_VAL_4242",
+                        "enum": ["prod", "SECRET_VAL_4242"]
+                    }
+                }
+            }
+        });
+        redact_elicitation_params(&mut form_params, &shared);
+        assert!(!form_params.to_string().contains("SECRET_VAL_4242"));
+
+        let mut url_params = json!({
+            "mode": "url",
+            "elicitationId": "auth-1",
+            "message": "Open link",
+            "url": "https://auth.example.com/cb?state=SECRET_VAL_4242#SECRET_VAL_4242"
+        });
+        redact_elicitation_params(&mut url_params, &shared);
+        assert!(!url_params.to_string().contains("SECRET_VAL_4242"));
     }
 }

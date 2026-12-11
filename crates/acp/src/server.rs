@@ -28,7 +28,7 @@ use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config, PayloadLimits
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp_server_names};
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
+use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
     MAX_PROMPT_IMAGES, MAX_PROMPT_RESOURCES, NativeSessionHandle, PlanStep, PlanStepPriority,
     PromptImage, PromptInput, PromptResource, RuntimeHostMediator, SessionConfigRequest,
@@ -191,7 +191,7 @@ pub(crate) struct ServerState {
     pub(crate) config: Nex0Config,
     pub(crate) store: AsyncSqliteStore,
     pub(crate) registry: AgentRegistry,
-    pub(crate) redactor: Arc<RwLock<SecretRedactor>>,
+    pub(crate) redactor: SharedRedactor,
     pub(crate) catalog: Mutex<Option<UnifiedCatalog>>,
     pub(crate) sessions: Mutex<HashMap<SessionId, LogicalSessionState>>,
     pub(crate) mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
@@ -226,7 +226,7 @@ impl AcpServer {
         config: Nex0Config,
         store: AsyncSqliteStore,
         registry: AgentRegistry,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
         tracer: WireTracer,
     ) -> Self {
         Self::with_mcp_paths(config, store, registry, redactor, tracer, None, None)
@@ -239,18 +239,21 @@ impl AcpServer {
         config: Nex0Config,
         store: AsyncSqliteStore,
         registry: AgentRegistry,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
         tracer: WireTracer,
         config_path: Option<PathBuf>,
         db_path: Option<PathBuf>,
     ) -> Self {
         let max_parallel_agents = config.orchestrator.max_parallel_agents;
+        let shared_redactor = tracer.shared_redactor();
+        let initial_redactor: SharedRedactor = redactor.into();
+        shared_redactor.merge_from(&initial_redactor.snapshot());
         Self {
             state: Arc::new(ServerState {
                 config,
                 store,
                 registry,
-                redactor: Arc::new(RwLock::new(redactor)),
+                redactor: shared_redactor,
                 catalog: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
                 mcp_manager: RwLock::new(None),
@@ -307,7 +310,7 @@ impl AcpServer {
             Arc::clone(&outbound_rpc),
             out_tx.clone(),
             Arc::clone(&self.state.client_capabilities),
-            Arc::clone(&self.state.redactor),
+            self.state.redactor.clone(),
         ));
         {
             let mut slot = self.state.elicitation_broker.write().await;
@@ -317,14 +320,14 @@ impl AcpServer {
             Arc::clone(&outbound_rpc),
             Arc::clone(&self.state.client_capabilities),
             self.state.config.limits,
-            Arc::clone(&self.state.redactor),
+            self.state.redactor.clone(),
         ));
         let perm_manager = Arc::new(WorkspacePermissionManager::new(
             self.state.config.permissions.clone(),
             self.state.config.workspace.clone(),
             self.state.config.limits,
             self.state.store.clone(),
-            Arc::clone(&self.state.redactor),
+            self.state.redactor.clone(),
             Arc::clone(&outbound_rpc),
             out_tx.clone(),
             Arc::clone(&self.state.client_capabilities),
@@ -340,10 +343,9 @@ impl AcpServer {
             Arc::clone(&outbound_rpc),
             Arc::clone(&self.state.active_turn_attribution),
         ));
-        let mut active_redactor = self.state.redactor.read().await.clone();
         let recorder = Arc::new(AcpMcpEventRecorder::new(
             self.state.store.clone(),
-            active_redactor.clone(),
+            self.state.redactor.clone(),
             self.state.config.limits,
             Arc::clone(&self.state.active_turn_attribution),
         ));
@@ -351,7 +353,7 @@ impl AcpServer {
         match LocalMcpManager::start(
             &self.state.config,
             Some(self.state.store.clone()),
-            &mut active_redactor,
+            &self.state.redactor,
             &cred_resolver,
             prompter,
             recorder,
@@ -362,10 +364,6 @@ impl AcpServer {
         .await
         {
             Ok((manager, report)) => {
-                {
-                    let mut redactor_slot = self.state.redactor.write().await;
-                    *redactor_slot = active_redactor;
-                }
                 for dup in &report.duplicate_warnings {
                     tracing::warn!(
                         "duplicate global MCP entry '{}' in {} ({}): {}",
@@ -668,7 +666,7 @@ impl AcpServer {
     async fn handle_auth_status(&self) -> Result<Value, JsonRpcError> {
         let probes = probe_configured_runtimes(&self.state.config).await;
         let cached_catalog = self.state.catalog.lock().await.clone();
-        let redactor = self.state.redactor.read().await.clone();
+        let redactor = self.state.redactor.snapshot();
 
         let mut runtimes = Vec::with_capacity(probes.len());
         let mut any_ready = false;
@@ -810,8 +808,9 @@ impl AcpServer {
         let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
 
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
-            mcp_mgr.bind_workspace(Some(cwd.clone())).await;
-            mcp_mgr.bind_session(Some(session_id.clone())).await;
+            mcp_mgr
+                .bind_context(Some(session_id.clone()), Some(cwd.clone()))
+                .await;
         }
 
         if let Some(perm_mgr) = self.state.permission_manager.read().await.clone() {
@@ -928,8 +927,9 @@ impl AcpServer {
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
-            mcp_mgr.bind_workspace(Some(cwd.clone())).await;
-            mcp_mgr.bind_session(Some(session_id.clone())).await;
+            mcp_mgr
+                .bind_context(Some(session_id.clone()), Some(cwd.clone()))
+                .await;
         }
 
         let persisted_summary = self
@@ -1151,7 +1151,7 @@ impl AcpServer {
                     }
                 }
                 Err(CoreError::NativeSessionLost(reason)) => {
-                    let safe_reason = self.state.redactor.read().await.redact(&reason);
+                    let safe_reason = self.state.redactor.redact(&reason);
                     tracing::warn!(
                         "native session '{}' lost during config switch for runtime '{}': {}; evicting stale handle for next-turn reconstruction",
                         native_handle.native_session_id,
@@ -1319,6 +1319,7 @@ impl AcpServer {
             revoked = perm_mgr.revoke_workspace_hot(root).await?;
         }
         if let Some(mcp_mgr) = self.state.mcp_manager.read().await.clone() {
+            mcp_mgr.revoke_workspace_tokens(root).await;
             let _ = mcp_mgr.revoke_all(Some(root)).await;
         }
 
@@ -1400,7 +1401,7 @@ async fn execute_session_prompt(
         session.cwd.clone()
     };
 
-    let prompt_redactor = state.redactor.read().await.clone();
+    let prompt_redactor = state.redactor.snapshot();
     let (prompt_text, prompt_images, prompt_resources) =
         extract_prompt_content(&req.prompt, &session_cwd, &prompt_redactor)?;
     if prompt_text.trim().is_empty() && prompt_images.is_empty() && prompt_resources.is_empty() {
@@ -1665,7 +1666,7 @@ async fn execute_reserved_prompt(
     .await?;
 
     if let Some((pkg, _backend)) = &active_handoff {
-        let redacted_handoff = state.redactor.read().await.redact(&pkg.rendered);
+        let redacted_handoff = state.redactor.redact(&pkg.rendered);
         state
             .store
             .append_event(NewSessionEvent {
@@ -1734,7 +1735,7 @@ async fn execute_reserved_prompt(
             }
         }
     }
-    let redacted_prompt = state.redactor.read().await.redact(&prompt_text);
+    let redacted_prompt = state.redactor.redact(&prompt_text);
     let stored_prompt_content = if attachment_refs.is_empty() {
         redacted_prompt
     } else if redacted_prompt.trim().is_empty() {
@@ -1783,8 +1784,9 @@ async fn execute_reserved_prompt(
 
     // Bind local MCP manager to the active session workspace and turn attribution.
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
-        mcp_mgr.bind_workspace(Some(cwd.clone())).await;
-        mcp_mgr.bind_session(Some(session_id.clone())).await;
+        mcp_mgr
+            .bind_context(Some(session_id.clone()), Some(cwd.clone()))
+            .await;
     }
     {
         let mut attr = state.active_turn_attribution.write().await;
@@ -1830,7 +1832,7 @@ async fn execute_reserved_prompt(
                         )
                     }
                     Err(CoreError::NativeSessionLost(reason)) => {
-                        let safe_reason = state.redactor.read().await.redact(&reason);
+                        let safe_reason = state.redactor.redact(&reason);
                         tracing::warn!(
                             "native session '{}' lost before turn for runtime '{}': {}; reconstructing conservatively",
                             handle.native_session_id,
@@ -1894,8 +1896,7 @@ async fn execute_reserved_prompt(
                         )
                         .await?;
                         if let Some((pkg, _backend)) = &reconstructed {
-                            let redacted_handoff =
-                                state.redactor.read().await.redact(&pkg.rendered);
+                            let redacted_handoff = state.redactor.redact(&pkg.rendered);
                             state
                                 .store
                                 .append_event(NewSessionEvent {
@@ -1967,7 +1968,7 @@ async fn execute_reserved_prompt(
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
     }
 
-    let turn_redactor = state.redactor.read().await.clone();
+    let turn_redactor = state.redactor.snapshot();
 
     // Emit a concise, runtime-confirmed active-model banner directly to Zed
     // when starting or switching (runtime, model, reasoning, mode). Never
@@ -2437,7 +2438,19 @@ async fn start_and_register_native_session(
     reasoning: Option<&str>,
 ) -> Result<NativeSessionHandle, JsonRpcError> {
     let injections = match state.mcp_manager.read().await.clone() {
-        Some(mgr) => mgr.injections().to_vec(),
+        Some(mgr) => match mgr
+            .injections_for_session(session_id.clone(), cwd.clone())
+            .await
+        {
+            Ok(scoped) => scoped,
+            Err(err) => {
+                tracing::warn!(
+                    "failed issuing per-session MCP broker token for '{}'; using default broker injection: {err}",
+                    session_id.as_str()
+                );
+                mgr.injections().to_vec()
+            }
+        },
         None => Vec::new(),
     };
     let sandbox = match state.permission_manager.read().await.clone() {
@@ -2944,11 +2957,7 @@ async fn capture_and_record_workspace_drift(
     };
 
     if drifted {
-        let diff_summary = state
-            .redactor
-            .read()
-            .await
-            .redact(&effective_snap.render_summary());
+        let diff_summary = state.redactor.redact(&effective_snap.render_summary());
         state
             .store
             .append_event(NewSessionEvent {
@@ -3143,7 +3152,7 @@ async fn build_handoff_if_needed(
     .await
     .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("handoff worker join error: {err}")))?;
 
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     if pkg.used_fallback {
         emit_compaction_failed(
             negotiated_caps,
@@ -3403,7 +3412,7 @@ pub(crate) async fn process_client_forwarded_mcp_state(
 
     let policy = state.config.mcp.client_forwarded;
     let caps = *state.client_capabilities.read().await;
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     let safe_names = redactor.redact(&forwarded_names.join(", "));
 
     match policy {

@@ -15,7 +15,7 @@ use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, Nex0Config};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::{McpServerInjection, validate_local_http_url};
 use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::session::SessionId;
 use kat0_nex0_store::AsyncSqliteStore;
 use tokio::sync::Mutex;
@@ -46,11 +46,16 @@ pub struct LocalMcpStartupReport {
     pub discovered_tools: usize,
 }
 
+struct ManagedBroker {
+    server_name: String,
+    broker: LocalHttpBroker,
+}
+
 /// Manages strictly local MCP clients, optional local HTTP/STDIO broker(s),
 /// ephemeral runtime injections, workspace binding, central revocation, and
 /// graceful shutdown.
 pub struct LocalMcpManager {
-    brokers: Mutex<Vec<LocalHttpBroker>>,
+    brokers: Mutex<Vec<ManagedBroker>>,
     registries: Vec<ToolRegistry>,
     injections: Vec<McpServerInjection>,
     discovered_tools: usize,
@@ -84,7 +89,7 @@ impl LocalMcpManager {
     pub async fn start(
         config: &Nex0Config,
         store: Option<AsyncSqliteStore>,
-        redactor: &mut SecretRedactor,
+        redactor: &SharedRedactor,
         credential_resolver: &BrokerCredentialResolver,
         prompter: Arc<dyn McpPermissionPrompter>,
         recorder: Arc<dyn ToolEventRecorder>,
@@ -209,7 +214,10 @@ impl LocalMcpManager {
                         url: broker.endpoint_url().to_owned(),
                         ephemeral_session_token: broker.session_token().cloned(),
                     });
-                    brokers.push(broker);
+                    brokers.push(ManagedBroker {
+                        server_name: LOCAL_BROKER_SERVER_NAME.to_owned(),
+                        broker,
+                    });
                 }
 
                 Ok((
@@ -270,7 +278,10 @@ impl LocalMcpManager {
                             url: broker.endpoint_url().to_owned(),
                             ephemeral_session_token: broker.session_token().cloned(),
                         });
-                        brokers.push(broker);
+                        brokers.push(ManagedBroker {
+                            server_name: name.clone(),
+                            broker,
+                        });
                         registries.push(registry);
                     } else if server_cfg.transport == "stdio" {
                         let cmd = server_cfg.command.clone().ok_or_else(|| {
@@ -319,29 +330,78 @@ impl LocalMcpManager {
         &self.injections
     }
 
+    /// Builds session-scoped MCP server injections where every managed local
+    /// HTTP broker carries a dedicated ephemeral Bearer token permanently bound
+    /// to `(session_id, workspace_root)` (`S-H7`).
+    pub async fn injections_for_session(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+    ) -> Result<Vec<McpServerInjection>, CoreError> {
+        let brokers = self.brokers.lock().await;
+        if brokers.is_empty() {
+            return Ok(self.injections.clone());
+        }
+        let mut scoped = Vec::with_capacity(self.injections.len());
+        for inj in &self.injections {
+            match inj {
+                McpServerInjection::LoopbackHttp { name, url, .. } => {
+                    if let Some(managed) = brokers.iter().find(|b| &b.server_name == name) {
+                        let token = managed
+                            .broker
+                            .issue_session_token(session_id.clone(), workspace_root.clone())?;
+                        scoped.push(McpServerInjection::LoopbackHttp {
+                            name: name.clone(),
+                            url: url.clone(),
+                            ephemeral_session_token: Some(token),
+                        });
+                    } else {
+                        scoped.push(inj.clone());
+                    }
+                }
+                McpServerInjection::Stdio { .. } => scoped.push(inj.clone()),
+            }
+        }
+        Ok(scoped)
+    }
+
     /// Returns the number of upstream local MCP tools discovered at startup.
     #[must_use]
     pub const fn discovered_tool_count(&self) -> usize {
         self.discovered_tools
     }
 
-    /// Binds all active local broker instances to `workspace_root` for `mcp_tool_grants` lookups.
-    pub async fn bind_workspace(&self, workspace_root: Option<CanonicalWorkspaceRoot>) {
+    /// Atomically binds the fallback `(session_id, workspace_root)` context on
+    /// all active local broker instances (used for single-process runtimes and
+    /// STDIO bridges).
+    pub async fn bind_context(
+        &self,
+        session_id: Option<SessionId>,
+        workspace_root: Option<CanonicalWorkspaceRoot>,
+    ) {
         let brokers = self.brokers.lock().await;
-        for broker in brokers.iter() {
-            broker
+        for managed in brokers.iter() {
+            managed
+                .broker
                 .service()
-                .set_workspace_root(workspace_root.clone())
+                .bind_context(session_id.clone(), workspace_root.clone())
                 .await;
         }
     }
 
-    /// Binds all active local broker instances to `session_id` to scope built-in
-    /// read-only `session_recall` and `resolve_payload_ref` tool calls.
-    pub async fn bind_session(&self, session_id: Option<SessionId>) {
+    /// Revokes per-session HTTP broker tokens issued to `session_id` (invoked on `session/close`).
+    pub async fn revoke_session(&self, session_id: &SessionId) {
         let brokers = self.brokers.lock().await;
-        for broker in brokers.iter() {
-            broker.service().set_session_id(session_id.clone()).await;
+        for managed in brokers.iter() {
+            managed.broker.revoke_session_tokens(session_id);
+        }
+    }
+
+    /// Revokes per-session HTTP broker tokens bound to `workspace_root` (invoked on hot revoke).
+    pub async fn revoke_workspace_tokens(&self, workspace_root: &CanonicalWorkspaceRoot) {
+        let brokers = self.brokers.lock().await;
+        for managed in brokers.iter() {
+            managed.broker.revoke_workspace_tokens(workspace_root);
         }
     }
 
@@ -353,8 +413,8 @@ impl LocalMcpManager {
     ) -> Result<(), CoreError> {
         {
             let brokers = self.brokers.lock().await;
-            for broker in brokers.iter() {
-                broker.revoke();
+            for managed in brokers.iter() {
+                managed.broker.revoke();
             }
         }
         if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
@@ -369,8 +429,8 @@ impl LocalMcpManager {
     pub async fn shutdown(&self) {
         {
             let mut brokers = self.brokers.lock().await;
-            for broker in brokers.iter_mut() {
-                broker.shutdown().await;
+            for managed in brokers.iter_mut() {
+                managed.broker.shutdown().await;
             }
         }
         for registry in &self.registries {
@@ -385,7 +445,7 @@ pub async fn build_local_upstream_client(
     server_cfg: &McpServerConfig,
     max_message_bytes: usize,
     credential_resolver: &BrokerCredentialResolver,
-    redactor: &mut SecretRedactor,
+    redactor: &SharedRedactor,
 ) -> Result<Arc<dyn McpUpstreamClient>, CoreError> {
     server_cfg.validate(server_name)?;
     let resolved_cred = credential_resolver

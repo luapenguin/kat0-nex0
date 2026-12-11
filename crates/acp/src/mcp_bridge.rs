@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 };
 use kat0_nex0_core::config::PayloadLimits;
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use kat0_nex0_core::session::{Criticality, EventKind, PayloadBlob, RuntimeId, SessionId, TurnId};
 use kat0_nex0_core::traits::NewSessionEvent;
@@ -229,7 +229,7 @@ impl McpPermissionPrompter for AcpMcpPrompter {
 /// shared SQLite `Event Store`, spilling oversized outputs to `payload_blobs`.
 pub(crate) struct AcpMcpEventRecorder {
     store: AsyncSqliteStore,
-    redactor: SecretRedactor,
+    redactor: SharedRedactor,
     limits: PayloadLimits,
     active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
 }
@@ -237,7 +237,7 @@ pub(crate) struct AcpMcpEventRecorder {
 impl AcpMcpEventRecorder {
     pub(crate) fn new(
         store: AsyncSqliteStore,
-        redactor: SecretRedactor,
+        redactor: SharedRedactor,
         limits: PayloadLimits,
         active: Arc<RwLock<Option<ActiveTurnAttribution>>>,
     ) -> Self {

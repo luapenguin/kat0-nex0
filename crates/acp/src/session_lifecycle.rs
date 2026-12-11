@@ -139,7 +139,7 @@ pub(crate) async fn handle_session_list(
         .await
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     let active_additional: std::collections::HashMap<SessionId, Vec<String>> = {
         let sessions_guard = state.sessions.lock().await;
         sessions_guard
@@ -216,7 +216,7 @@ pub(crate) async fn handle_session_set_title(
 
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
-    let redacted = state.redactor.read().await.redact(raw_title);
+    let redacted = state.redactor.redact(raw_title);
     let title = SessionTitle::new(&redacted)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
@@ -240,7 +240,7 @@ pub(crate) async fn handle_session_set_title(
         }
     }
 
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     emit_session_info_update(
         out_tx,
         &session_id,
@@ -325,8 +325,9 @@ pub(crate) async fn handle_session_resume(
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
 
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
-        mcp_mgr.bind_workspace(Some(cwd.clone())).await;
-        mcp_mgr.bind_session(Some(session_id.clone())).await;
+        mcp_mgr
+            .bind_context(Some(session_id.clone()), Some(cwd.clone()))
+            .await;
     }
 
     if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
@@ -443,6 +444,11 @@ pub(crate) async fn handle_session_close(
     if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
         for sid in &to_close {
             perm_mgr.clear_session_trust(sid).await;
+        }
+    }
+    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+        for sid in &to_close {
+            mcp_mgr.revoke_session(sid).await;
         }
     }
     {
@@ -599,8 +605,9 @@ pub(crate) async fn handle_session_fork(
     }
 
     if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
-        mcp_mgr.bind_workspace(Some(target_cwd)).await;
-        mcp_mgr.bind_session(Some(new_session_id.clone())).await;
+        mcp_mgr
+            .bind_context(Some(new_session_id.clone()), Some(target_cwd))
+            .await;
     }
 
     let mut post_notifications = vec![build_available_commands_notification(&new_session_id)];
@@ -677,7 +684,7 @@ pub(crate) async fn maybe_auto_title_session(
         return;
     }
 
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     let redacted_prompt = redactor.redact(prompt_text);
     let Some(title) = SessionTitle::from_prompt(&redacted_prompt) else {
         return;

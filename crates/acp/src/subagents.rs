@@ -281,7 +281,7 @@ pub(crate) async fn handle_subagent_spawn(
         ));
     }
 
-    let redactor = state.redactor.read().await.clone();
+    let redactor = state.redactor.snapshot();
     let title = params
         .get("title")
         .and_then(Value::as_str)
