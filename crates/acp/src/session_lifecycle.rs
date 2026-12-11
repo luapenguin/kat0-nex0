@@ -36,7 +36,7 @@ use crate::updates::emit_usage_update;
 ///
 /// Rejects non-arrays, non-strings, non-existent/non-directory paths, and
 /// lists exceeding `MAX_ADDITIONAL_ROOTS` with `ERR_INVALID_PARAMS`.
-pub(crate) fn parse_additional_directories(
+pub(crate) async fn parse_additional_directories(
     params: &Value,
     primary: &CanonicalWorkspaceRoot,
 ) -> Result<WorkspaceRootSet, JsonRpcError> {
@@ -67,7 +67,7 @@ pub(crate) fn parse_additional_directories(
                 format!("additional directory '{raw_path}' must be an absolute path"),
             ));
         }
-        additional.push(canonicalize_cwd(Path::new(trimmed))?);
+        additional.push(canonicalize_cwd(Path::new(trimmed)).await?);
     }
     WorkspaceRootSet::new(primary.clone(), additional)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))
@@ -89,7 +89,7 @@ pub(crate) async fn handle_session_list(
                     "session/list 'cwd' must not be empty",
                 ));
             }
-            Some(canonicalize_cwd(Path::new(raw_cwd))?)
+            Some(canonicalize_cwd(Path::new(raw_cwd)).await?)
         }
         Some(_) => {
             return Err(JsonRpcError::new(
@@ -284,8 +284,8 @@ pub(crate) async fn handle_session_resume(
 
     let session_id = SessionId::new(raw_session_id)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
-    let cwd = canonicalize_cwd(Path::new(raw_cwd))?;
-    let root_set = parse_additional_directories(&params, &cwd)?;
+    let cwd = canonicalize_cwd(Path::new(raw_cwd)).await?;
+    let root_set = parse_additional_directories(&params, &cwd).await?;
     if let Some(ref tp) = traceparent {
         tracing::debug!(
             session_id = %session_id,
@@ -325,13 +325,13 @@ pub(crate) async fn handle_session_resume(
         .await
         .map_err(|err| core_to_rpc(&err, &state.redactor))?;
 
-    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+    if let Some(mcp_mgr) = state.mcp_manager() {
         mcp_mgr
             .bind_context(Some(session_id.clone()), Some(cwd.clone()))
             .await;
     }
 
-    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+    if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(session_id.clone(), root_set.clone())
             .await;
@@ -413,7 +413,7 @@ pub(crate) async fn handle_session_close(
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
     // Cascade close cleanly to any active descendant subagents first, then close `session_id`.
-    let mut to_close = state.subagents.descendants_of(&session_id).await;
+    let mut to_close = state.subagents.descendants_of(&session_id);
     to_close.push(session_id);
 
     let removed_sessions: Vec<LogicalSessionState> = {
@@ -437,17 +437,17 @@ pub(crate) async fn handle_session_close(
         }
     }
 
-    if let Some(broker) = state.elicitation_broker.read().await.clone() {
+    if let Some(broker) = state.elicitation_broker() {
         for sid in &to_close {
             broker.cancel_session_elicitations(sid).await;
         }
     }
-    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+    if let Some(perm_mgr) = state.permission_manager() {
         for sid in &to_close {
             perm_mgr.clear_session_trust(sid).await;
         }
     }
-    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+    if let Some(mcp_mgr) = state.mcp_manager() {
         for sid in &to_close {
             mcp_mgr.revoke_session(sid).await;
         }
@@ -459,7 +459,7 @@ pub(crate) async fn handle_session_close(
         }
     }
     for sid in &to_close {
-        state.subagents.release_slot(sid).await;
+        state.subagents.release_slot(sid);
     }
 
     Ok(json!({}))
@@ -499,7 +499,7 @@ pub(crate) async fn handle_session_fork(
     };
 
     let target_cwd = match params.get("cwd") {
-        Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd))?,
+        Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd)).await?,
         None | Some(Value::Null) => source_summary.workspace_root.ok_or_else(|| {
             JsonRpcError::new(
                 ERR_INVALID_PARAMS,
@@ -586,8 +586,8 @@ pub(crate) async fn handle_session_fork(
     };
     let config_options = build_config_options_json(&catalog, &initial_selection, negotiated_caps);
 
-    let fork_root_set = parse_additional_directories(&params, &target_cwd)?;
-    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+    let fork_root_set = parse_additional_directories(&params, &target_cwd).await?;
+    if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(new_session_id.clone(), fork_root_set.clone())
             .await;
@@ -604,7 +604,7 @@ pub(crate) async fn handle_session_fork(
         sessions.insert(new_session_id.clone(), forked_state);
     }
 
-    if let Some(mcp_mgr) = state.mcp_manager.read().await.clone() {
+    if let Some(mcp_mgr) = state.mcp_manager() {
         mcp_mgr
             .bind_context(Some(new_session_id.clone()), Some(target_cwd))
             .await;

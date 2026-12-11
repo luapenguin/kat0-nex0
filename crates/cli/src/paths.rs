@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Path resolution, configuration loading with permission checks, secret
+//! redactor/tracer setup, and workspace canonicalization for the CLI.
+
+use std::path::{Path, PathBuf};
+
+use directories::BaseDirs;
+use kat0_nex0_core::config::Nex0Config;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
+use kat0_nex0_core::traits::CredentialProvider;
+
+pub(crate) struct AppPaths {
+    pub(crate) config_path: PathBuf,
+    pub(crate) db_path: PathBuf,
+    pub(crate) traces_dir: PathBuf,
+}
+
+pub(crate) fn resolve_paths(
+    explicit_config: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+) -> Result<AppPaths, CoreError> {
+    let base = BaseDirs::new()
+        .ok_or_else(|| CoreError::InvalidPath("could not resolve user base directories".into()))?;
+    let config_path = explicit_config
+        .unwrap_or_else(|| base.config_dir().join("kat0-nex0").join("kat0-nex0.toml"));
+    let db_path =
+        explicit_db.unwrap_or_else(|| base.data_local_dir().join("kat0-nex0").join("kat0-nex0.db"));
+    let traces_dir = base.data_local_dir().join("kat0-nex0").join("traces");
+    Ok(AppPaths {
+        config_path,
+        db_path,
+        traces_dir,
+    })
+}
+
+pub(crate) fn load_config(path: &Path) -> Result<(Nex0Config, bool), CoreError> {
+    if !path.exists() {
+        let cfg = Nex0Config::default();
+        cfg.validate()?;
+        return Ok((cfg, false));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        CoreError::InvalidConfig(format!("failed to read '{}': {err}", path.display()))
+    })?;
+    let cfg = Nex0Config::from_toml_str(&raw)?;
+    if cfg.has_any_token_command() {
+        verify_config_not_group_or_world_writable(path)?;
+    }
+    Ok((cfg, true))
+}
+
+#[cfg(unix)]
+fn verify_config_not_group_or_world_writable(path: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        CoreError::InvalidConfig(format!(
+            "failed to inspect permissions on config '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mode = meta.permissions().mode();
+    if (mode & 0o022) != 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "config '{}' defines token_command but is group/world-writable (mode {:04o}); restrict to 0600 or 0644",
+            path.display(),
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_config_not_group_or_world_writable(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+pub(crate) fn build_redactor_and_tracer(
+    config: &Nex0Config,
+    enabled: bool,
+    creds: &dyn CredentialProvider,
+) -> Result<(SharedRedactor, WireTracer), CoreError> {
+    let mut redactor = SecretRedactor::new();
+    for server in config.mcp.servers.values() {
+        if let Some(env_key) = &server.token_env
+            && let Ok(secret) = creds.resolve(env_key)
+        {
+            redactor.register(secret);
+        }
+    }
+    let shared = SharedRedactor::new(redactor);
+    let tracer = WireTracer::new(enabled, config.limits.max_trace_line_bytes, shared.clone())?;
+    Ok((shared, tracer))
+}
+
+pub(crate) fn canonicalize_workspace(path: &Path) -> Result<CanonicalWorkspaceRoot, CoreError> {
+    let canonical = std::fs::canonicalize(path).map_err(|err| {
+        CoreError::InvalidPath(format!(
+            "failed to canonicalize '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "'{}' is not a directory",
+            canonical.display()
+        )));
+    }
+    let as_str = canonical
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidPath("workspace path is not valid UTF-8".into()))?;
+    CanonicalWorkspaceRoot::new(as_str)
+}
+
+pub(crate) fn truncate_utf8_preview(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct StaticCredentialProvider {
+        expected_key: &'static str,
+        secret: &'static str,
+    }
+
+    impl CredentialProvider for StaticCredentialProvider {
+        fn resolve(&self, key: &str) -> Result<SecretString, CoreError> {
+            if key == self.expected_key {
+                Ok(SecretString::from(self.secret))
+            } else {
+                Err(CoreError::Credential("missing".to_owned()))
+            }
+        }
+
+        fn is_available(&self, key: &str) -> bool {
+            key == self.expected_key
+        }
+    }
+
+    #[test]
+    fn canonicalize_workspace_accepts_existing_dir_and_rejects_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = canonicalize_workspace(dir.path())?;
+        assert!(root.as_str().starts_with('/'));
+
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, b"hello")?;
+        assert!(canonicalize_workspace(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wire_tracer_redacts_configured_mcp_secret() -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+
+        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
+        use kat0_nex0_core::redaction::WireDirection;
+
+        let mut cfg = Nex0Config::default();
+        cfg.mcp.servers.insert(
+            "mcphub".to_owned(),
+            McpServerConfig {
+                enabled: true,
+                role: McpServerRole::Broker,
+                transport: "streamable-http".to_owned(),
+                url: Some("http://127.0.0.1:3000/mcp".to_owned()),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                token_env: Some("MCPHUB_TOKEN".to_owned()),
+                token_file: None,
+                keyring_service: None,
+                keyring_account: None,
+                token_command: None,
+            },
+        );
+        let creds = StaticCredentialProvider {
+            expected_key: "MCPHUB_TOKEN",
+            secret: "tok_live_mcphub_secret_999",
+        };
+        let (_redactor, tracer) = build_redactor_and_tracer(&cfg, true, &creds)?;
+        let line = tracer
+            .format_frame(
+                "mcp",
+                WireDirection::Inbound,
+                "Bearer tok_live_mcphub_secret_999",
+            )
+            .ok_or("expected formatted wire trace")?;
+        assert!(!line.contains("tok_live_mcphub_secret_999"));
+        assert!(line.contains("[REDACTED]"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_paths_defaults_to_kat0_nex0_config_and_db() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let paths = resolve_paths(None, None)?;
+        assert!(paths.config_path.ends_with("kat0-nex0/kat0-nex0.toml"));
+        assert!(paths.db_path.ends_with("kat0-nex0/kat0-nex0.db"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage1_load_config_rejects_world_writable_config_with_token_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new()?;
+        let cfg_path = dir.path().join("kat0-nex0.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+schema_version = 2
+[mcp.servers.hub]
+transport = "streamable-http"
+url = "http://127.0.0.1:3000/mcp"
+token_command = ["pass", "show", "hub/token"]
+"#,
+        )?;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o666))?;
+        assert!(
+            load_config(&cfg_path).is_err(),
+            "group/world-writable config with token_command must be rejected"
+        );
+
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+        let (cfg, existed) = load_config(&cfg_path)?;
+        assert!(existed);
+        assert!(cfg.has_any_token_command());
+        Ok(())
+    }
+}

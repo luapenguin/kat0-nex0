@@ -365,14 +365,23 @@ async fn render_handoff(
         .as_ref()
         .map(|cp| cp.last_confirmed_event_id.0)
         .unwrap_or(0);
-    let pending: Vec<&kat0_nex0_core::session::SessionEvent> = events
+    let pending_contents: Vec<String> = events
         .iter()
         .filter(|ev| {
             ev.event_id.0 > min_confirmed
                 && !matches!(ev.kind, EventKind::Handoff | EventKind::PermissionDecision)
         })
+        .map(|ev| ev.content.clone())
         .collect();
-    let est_tokens: usize = pending.iter().map(|ev| count_tokens(&ev.content)).sum();
+    let pending_count = pending_contents.len();
+    let est_tokens: usize = tokio::task::spawn_blocking(move || {
+        pending_contents
+            .iter()
+            .map(|content| count_tokens(content))
+            .sum()
+    })
+    .await
+    .unwrap_or(0);
 
     let mut out = String::from("[kat0-nex0 handoff]\n");
     if mark_fresh {
@@ -383,14 +392,13 @@ async fn render_handoff(
     out.push_str(&format!(
         "- active runtime: {}\n\
          - confirmed checkpoint: #{min_confirmed}\n\
-         - pending delta events: {} (~{est_tokens} estimated tokens)\n\
+         - pending delta events: {pending_count} (~{est_tokens} estimated tokens)\n\
          - tracked tasks: {}\n\
          - fresh_handoff armed: {fresh_armed}\n",
         active_runtime
             .as_ref()
             .map(|r| r.as_str())
             .unwrap_or("none"),
-        pending.len(),
         tasks.len()
     ));
     Ok(out)
@@ -408,7 +416,7 @@ async fn render_mcp(state: &Arc<ServerState>) -> String {
          - client_forwarded policy: {forwarding_policy}\n"
     );
 
-    if let Some(mgr) = state.mcp_manager.read().await.clone() {
+    if let Some(mgr) = state.mcp_manager() {
         let injections = mgr.injections();
         if injections.is_empty() {
             out.push_str("- active runtime injections: none\n");
@@ -450,7 +458,7 @@ async fn render_trust(
         session.cwd.clone()
     };
 
-    let scope_label = if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+    let scope_label = if let Some(perm_mgr) = state.permission_manager() {
         match perm_mgr
             .effective_trust(session_id, &cwd)
             .await

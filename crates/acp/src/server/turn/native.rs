@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Native runtime session lifecycle, conservative single reconstruction,
+//! active-model banner emission, and turn execution.
+
+use std::sync::Arc;
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
+    TextContent,
+};
+use kat0_nex0_core::capabilities::TraceParent;
+use kat0_nex0_core::config::Nex0Config;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, JsonRpcError, build_notification};
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
+use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::runtime::{
+    ModelDescriptor, NativeSessionHandle, PromptImage, PromptInput, PromptResource, RuntimeAdapter,
+    RuntimeHostMediator, SessionConfigRequest, TurnOutcome,
+};
+use kat0_nex0_core::session::{
+    EventId, HandoffPackage, RuntimeId, RuntimeSessionStatus, SessionId, TurnId, WorkspaceSnapshot,
+};
+use kat0_nex0_core::time::now_epoch_ms;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::errors::{core_to_rpc, core_to_rpc_with_config};
+use crate::updates::emit_notice_if_supported;
+
+use super::super::state::{ActiveTurn, AnnouncedSessionState, ServerState};
+use super::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
+use super::reserve::ReservedTurnPlan;
+use super::sink::{TurnActivityTracker, TurnSinkContext, make_turn_sink};
+
+pub(super) struct PreparedNativeSession {
+    pub(super) native_session: NativeSessionHandle,
+    pub(super) verified_by_runtime: bool,
+    pub(super) effective_reasoning: Option<String>,
+    pub(super) effective_mode: Option<String>,
+}
+
+pub(super) struct TurnExecutionRequest<'a> {
+    pub(super) state: &'a Arc<ServerState>,
+    pub(super) out_tx: &'a mpsc::Sender<Value>,
+    pub(super) adapter: &'a dyn RuntimeAdapter,
+    pub(super) session_id: &'a SessionId,
+    pub(super) turn_id: &'a TurnId,
+    pub(super) cwd: &'a CanonicalWorkspaceRoot,
+    pub(super) model: &'a ModelDescriptor,
+    pub(super) reasoning: Option<String>,
+    pub(super) effective_mode: Option<String>,
+    pub(super) compression_enabled: bool,
+    pub(super) active_workspace: Option<&'a WorkspaceSnapshot>,
+    pub(super) user_prompt_event_id: EventId,
+    pub(super) stream_message_id: String,
+    pub(super) prompt_text: String,
+    pub(super) prompt_images: Arc<[PromptImage]>,
+    pub(super) prompt_resources: Arc<[PromptResource]>,
+    pub(super) traceparent: Option<TraceParent>,
+    pub(super) turn_redactor: &'a SecretRedactor,
+    pub(super) native_session: NativeSessionHandle,
+}
+
+async fn start_and_register_native_session(
+    state: &Arc<ServerState>,
+    adapter: &dyn RuntimeAdapter,
+    session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+    model_id: &str,
+    reasoning: Option<&str>,
+) -> Result<NativeSessionHandle, JsonRpcError> {
+    let injections = match state.mcp_manager() {
+        Some(mgr) => match mgr
+            .injections_for_session(session_id.clone(), cwd.clone())
+            .await
+        {
+            Ok(scoped) => scoped,
+            Err(err) => {
+                tracing::warn!(
+                    "failed issuing per-session MCP broker token for '{}'; using default broker injection: {err}",
+                    session_id.as_str()
+                );
+                mgr.injections().to_vec()
+            }
+        },
+        None => Vec::new(),
+    };
+    let sandbox = match state.permission_manager() {
+        Some(mgr) => mgr.native_sandbox_policy(session_id, cwd).await,
+        None => NativeSandboxPolicy::from_config(&state.config.permissions, false),
+    };
+    let started = adapter
+        .start_session(session_id, cwd, model_id, reasoning, &injections, &sandbox)
+        .await
+        .map_err(|err| core_to_rpc_with_config(&err, &state.config, &state.redactor))?;
+    state
+        .store
+        .upsert_runtime_session(
+            session_id.clone(),
+            started.clone(),
+            RuntimeSessionStatus::Active,
+            now_epoch_ms(),
+        )
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(session_id) {
+        session
+            .native_sessions
+            .insert(started.runtime_id.clone(), started.clone());
+    }
+    Ok(started)
+}
+
+async fn start_and_configure_native_session(
+    state: &Arc<ServerState>,
+    adapter: &dyn RuntimeAdapter,
+    session_id: &SessionId,
+    plan: &ReservedTurnPlan,
+) -> Result<PreparedNativeSession, JsonRpcError> {
+    let started = start_and_register_native_session(
+        state,
+        adapter,
+        session_id,
+        &plan.cwd,
+        &plan.model.model_id,
+        plan.reasoning.as_deref(),
+    )
+    .await?;
+    let confirmed = adapter
+        .configure_session(
+            &started,
+            SessionConfigRequest {
+                model_id: &plan.model.model_id,
+                reasoning_effort: plan.reasoning.as_deref(),
+                mode_id: plan.mode.as_deref(),
+            },
+        )
+        .await
+        .ok();
+    let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+    let eff_reasoning = confirmed
+        .as_ref()
+        .filter(|c| c.verified_by_runtime)
+        .map(|c| c.reasoning_effort.clone())
+        .unwrap_or_else(|| plan.reasoning.clone());
+    let eff_mode = confirmed
+        .as_ref()
+        .filter(|c| c.verified_by_runtime)
+        .map(|c| c.confirmed_mode_id.clone())
+        .unwrap_or_else(|| plan.mode.clone());
+    Ok(PreparedNativeSession {
+        native_session: started,
+        verified_by_runtime: verified,
+        effective_reasoning: eff_reasoning,
+        effective_mode: eff_mode,
+    })
+}
+
+pub(super) struct PrepareNativeSessionRequest<'a> {
+    pub(super) state: &'a Arc<ServerState>,
+    pub(super) out_tx: &'a mpsc::Sender<Value>,
+    pub(super) adapter: &'a dyn RuntimeAdapter,
+    pub(super) session_id: &'a SessionId,
+    pub(super) turn_id: &'a TurnId,
+    pub(super) plan: &'a ReservedTurnPlan,
+    pub(super) prompt_text: &'a str,
+    pub(super) active_workspace: Option<&'a WorkspaceSnapshot>,
+    pub(super) user_prompt_event_id: EventId,
+}
+
+pub(super) async fn ensure_or_reconstruct_native_session(
+    req: PrepareNativeSessionRequest<'_>,
+    active_handoff: &mut Option<(HandoffPackage, String)>,
+) -> Result<PreparedNativeSession, JsonRpcError> {
+    let PrepareNativeSessionRequest {
+        state,
+        out_tx,
+        adapter,
+        session_id,
+        turn_id,
+        plan,
+        prompt_text,
+        active_workspace,
+        user_prompt_event_id,
+    } = req;
+    let Some(handle) = plan.existing_native.clone() else {
+        return start_and_configure_native_session(state, adapter, session_id, plan).await;
+    };
+
+    match adapter
+        .configure_session(
+            &handle,
+            SessionConfigRequest {
+                model_id: &plan.model.model_id,
+                reasoning_effort: plan.reasoning.as_deref(),
+                mode_id: plan.mode.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(confirmed) => {
+            let eff_reasoning = if confirmed.verified_by_runtime {
+                confirmed.reasoning_effort
+            } else {
+                plan.reasoning.clone()
+            };
+            let eff_mode = if confirmed.verified_by_runtime {
+                confirmed.confirmed_mode_id
+            } else {
+                plan.mode.clone()
+            };
+            Ok(PreparedNativeSession {
+                native_session: handle,
+                verified_by_runtime: confirmed.verified_by_runtime,
+                effective_reasoning: eff_reasoning,
+                effective_mode: eff_mode,
+            })
+        }
+        Err(CoreError::NativeSessionLost(reason)) => {
+            let safe_reason = state.redactor.redact(&reason);
+            tracing::warn!(
+                "native session '{}' lost before turn for runtime '{}': {}; reconstructing conservatively",
+                handle.native_session_id,
+                plan.model.runtime_id,
+                safe_reason
+            );
+            state
+                .store
+                .upsert_runtime_session(
+                    session_id.clone(),
+                    handle,
+                    RuntimeSessionStatus::Lost,
+                    now_epoch_ms(),
+                )
+                .await
+                .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+
+            let prepared =
+                start_and_configure_native_session(state, adapter, session_id, plan).await?;
+            let reconstructed = build_handoff_if_needed(
+                state,
+                out_tx,
+                HandoffBuildRequest {
+                    session_id,
+                    runtime_id: &plan.model.runtime_id,
+                    prompt_text,
+                    active_workspace,
+                    force_reconstruct: true,
+                    ignore_checkpoint: true,
+                    compression_enabled: plan.compression_enabled,
+                    exclude_event_id: Some(user_prompt_event_id),
+                },
+            )
+            .await?;
+            if let Some((pkg, _)) = &reconstructed {
+                persist_handoff_event(
+                    state,
+                    session_id,
+                    turn_id,
+                    &plan.model.runtime_id,
+                    &plan.model.model_id,
+                    pkg,
+                )
+                .await?;
+            }
+            *active_handoff = reconstructed;
+            Ok(prepared)
+        }
+        Err(err) => Err(JsonRpcError::new(
+            ERR_INTERNAL,
+            format!("failed to confirm active model/mode on runtime: {err}"),
+        )),
+    }
+}
+
+pub(super) async fn set_active_turn(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    runtime_id: &RuntimeId,
+    native_session: &NativeSessionHandle,
+) -> bool {
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(session_id) {
+        session.active_turn = Some(ActiveTurn {
+            runtime_id: runtime_id.clone(),
+            native_session: native_session.clone(),
+        });
+        return session.lifecycle.is_cancelling();
+    }
+    false
+}
+
+pub(super) async fn emit_model_banner_if_changed(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    model: &ModelDescriptor,
+    prepared: &PreparedNativeSession,
+    handoff_reconstructed: Option<bool>,
+    turn_redactor: &SecretRedactor,
+) {
+    if !state.config.session.announce_active_model {
+        return;
+    }
+    let next_key = AnnouncedSessionState {
+        runtime_id: model.runtime_id.clone(),
+        model_id: model.model_id.clone(),
+        reasoning: prepared.effective_reasoning.clone(),
+        mode: prepared.effective_mode.clone(),
+    };
+    let prev_announced = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.get_mut(session_id).and_then(|s| {
+            if s.last_announced_model.as_ref() == Some(&next_key) {
+                None
+            } else {
+                Some(s.last_announced_model.replace(next_key.clone()))
+            }
+        })
+    };
+    let Some(prev_opt) = prev_announced else {
+        return;
+    };
+    let banner = format_active_model_banner(
+        prev_opt.as_ref(),
+        &model.runtime_id,
+        &model.model_id,
+        prepared.effective_reasoning.as_deref(),
+        prepared.effective_mode.as_deref(),
+        handoff_reconstructed,
+        prepared.verified_by_runtime,
+    );
+    let safe_banner = turn_redactor.redact(&banner);
+    let notif = SessionNotification::new(
+        AcpSessionId::new(session_id.as_str()),
+        SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            safe_banner,
+        )))),
+    );
+    if let Ok(notif_val) = serde_json::to_value(&notif) {
+        let _ = out_tx
+            .send(build_notification("session/update", notif_val))
+            .await;
+    }
+}
+
+fn format_active_model_banner(
+    previous: Option<&AnnouncedSessionState>,
+    runtime_id: &RuntimeId,
+    model_id: &str,
+    reasoning: Option<&str>,
+    mode: Option<&str>,
+    handoff_reconstructed: Option<bool>,
+    verified_by_runtime: bool,
+) -> String {
+    let status = if verified_by_runtime {
+        "confirmed by runtime"
+    } else {
+        "applied"
+    };
+    let reasoning_suffix = reasoning
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(", reasoning: {r}"))
+        .unwrap_or_default();
+    let mode_suffix = mode
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(", mode: {m}"))
+        .unwrap_or_default();
+
+    if let (Some(prev), Some(reconstructed)) = (previous, handoff_reconstructed)
+        && &prev.runtime_id != runtime_id
+    {
+        let handoff_mode = if reconstructed {
+            "reconstructed"
+        } else {
+            "incremental"
+        };
+        return format!(
+            "[kat0-nex0] handoff: {}/{} → {runtime_id}/{model_id} ({handoff_mode}{reasoning_suffix}{mode_suffix}, {status})\n",
+            prev.runtime_id, prev.model_id
+        );
+    }
+
+    format!(
+        "[kat0-nex0] active: {runtime_id} · {model_id} ({status}{reasoning_suffix}{mode_suffix})\n"
+    )
+}
+
+/// Runs the turn once, and on `CoreError::NativeSessionLost` performs a single
+/// conservative session reconstruction and retry. Returns `Ok(None)` if the
+/// turn was cancelled before the retry began.
+pub(super) async fn run_turn_with_single_reconstruction(
+    req: TurnExecutionRequest<'_>,
+    active_handoff: &mut Option<(HandoffPackage, String)>,
+) -> Result<Option<(TurnOutcome, TurnActivityTracker)>, JsonRpcError> {
+    let host_mediator: Option<Arc<dyn RuntimeHostMediator>> = req
+        .state
+        .permission_manager()
+        .map(|mgr| mgr as Arc<dyn RuntimeHostMediator>);
+    let negotiated_caps = *req.state.client_capabilities.read().await;
+
+    let input = PromptInput {
+        session_id: req.session_id.clone(),
+        workspace_root: req.cwd.clone(),
+        turn_id: req.turn_id.clone(),
+        native_session: req.native_session.clone(),
+        model_id: req.model.model_id.clone(),
+        reasoning_effort: req.reasoning.clone(),
+        mode_id: req.effective_mode.clone(),
+        handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
+        prompt: req.prompt_text.clone(),
+        images: Arc::clone(&req.prompt_images),
+        embedded_resources: Arc::clone(&req.prompt_resources),
+        host_mediator: host_mediator.clone(),
+        traceparent: req.traceparent.clone(),
+    };
+
+    let activity = TurnActivityTracker::default();
+    let first_res = req
+        .adapter
+        .run_turn(
+            input,
+            make_turn_sink(TurnSinkContext {
+                caps: negotiated_caps,
+                out_tx: req.out_tx,
+                session_id: req.session_id,
+                cwd: req.cwd,
+                limits: req.state.config.limits,
+                redactor: req.turn_redactor,
+                tracker: &activity,
+                message_id: req.stream_message_id.clone(),
+            }),
+        )
+        .await;
+
+    match first_res {
+        Ok(outcome) => Ok(Some((outcome, activity))),
+        Err(CoreError::NativeSessionLost(reason)) => {
+            reconstruct_and_retry_turn(req, negotiated_caps, host_mediator, reason, active_handoff)
+                .await
+        }
+        Err(err) => {
+            emit_runtime_turn_error_notice(
+                negotiated_caps,
+                req.out_tx,
+                req.session_id,
+                &req.state.config,
+                &err,
+                req.turn_redactor,
+            )
+            .await;
+            Err(core_to_rpc_with_config(
+                &err,
+                &req.state.config,
+                &req.state.redactor,
+            ))
+        }
+    }
+}
+
+async fn reconstruct_and_retry_turn(
+    req: TurnExecutionRequest<'_>,
+    negotiated_caps: kat0_nex0_core::capabilities::NegotiatedClientCapabilities,
+    host_mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    reason: String,
+    active_handoff: &mut Option<(HandoffPackage, String)>,
+) -> Result<Option<(TurnOutcome, TurnActivityTracker)>, JsonRpcError> {
+    tracing::warn!(
+        "native session '{}' lost for runtime '{}': {}; reconstructing conservatively",
+        req.native_session.native_session_id,
+        req.model.runtime_id,
+        req.turn_redactor.redact(&reason)
+    );
+    emit_notice_if_supported(
+        negotiated_caps,
+        req.out_tx,
+        req.session_id,
+        "info",
+        "Native runtime session reconstructed",
+        &format!(
+            "Native session on '{}' expired; conservatively rebuilding context on a fresh runtime session.",
+            req.model.runtime_id
+        ),
+        req.turn_redactor,
+    )
+    .await;
+    req.state
+        .store
+        .upsert_runtime_session(
+            req.session_id.clone(),
+            req.native_session,
+            RuntimeSessionStatus::Lost,
+            now_epoch_ms(),
+        )
+        .await
+        .map_err(|err| core_to_rpc(&err, &req.state.redactor))?;
+
+    let restarted = start_and_register_native_session(
+        req.state,
+        req.adapter,
+        req.session_id,
+        req.cwd,
+        &req.model.model_id,
+        req.reasoning.as_deref(),
+    )
+    .await?;
+    if set_active_turn(req.state, req.session_id, &req.model.runtime_id, &restarted).await {
+        let _ = req.adapter.cancel_turn(&restarted).await;
+        return Ok(None);
+    }
+
+    let reconstructed = build_handoff_if_needed(
+        req.state,
+        req.out_tx,
+        HandoffBuildRequest {
+            session_id: req.session_id,
+            runtime_id: &req.model.runtime_id,
+            prompt_text: &req.prompt_text,
+            active_workspace: req.active_workspace,
+            force_reconstruct: true,
+            ignore_checkpoint: true,
+            compression_enabled: req.compression_enabled,
+            exclude_event_id: Some(req.user_prompt_event_id),
+        },
+    )
+    .await?;
+    if let Some((pkg, _)) = &reconstructed {
+        persist_handoff_event(
+            req.state,
+            req.session_id,
+            req.turn_id,
+            &req.model.runtime_id,
+            &req.model.model_id,
+            pkg,
+        )
+        .await?;
+    }
+    let retry_handoff_context = reconstructed.as_ref().map(|(pkg, _)| pkg.rendered.clone());
+    *active_handoff = reconstructed;
+
+    let retry_input = PromptInput {
+        session_id: req.session_id.clone(),
+        workspace_root: req.cwd.clone(),
+        turn_id: req.turn_id.clone(),
+        native_session: restarted,
+        model_id: req.model.model_id.clone(),
+        reasoning_effort: req.reasoning,
+        mode_id: req.effective_mode,
+        handoff_context: retry_handoff_context,
+        prompt: req.prompt_text,
+        images: req.prompt_images,
+        embedded_resources: req.prompt_resources,
+        host_mediator,
+        traceparent: req.traceparent,
+    };
+
+    let retry_activity = TurnActivityTracker::default();
+    let outcome = req
+        .adapter
+        .run_turn(
+            retry_input,
+            make_turn_sink(TurnSinkContext {
+                caps: negotiated_caps,
+                out_tx: req.out_tx,
+                session_id: req.session_id,
+                cwd: req.cwd,
+                limits: req.state.config.limits,
+                redactor: req.turn_redactor,
+                tracker: &retry_activity,
+                message_id: req.stream_message_id,
+            }),
+        )
+        .await
+        .map_err(|err| core_to_rpc_with_config(&err, &req.state.config, &req.state.redactor))?;
+    Ok(Some((outcome, retry_activity)))
+}
+
+async fn emit_runtime_turn_error_notice(
+    caps: kat0_nex0_core::capabilities::NegotiatedClientCapabilities,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    config: &Nex0Config,
+    err: &CoreError,
+    turn_redactor: &SecretRedactor,
+) {
+    if let CoreError::RuntimeAuthRequired { runtime, .. } = err {
+        let login_cmd = runtime_login_command(config, runtime);
+        emit_notice_if_supported(
+            caps,
+            out_tx,
+            session_id,
+            "error",
+            &format!("Authentication required for '{runtime}'"),
+            &format!(
+                "Run '{login_cmd}' in your terminal or click Log in to re-authenticate '{runtime}'."
+            ),
+            turn_redactor,
+        )
+        .await;
+    } else if let CoreError::RuntimeQuotaExhausted { runtime, .. } = err {
+        emit_notice_if_supported(
+            caps,
+            out_tx,
+            session_id,
+            "warning",
+            &format!("Quota exceeded for '{runtime}'"),
+            &format!(
+                "Runtime '{runtime}' reported quota exhaustion or rate limiting. Switch model/runtime in the selector to continue seamlessly."
+            ),
+            turn_redactor,
+        )
+        .await;
+    }
+}
+
+fn runtime_login_command(config: &Nex0Config, runtime: &str) -> String {
+    config
+        .agents
+        .get(runtime)
+        .map(|cfg| format!("{} login", cfg.command))
+        .unwrap_or_else(|| format!("{runtime} login"))
+}

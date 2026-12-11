@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session configuration mutations (`session/set_config_option`, `session/set_mode`),
+//! cascading cancellation (`session/cancel`), and hot workspace revocation.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use agent_client_protocol::v1::schema::{
+    CancelNotification, CurrentModeUpdate, SessionId as AcpSessionId, SessionNotification,
+    SessionUpdate,
+};
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+use kat0_nex0_core::runtime::{NativeSessionHandle, SessionConfigRequest};
+use kat0_nex0_core::session::{RuntimeId, RuntimeSessionStatus, SessionId};
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_runtimes::UnifiedCatalog;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::config_options::{
+    CONFIG_ID_COMPRESSION, CONFIG_ID_FRESH_HANDOFF, CONFIG_ID_MODE, SessionSelection,
+    build_config_options_json,
+};
+use crate::errors::core_to_rpc;
+
+use super::prompt_content::canonicalize_cwd;
+use super::session_handlers::ensure_catalog;
+use super::state::ServerState;
+
+#[derive(Debug, Clone, Copy)]
+enum ConfigMutationValue<'a> {
+    Str(&'a str),
+    Bool(bool),
+}
+
+pub(super) async fn handle_set_config_option(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    params: Value,
+) -> Result<Value, JsonRpcError> {
+    let raw_session_id = require_string_param(&params, "sessionId")?;
+    let config_id = require_string_param(&params, "configId")?;
+    let value = match params.get("value") {
+        Some(Value::String(s)) => ConfigMutationValue::Str(s.as_str()),
+        Some(Value::Bool(b)) => ConfigMutationValue::Bool(*b),
+        _ => {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "missing string or boolean 'value'",
+            ));
+        }
+    };
+
+    let updated_options =
+        apply_config_option_mutation(state, out_tx, raw_session_id, config_id, value).await?;
+    Ok(json!({ "configOptions": updated_options }))
+}
+
+pub(super) async fn handle_set_mode(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    params: Value,
+) -> Result<Value, JsonRpcError> {
+    let raw_session_id = require_string_param(&params, "sessionId")?;
+    let mode_id = require_string_param(&params, "modeId")?;
+
+    let _ = apply_config_option_mutation(
+        state,
+        out_tx,
+        raw_session_id,
+        CONFIG_ID_MODE,
+        ConfigMutationValue::Str(mode_id),
+    )
+    .await?;
+    Ok(json!({}))
+}
+
+fn require_string_param<'a>(params: &'a Value, field: &str) -> Result<&'a str, JsonRpcError> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, format!("missing string '{field}'")))
+}
+
+async fn validate_config_candidate(
+    state: &ServerState,
+    catalog: &UnifiedCatalog,
+    session_id: &SessionId,
+    config_id: &str,
+    value: ConfigMutationValue<'_>,
+) -> Result<(SessionSelection, Option<NativeSessionHandle>), JsonRpcError> {
+    let is_local_toggle = matches!(config_id, CONFIG_ID_COMPRESSION | CONFIG_ID_FRESH_HANDOFF);
+    let sessions = state.sessions.lock().await;
+    let Some(session) = sessions.get(session_id) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown sessionId '{session_id}'"),
+        ));
+    };
+    if session.lifecycle.is_active() || session.active_turn.is_some() {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "cannot switch model, mode, or runtime while a turn is active; cancel first",
+        ));
+    }
+    let mut candidate = session.selection.clone();
+    match value {
+        ConfigMutationValue::Str(s) => candidate.apply(catalog, config_id, s),
+        ConfigMutationValue::Bool(b) => candidate.apply_bool(config_id, b),
+    }
+    .map_err(|msg| JsonRpcError::new(ERR_INVALID_PARAMS, msg))?;
+    let native = if is_local_toggle {
+        None
+    } else {
+        candidate
+            .model
+            .as_ref()
+            .and_then(|m| session.native_sessions.get(&m.runtime_id))
+            .cloned()
+    };
+    Ok((candidate, native))
+}
+
+async fn sync_config_to_existing_native(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    candidate_selection: &mut SessionSelection,
+    existing_native: Option<&NativeSessionHandle>,
+) -> Result<Option<NativeSessionHandle>, JsonRpcError> {
+    let (Some(target_model), Some(native_handle)) =
+        (candidate_selection.model.as_ref(), existing_native)
+    else {
+        return Ok(None);
+    };
+    let Some(adapter) = state.registry.adapter(&target_model.runtime_id) else {
+        return Ok(None);
+    };
+
+    match adapter
+        .configure_session(
+            native_handle,
+            SessionConfigRequest {
+                model_id: &target_model.model_id,
+                reasoning_effort: candidate_selection.reasoning.as_deref(),
+                mode_id: candidate_selection.mode.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(confirmed) => {
+            if confirmed.verified_by_runtime {
+                candidate_selection.reasoning = confirmed.reasoning_effort;
+                candidate_selection.mode = confirmed.confirmed_mode_id;
+            }
+            Ok(None)
+        }
+        Err(CoreError::NativeSessionLost(reason)) => {
+            let safe_reason = state.redactor.redact(&reason);
+            tracing::warn!(
+                "native session '{}' lost during config switch for runtime '{}': {}; evicting stale handle for next-turn reconstruction",
+                native_handle.native_session_id,
+                target_model.runtime_id,
+                safe_reason
+            );
+            state
+                .store
+                .upsert_runtime_session(
+                    session_id.clone(),
+                    native_handle.clone(),
+                    RuntimeSessionStatus::Lost,
+                    now_epoch_ms(),
+                )
+                .await
+                .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+            Ok(Some(native_handle.clone()))
+        }
+        Err(err) => Err(JsonRpcError::new(
+            ERR_INTERNAL,
+            format!("runtime rejected model/reasoning/mode switch: {err}"),
+        )),
+    }
+}
+
+async fn commit_config_candidate(
+    state: &ServerState,
+    catalog: &UnifiedCatalog,
+    session_id: &SessionId,
+    config_id: &str,
+    candidate_selection: SessionSelection,
+    lost_native: Option<&NativeSessionHandle>,
+) -> Result<(Vec<Value>, Option<String>, Option<String>), JsonRpcError> {
+    let negotiated_caps = *state.client_capabilities.read().await;
+    let mut sessions = state.sessions.lock().await;
+    let Some(session) = sessions.get_mut(session_id) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown sessionId '{session_id}'"),
+        ));
+    };
+    if session.lifecycle.is_active() || session.active_turn.is_some() {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "cannot switch model, mode, or runtime while a turn is active; cancel first",
+        ));
+    }
+    if let Some(lost) = lost_native
+        && session
+            .native_sessions
+            .get(&lost.runtime_id)
+            .is_some_and(|h| h.native_session_id == lost.native_session_id)
+    {
+        session.native_sessions.remove(&lost.runtime_id);
+        session.last_announced_model = None;
+    }
+    let prev_mode = session.selection.mode.clone();
+    let next_mode = candidate_selection.mode.clone();
+    tracing::info!(
+        session_id = %session_id,
+        config_id = %config_id,
+        mode = ?candidate_selection.mode,
+        model = ?candidate_selection.model.as_ref().map(|m| m.qualified_id()),
+        "applied ACP session config option"
+    );
+    session.selection = candidate_selection;
+    Ok((
+        build_config_options_json(catalog, &session.selection, negotiated_caps),
+        prev_mode,
+        next_mode,
+    ))
+}
+
+async fn emit_config_updates(
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    config_id: &str,
+    updated_options: &[Value],
+    previous_mode: Option<&str>,
+    active_mode: Option<String>,
+) {
+    let _ = out_tx
+        .send(build_notification(
+            "session/update",
+            json!({
+                "sessionId": session_id.as_str(),
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": updated_options,
+                }
+            }),
+        ))
+        .await;
+
+    if (config_id == CONFIG_ID_MODE || active_mode.as_deref() != previous_mode)
+        && let Some(mode_id) = active_mode
+    {
+        let mode_notif = SessionNotification::new(
+            AcpSessionId::new(session_id.as_str()),
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode_id)),
+        );
+        if let Ok(mode_val) = serde_json::to_value(&mode_notif) {
+            let _ = out_tx
+                .send(build_notification("session/update", mode_val))
+                .await;
+        }
+    }
+}
+
+async fn apply_config_option_mutation(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    raw_session_id: &str,
+    config_id: &str,
+    value: ConfigMutationValue<'_>,
+) -> Result<Vec<Value>, JsonRpcError> {
+    let session_id = SessionId::new(raw_session_id)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+    let catalog = ensure_catalog(state).await;
+
+    let (mut candidate_selection, existing_native) =
+        validate_config_candidate(state, &catalog, &session_id, config_id, value).await?;
+    let lost_native = sync_config_to_existing_native(
+        state,
+        &session_id,
+        &mut candidate_selection,
+        existing_native.as_ref(),
+    )
+    .await?;
+    let (updated_options, previous_mode, active_mode) = commit_config_candidate(
+        state,
+        &catalog,
+        &session_id,
+        config_id,
+        candidate_selection,
+        lost_native.as_ref(),
+    )
+    .await?;
+
+    emit_config_updates(
+        out_tx,
+        &session_id,
+        config_id,
+        &updated_options,
+        previous_mode.as_deref(),
+        active_mode,
+    )
+    .await;
+    Ok(updated_options)
+}
+
+async fn cancel_sessions_and_handles(
+    state: &ServerState,
+    session_ids: &[SessionId],
+    active_handles: Vec<(RuntimeId, NativeSessionHandle)>,
+) {
+    if let Some(broker) = state.elicitation_broker() {
+        for sid in session_ids {
+            broker.cancel_session_elicitations(sid).await;
+        }
+    }
+    for (runtime_id, native_session) in active_handles {
+        if let Some(adapter) = state.registry.adapter(&runtime_id) {
+            let _ = adapter.cancel_turn(&native_session).await;
+        }
+    }
+}
+
+pub(super) async fn handle_session_cancel(state: &Arc<ServerState>, params: Value) {
+    let Ok(cancel) = serde_json::from_value::<CancelNotification>(params) else {
+        return;
+    };
+    let Ok(session_id) = SessionId::new(cancel.session_id.0.as_ref()) else {
+        return;
+    };
+
+    let mut target_ids = vec![session_id.clone()];
+    target_ids.extend(state.subagents.descendants_of(&session_id));
+
+    let active_handles: Vec<(RuntimeId, NativeSessionHandle)> = {
+        let mut sessions = state.sessions.lock().await;
+        let mut handles = Vec::new();
+        for sid in &target_ids {
+            if let Some(s) = sessions.get_mut(sid) {
+                s.lifecycle.mark_cancelling();
+                if let Some(t) = s.active_turn.as_ref() {
+                    handles.push((t.runtime_id.clone(), t.native_session.clone()));
+                }
+            }
+        }
+        handles
+    };
+
+    cancel_sessions_and_handles(state, &target_ids, active_handles).await;
+}
+
+pub(super) async fn handle_workspace_revoke_notification(state: &Arc<ServerState>, params: Value) {
+    let Some(raw_path) = params
+        .get("workspaceRoot")
+        .or_else(|| params.get("path"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Ok(root) = canonicalize_cwd(Path::new(raw_path)).await else {
+        return;
+    };
+    if let Err(err) = revoke_workspace_hot(state, &root).await {
+        tracing::warn!(
+            "workspace hot revocation failed for '{}': {}",
+            root.as_str(),
+            state.redactor.redact(&err.to_string())
+        );
+    }
+}
+
+pub(super) async fn revoke_workspace_hot(
+    state: &Arc<ServerState>,
+    root: &CanonicalWorkspaceRoot,
+) -> Result<bool, CoreError> {
+    let mut revoked = false;
+    if let Some(perm_mgr) = state.permission_manager() {
+        revoked = perm_mgr.revoke_workspace_hot(root).await?;
+    }
+    if let Some(mcp_mgr) = state.mcp_manager() {
+        mcp_mgr.revoke_workspace_tokens(root).await;
+        if let Err(err) = mcp_mgr.revoke_all(Some(root)).await {
+            tracing::warn!(
+                "failed revoking MCP grants during hot workspace revoke for '{}': {}",
+                root.as_str(),
+                state.redactor.redact(&err.to_string())
+            );
+        }
+    }
+
+    let (revoked_sessions, active_handles): (
+        Vec<SessionId>,
+        Vec<(RuntimeId, NativeSessionHandle)>,
+    ) = {
+        let mut sessions = state.sessions.lock().await;
+        let mut sids = Vec::new();
+        let mut handles = Vec::new();
+        for (sid, s) in sessions.iter_mut() {
+            if &s.cwd == root || s.additional_roots.contains(root) {
+                sids.push(sid.clone());
+                s.lifecycle.mark_cancelling();
+                if let Some(t) = s.active_turn.as_ref() {
+                    handles.push((t.runtime_id.clone(), t.native_session.clone()));
+                }
+            }
+        }
+        (sids, handles)
+    };
+    cancel_sessions_and_handles(state, &revoked_sessions, active_handles).await;
+    Ok(revoked)
+}

@@ -9,8 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-mod antigravity;
-mod codex;
+mod adapters;
 pub mod jsonrpc;
 mod registry;
 mod sandbox;
@@ -31,7 +30,7 @@ use crate::supervisor::{
     ChildEnvPolicy, DEFAULT_SHUTDOWN_GRACE, ManagedProcess, ProcessRunError, ProcessSpawnSpec,
 };
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Result of probing a configured native runtime executable.
@@ -86,7 +85,9 @@ pub(crate) async fn probe_runtime_with_timeout(
         stdin: Stdio::null(),
         stdout: Stdio::piped(),
         stderr: Stdio::piped(),
-    }) {
+    })
+    .await
+    {
         Ok(proc_handle) => proc_handle,
         Err(err) => {
             return RuntimeProbeReport {
@@ -193,6 +194,7 @@ pub async fn probe_configured_runtimes(config: &Nex0Config) -> Vec<RuntimeProbeR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn missing_binary_reports_unavailable_cleanly() {
@@ -244,7 +246,7 @@ mod tests {
 
         let args = vec!["-c".to_owned(), "sleep 30".to_owned()];
         let mut proc_handle =
-            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::null(), Stdio::null())?;
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::null(), Stdio::null()).await?;
         let pgid = proc_handle.pgid().ok_or("expected child pgid")?;
 
         let stage = proc_handle
@@ -270,7 +272,8 @@ mod tests {
             "trap '' TERM; sleep 30 & echo ready; wait".to_owned(),
         ];
         let mut proc_handle =
-            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::piped(), Stdio::null())?;
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::piped(), Stdio::null())
+                .await?;
         let mut stdout = proc_handle.take_stdout().ok_or("expected piped stdout")?;
 
         // Wait until the shell prints "ready", proving the trap is installed and grandchild spawned.
@@ -303,7 +306,8 @@ mod tests {
             Stdio::null(),
             Stdio::piped(),
             Stdio::piped(),
-        )?;
+        )
+        .await?;
         let res = handle
             .wait_with_output_timeout(
                 Duration::from_millis(60),
@@ -639,7 +643,7 @@ done
                 .ok_or("non-utf8 tempdir")?,
         )?;
 
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -687,8 +691,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "ping".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -705,7 +709,7 @@ done
         assert_eq!(codex_outcome.real_output_tokens, Some(11));
         codex.shutdown().await?;
 
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -750,8 +754,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "ping".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -895,7 +899,7 @@ done
                 .ok_or("non-utf8 tempdir")?,
         )?;
 
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -941,7 +945,7 @@ done
         assert!(recorded_codex_env.contains("KAT0_NEX0_MCP_SESSION_TOKEN=ephemeral-tok-123"));
         assert!(!recorded_codex_args.contains("ephemeral-tok-123"));
 
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -1163,7 +1167,7 @@ done
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
         let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
 
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -1197,8 +1201,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "run tests".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: Some(Arc::clone(&mediator)),
                     traceparent: None,
                 },
@@ -1212,7 +1216,7 @@ done
         assert!(codex_log.contains("cargo_test=") && codex_log.contains("\"accept\""));
         assert!(codex_log.contains("sudo_ls=") && codex_log.contains("\"decline\""));
 
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -1246,8 +1250,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "edit notes".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: Some(mediator),
                     traceparent: None,
                 },
@@ -1345,7 +1349,7 @@ done
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
         let img = PromptImage::new("iVBORw0KGgoAAAANSUhEUg==", "image/png", None)?;
 
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -1379,8 +1383,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "Describe screenshot".to_owned(),
-                    images: vec![img.clone()],
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([img.clone()]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1394,7 +1398,7 @@ done
         assert!(codex_payload.contains("\"type\":\"image\""));
         assert!(codex_payload.contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="));
 
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -1428,8 +1432,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: String::new(),
-                    images: vec![img],
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([img]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1519,7 +1523,7 @@ done
         )?;
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
         let tracer = WireTracer::new(false, 4096, SecretRedactor::new())?;
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -1562,8 +1566,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "active".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1613,8 +1617,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "hang".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1653,8 +1657,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "after-recycle".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1766,7 +1770,7 @@ done
         )?;
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
 
-        let agy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -1803,8 +1807,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "who are you".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1828,8 +1832,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "now who are you".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1868,8 +1872,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "confirm clamped".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -1974,7 +1978,7 @@ done
                 .ok_or("non-utf8 tempdir")?,
         )?;
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -2010,8 +2014,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "first".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -2047,8 +2051,8 @@ done
                     mode_id: None,
                     handoff_context: None,
                     prompt: "second".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -2184,7 +2188,7 @@ done
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
 
         // 1. Modern ACP configOptions mode discovery, switch, preservation across model switch, and fail-closed checks.
-        let agy_modern = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy_modern = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -2238,8 +2242,8 @@ done
                     mode_id: Some("plan".to_owned()),
                     handoff_context: None,
                     prompt: "check active mode".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -2291,7 +2295,7 @@ done
         agy_modern.shutdown().await?;
 
         // 2. Legacy ACP `modes.availableModes` + `session/set_mode` fallback.
-        let agy_legacy = crate::antigravity::AntigravityAcpAdapter::new(
+        let agy_legacy = crate::adapters::antigravity::AntigravityAcpAdapter::new(
             RuntimeId::new("antigravity")?,
             AgentConfig {
                 enabled: true,
@@ -2341,8 +2345,8 @@ done
                     mode_id: Some("plan".to_owned()),
                     handoff_context: None,
                     prompt: "check legacy mode".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -2448,7 +2452,7 @@ done
         )?;
         let sandbox = NativeSandboxPolicy::from_config(&PermissionsConfig::default(), true);
 
-        let codex = crate::codex::CodexAppServerAdapter::new(
+        let codex = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,
@@ -2488,8 +2492,8 @@ done
                     mode_id: Some("plan".to_owned()),
                     handoff_context: None,
                     prompt: "plan refactor".to_owned(),
-                    images: Vec::new(),
-                    embedded_resources: Vec::new(),
+                    images: Arc::from([]),
+                    embedded_resources: Arc::from([]),
                     host_mediator: None,
                     traceparent: None,
                 },
@@ -2501,7 +2505,7 @@ done
         codex.shutdown().await?;
 
         // Older Codex version returning MethodNotFound degrades silently to empty modes.
-        let codex_legacy = crate::codex::CodexAppServerAdapter::new(
+        let codex_legacy = crate::adapters::codex::CodexAppServerAdapter::new(
             RuntimeId::new("codex")?,
             AgentConfig {
                 enabled: true,

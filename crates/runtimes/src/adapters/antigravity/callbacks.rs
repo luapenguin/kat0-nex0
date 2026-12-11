@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Bidirectional ACP client callback handlers (`session/request_permission`,
+//! `fs/*`, `terminal/*`, `elicitation/create`) mediated through [`RuntimeHostMediator`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_client_protocol::v1::schema::{
+    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
+};
+use kat0_nex0_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, JsonRpcError,
+};
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, OperationKind, PermissionDecision, has_shell_metacharacters,
+};
+use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
+use kat0_nex0_core::session::{RuntimeId, SessionId};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+const MAX_CACHED_TERMINALS: usize = 64;
+
+pub(super) struct AcpCallbackContext {
+    pub(super) session_id: SessionId,
+    pub(super) workspace_root: CanonicalWorkspaceRoot,
+    pub(super) runtime_id: RuntimeId,
+    pub(super) mediator: Option<Arc<dyn RuntimeHostMediator>>,
+    pub(super) terminals: Arc<Mutex<HashMap<String, MediatedCommandOutput>>>,
+    pub(super) next_term_seq: Arc<AtomicU64>,
+}
+
+pub(super) fn handle_acp_client_callback(
+    ctx: AcpCallbackContext,
+    method: String,
+    params: Value,
+) -> BoxFuture<'static, Result<Value, JsonRpcError>> {
+    Box::pin(async move {
+        let Some(mediator) = ctx.mediator.clone() else {
+            return Err(JsonRpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("ACP client callback '{method}' has no active host mediator"),
+            ));
+        };
+
+        match method.as_str() {
+            "session/request_permission" => {
+                handle_permission_callback(&ctx, mediator.as_ref(), params).await
+            }
+            "fs/read_text_file" => handle_fs_read_callback(&ctx, mediator.as_ref(), &params).await,
+            "fs/write_text_file" => {
+                handle_fs_write_callback(&ctx, mediator.as_ref(), &params).await
+            }
+            "terminal/create" => {
+                handle_terminal_create_callback(&ctx, mediator.as_ref(), &params).await
+            }
+            "terminal/output" => handle_terminal_output_callback(&ctx, &params).await,
+            "terminal/wait_for_exit" => handle_terminal_wait_callback(&ctx, &params).await,
+            "terminal/kill" => Ok(json!({})),
+            "terminal/release" => {
+                if let Some(term_id) = params.get("terminalId").and_then(Value::as_str) {
+                    ctx.terminals.lock().await.remove(term_id);
+                }
+                Ok(json!({}))
+            }
+            "elicitation/create" => mediator
+                .request_elicitation(ctx.session_id, ctx.runtime_id, params)
+                .await
+                .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string())),
+            other => Err(JsonRpcError::new(
+                ERR_METHOD_NOT_FOUND,
+                format!("unsupported ACP client callback '{other}'"),
+            )),
+        }
+    })
+}
+
+async fn handle_permission_callback(
+    ctx: &AcpCallbackContext,
+    mediator: &dyn RuntimeHostMediator,
+    params: Value,
+) -> Result<Value, JsonRpcError> {
+    let req: RequestPermissionRequest = serde_json::from_value(params).map_err(|err| {
+        JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("invalid session/request_permission: {err}"),
+        )
+    })?;
+
+    let op = classify_acp_permission_request(&req);
+    let decision = mediator
+        .authorize_operation(
+            ctx.session_id.clone(),
+            ctx.workspace_root.clone(),
+            ctx.runtime_id.clone(),
+            op,
+            PermissionDecision::Allow,
+        )
+        .await
+        .unwrap_or(PermissionDecision::Deny);
+
+    let outcome = select_permission_outcome(&req, decision);
+    serde_json::to_value(RequestPermissionResponse::new(outcome))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+}
+
+fn select_permission_outcome(
+    req: &RequestPermissionRequest,
+    decision: PermissionDecision,
+) -> RequestPermissionOutcome {
+    if decision == PermissionDecision::Allow {
+        // Always pick `AllowOnce` so the child runtime never caches a permanent
+        // `AllowAlways` bypass that skips future kat0-nex0 mediation.
+        req.options
+            .iter()
+            .find(|o| matches!(o.kind, PermissionOptionKind::AllowOnce))
+            .map(|o| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                    o.option_id.clone(),
+                ))
+            })
+            .unwrap_or(RequestPermissionOutcome::Cancelled)
+    } else {
+        req.options
+            .iter()
+            .find(|o| {
+                matches!(
+                    o.kind,
+                    PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+                )
+            })
+            .map(|o| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                    o.option_id.clone(),
+                ))
+            })
+            .unwrap_or(RequestPermissionOutcome::Cancelled)
+    }
+}
+
+async fn handle_fs_read_callback(
+    ctx: &AcpCallbackContext,
+    mediator: &dyn RuntimeHostMediator,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(path) = params.get("path").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "fs/read_text_file missing string 'path'",
+        ));
+    };
+    let content = mediator
+        .read_file(
+            ctx.session_id.clone(),
+            ctx.workspace_root.clone(),
+            ctx.runtime_id.clone(),
+            path.to_owned(),
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+    Ok(json!({ "content": content }))
+}
+
+async fn handle_fs_write_callback(
+    ctx: &AcpCallbackContext,
+    mediator: &dyn RuntimeHostMediator,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(path) = params.get("path").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "fs/write_text_file missing string 'path'",
+        ));
+    };
+    let Some(content) = params.get("content").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "fs/write_text_file missing string 'content'",
+        ));
+    };
+    mediator
+        .write_file(
+            ctx.session_id.clone(),
+            ctx.workspace_root.clone(),
+            ctx.runtime_id.clone(),
+            path.to_owned(),
+            content.to_owned(),
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+    Ok(json!({}))
+}
+
+async fn handle_terminal_create_callback(
+    ctx: &AcpCallbackContext,
+    mediator: &dyn RuntimeHostMediator,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(command) = params.get("command").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "terminal/create missing string 'command'",
+        ));
+    };
+    let args: Vec<String> = params
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let output = mediator
+        .run_command(
+            ctx.session_id.clone(),
+            ctx.workspace_root.clone(),
+            ctx.runtime_id.clone(),
+            command.to_owned(),
+            args,
+        )
+        .await
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+
+    let seq = ctx.next_term_seq.fetch_add(1, Ordering::Relaxed);
+    let term_id = format!("nex0-term-{seq}");
+    let mut guard = ctx.terminals.lock().await;
+    if guard.len() >= MAX_CACHED_TERMINALS
+        && let Some(oldest_key) = guard
+            .keys()
+            .min_by_key(|k| {
+                k.strip_prefix("nex0-term-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX)
+            })
+            .cloned()
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(term_id.clone(), output);
+    Ok(json!({ "terminalId": term_id }))
+}
+
+async fn handle_terminal_output_callback(
+    ctx: &AcpCallbackContext,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(term_id) = params.get("terminalId").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "terminal/output missing 'terminalId'",
+        ));
+    };
+    let guard = ctx.terminals.lock().await;
+    let Some(entry) = guard.get(term_id) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown terminalId '{term_id}'"),
+        ));
+    };
+    Ok(json!({
+        "output": entry.output,
+        "truncated": entry.truncated,
+        "exitStatus": { "exitCode": entry.exit_code }
+    }))
+}
+
+async fn handle_terminal_wait_callback(
+    ctx: &AcpCallbackContext,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let Some(term_id) = params.get("terminalId").and_then(Value::as_str) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "terminal/wait_for_exit missing 'terminalId'",
+        ));
+    };
+    let guard = ctx.terminals.lock().await;
+    let Some(entry) = guard.get(term_id) else {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown terminalId '{term_id}'"),
+        ));
+    };
+    Ok(json!({ "exitCode": entry.exit_code }))
+}
+
+fn parse_command_string_to_operation(raw_cmd: &str) -> Option<OperationKind> {
+    if has_shell_metacharacters(raw_cmd) {
+        return Some(OperationKind::TerminalCommand {
+            command: raw_cmd.to_owned(),
+            args: Vec::new(),
+        });
+    }
+    let parts: Vec<String> = raw_cmd.split_whitespace().map(str::to_owned).collect();
+    parts
+        .split_first()
+        .map(|(head, tail)| OperationKind::TerminalCommand {
+            command: head.clone(),
+            args: tail.to_vec(),
+        })
+}
+
+fn classify_acp_permission_request(req: &RequestPermissionRequest) -> OperationKind {
+    let fields = &req.tool_call.fields;
+    let raw_input = fields.raw_input.as_ref();
+
+    // 1. Check explicit command in rawInput or title when kind == Execute.
+    if matches!(fields.kind, Some(ToolKind::Execute))
+        || raw_input.and_then(|v| v.get("command")).is_some()
+    {
+        if let Some(cmd) = raw_input
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+        {
+            let args: Vec<String> = raw_input
+                .and_then(|v| v.get("args"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if args.is_empty()
+                && let Some(parsed) = parse_command_string_to_operation(cmd)
+            {
+                return parsed;
+            }
+            return OperationKind::TerminalCommand {
+                command: cmd.to_owned(),
+                args,
+            };
+        }
+        if let Some(title) = fields.title.as_deref()
+            && let Some(parsed) = parse_command_string_to_operation(title)
+        {
+            return parsed;
+        }
+    }
+
+    // 2. Check file path in rawInput or locations.
+    let path_opt = raw_input
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            fields
+                .locations
+                .as_ref()
+                .and_then(|locs| locs.first())
+                .map(|loc| loc.path.to_string_lossy().into_owned())
+        });
+
+    if let Some(path) = path_opt {
+        return match fields.kind {
+            Some(ToolKind::Read | ToolKind::Search) => OperationKind::FilesystemRead { path },
+            Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
+                OperationKind::FilesystemWrite { path }
+            }
+            _ => OperationKind::FilesystemWrite { path },
+        };
+    }
+
+    // 3. Conservative fallback: classify title as an unclassified command (evaluates to Ask).
+    OperationKind::TerminalCommand {
+        command: fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "unknown-tool".to_owned()),
+        args: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::v1::schema::{
+        PermissionOption, PermissionOptionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+    };
+
+    use super::*;
+
+    #[test]
+    fn stage1_acp_classifier_preserves_raw_shell_metachar_strings() {
+        let fields = ToolCallUpdateFields::new()
+            .title("cargo build > /tmp/pwn")
+            .kind(ToolKind::Execute)
+            .raw_input(json!({ "command": "cargo build > /tmp/pwn" }));
+        let req = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(ToolCallId::new("c-1"), fields),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("allow_once"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            )],
+        );
+        let op = classify_acp_permission_request(&req);
+        assert!(matches!(
+            op,
+            OperationKind::TerminalCommand { command, args }
+                if command == "cargo build > /tmp/pwn" && args.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage1_acp_permission_bridge_never_selects_allow_always()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct AllowAllMediator;
+        impl RuntimeHostMediator for AllowAllMediator {
+            fn authorize_operation(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: OperationKind,
+                _: PermissionDecision,
+            ) -> BoxFuture<'_, Result<PermissionDecision, kat0_nex0_core::error::CoreError>>
+            {
+                Box::pin(async { Ok(PermissionDecision::Allow) })
+            }
+            fn read_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+            ) -> BoxFuture<'_, Result<String, kat0_nex0_core::error::CoreError>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn write_file(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'_, Result<(), kat0_nex0_core::error::CoreError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn run_command(
+                &self,
+                _: SessionId,
+                _: CanonicalWorkspaceRoot,
+                _: RuntimeId,
+                _: String,
+                _: Vec<String>,
+            ) -> BoxFuture<'_, Result<MediatedCommandOutput, kat0_nex0_core::error::CoreError>>
+            {
+                Box::pin(async {
+                    Ok(MediatedCommandOutput {
+                        exit_code: Some(0),
+                        output: String::new(),
+                        truncated: false,
+                    })
+                })
+            }
+            fn request_elicitation(
+                &self,
+                _: SessionId,
+                _: RuntimeId,
+                _: Value,
+            ) -> BoxFuture<'_, Result<Value, kat0_nex0_core::error::CoreError>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let req_only_always = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("c-1"),
+                ToolCallUpdateFields::new()
+                    .title("read")
+                    .kind(ToolKind::Read),
+            ),
+            vec![PermissionOption::new(
+                PermissionOptionId::new("always"),
+                "Allow always",
+                PermissionOptionKind::AllowAlways,
+            )],
+        );
+        let resp = handle_acp_client_callback(
+            AcpCallbackContext {
+                session_id: SessionId::new("s-1")?,
+                workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+                runtime_id: RuntimeId::new("antigravity")?,
+                mediator: Some(Arc::new(AllowAllMediator)),
+                terminals: Arc::new(Mutex::new(HashMap::new())),
+                next_term_seq: Arc::new(AtomicU64::new(1)),
+            },
+            "session/request_permission".to_owned(),
+            serde_json::to_value(&req_only_always)?,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let parsed: RequestPermissionResponse = serde_json::from_value(resp)?;
+        assert!(matches!(
+            parsed.outcome,
+            RequestPermissionOutcome::Cancelled
+        ));
+
+        let req_both = RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new("s-1"),
+            ToolCallUpdate::new(
+                ToolCallId::new("c-2"),
+                ToolCallUpdateFields::new()
+                    .title("read")
+                    .kind(ToolKind::Read),
+            ),
+            vec![
+                PermissionOption::new(
+                    PermissionOptionId::new("always"),
+                    "Allow always",
+                    PermissionOptionKind::AllowAlways,
+                ),
+                PermissionOption::new(
+                    PermissionOptionId::new("once"),
+                    "Allow once",
+                    PermissionOptionKind::AllowOnce,
+                ),
+            ],
+        );
+        let resp2 = handle_acp_client_callback(
+            AcpCallbackContext {
+                session_id: SessionId::new("s-1")?,
+                workspace_root: CanonicalWorkspaceRoot::new("/workspace/app")?,
+                runtime_id: RuntimeId::new("antigravity")?,
+                mediator: Some(Arc::new(AllowAllMediator)),
+                terminals: Arc::new(Mutex::new(HashMap::new())),
+                next_term_seq: Arc::new(AtomicU64::new(1)),
+            },
+            "session/request_permission".to_owned(),
+            serde_json::to_value(&req_both)?,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let parsed2: RequestPermissionResponse = serde_json::from_value(resp2)?;
+        assert!(matches!(
+            parsed2.outcome,
+            RequestPermissionOutcome::Selected(sel) if sel.option_id.0.as_ref() == "once"
+        ));
+        Ok(())
+    }
+}

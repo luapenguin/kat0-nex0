@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `kat0-nex0 acp` command handler launching the frontend ACP STDIO server.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use kat0_nex0_acp::{AcpServer, TwoHopDebugLog};
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_mcp::EnvCredentialProvider;
+use kat0_nex0_runtimes::AgentRegistry;
+use kat0_nex0_store::AsyncSqliteStore;
+
+use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
+
+pub(crate) async fn run_acp(
+    paths: AppPaths,
+    trace_wire: bool,
+    debug_log: bool,
+    debug_log_dir: Option<PathBuf>,
+) -> Result<ExitCode, CoreError> {
+    let (config, _) = load_config(&paths.config_path)?;
+    let creds = EnvCredentialProvider;
+    let (redactor, mut tracer) = build_redactor_and_tracer(&config, trace_wire, &creds)?;
+    if debug_log {
+        let target_dir = debug_log_dir.unwrap_or_else(|| paths.traces_dir.clone());
+        let sink = TwoHopDebugLog::open(target_dir, redactor.clone())?;
+        tracer = tracer.with_sink(Arc::new(sink));
+    }
+    let store = AsyncSqliteStore::open(&paths.db_path).await?;
+    let registry =
+        AgentRegistry::from_config(&config, tracer.clone(), Some(Arc::new(store.clone())))?;
+    let server = AcpServer::with_mcp_paths(
+        config,
+        store,
+        registry,
+        redactor,
+        tracer,
+        Some(paths.config_path),
+        Some(paths.db_path),
+    );
+    server.serve_stdio().await?;
+    Ok(ExitCode::SUCCESS)
+}

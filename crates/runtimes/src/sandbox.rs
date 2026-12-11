@@ -322,6 +322,7 @@ impl WorkspaceSandbox {
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
         })
+        .await
         .map_err(|err| {
             CoreError::Runtime(format!(
                 "failed to spawn sandboxed command '{command}': {err}"
