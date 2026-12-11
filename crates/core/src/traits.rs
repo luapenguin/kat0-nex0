@@ -9,10 +9,11 @@ use crate::mcp::McpToolGrant;
 use crate::permissions::{
     CanonicalWorkspaceRoot, PermissionAuditRecord, TrustScope, WorkspaceTrustRecord,
 };
-use crate::runtime::{CachedCatalogRecord, NativeSessionHandle};
+use crate::runtime::{BoxFuture, CachedCatalogRecord, NativeSessionHandle};
 use crate::session::{
-    Checkpoint, ContentHash, EventId, PayloadBlob, RuntimeId, SessionEvent, SessionId, TaskItem,
-    TokenBudget, TokenMetricRecord, WorkspaceSnapshot,
+    Checkpoint, ContentHash, EventId, OpaqueListCursor, PayloadBlob, RuntimeId, SessionEvent,
+    SessionId, SessionListPage, SessionSummary, SessionTitle, TaskItem, TokenBudget,
+    TokenMetricRecord, WorkspaceSnapshot,
 };
 
 /// Input payload used to append a new event into a logical session.
@@ -48,6 +49,39 @@ pub trait SessionStore {
 
     /// Lists all logical session identifiers stored locally.
     fn list_sessions(&self) -> Result<Vec<SessionId>, CoreError>;
+
+    /// Lists paginated logical session summaries ordered by
+    /// `(updated_at_ms DESC, session_id DESC)`, strictly filtered to
+    /// `workspace_filter` when provided.
+    fn list_session_summaries(
+        &self,
+        workspace_filter: Option<&CanonicalWorkspaceRoot>,
+        cursor: Option<&OpaqueListCursor>,
+        limit: usize,
+    ) -> Result<SessionListPage, CoreError>;
+
+    /// Fetches summary metadata (`workspace_root`, `title`, timestamps) for a
+    /// single logical session, if present.
+    fn get_session_summary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionSummary>, CoreError>;
+
+    /// Updates the validated title and `updated_at_ms` of an existing logical
+    /// session, returning `true` if a row was updated.
+    fn update_session_title(
+        &self,
+        session_id: &SessionId,
+        title: &SessionTitle,
+        updated_at_ms: i64,
+    ) -> Result<bool, CoreError>;
+
+    /// Monotonically advances `sessions.updated_at_ms` to at least `updated_at_ms`.
+    fn touch_session_updated_at(
+        &self,
+        session_id: &SessionId,
+        updated_at_ms: i64,
+    ) -> Result<(), CoreError>;
 
     /// Appends an event and returns the persisted event with its monotonic `EventId`.
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError>;
@@ -244,4 +278,35 @@ pub trait CredentialProvider {
 
     /// Returns `true` if the credential is currently available without exposing its value.
     fn is_available(&self, key: &str) -> bool;
+}
+
+/// Optional opt-in client filesystem delegation boundary (`fs/read_text_file`
+/// and `fs/write_text_file`).
+///
+/// Implementations are invoked strictly *after* workspace policy authorization
+/// and `.git` metadata blocking. Returning `Ok(None)` signals that client
+/// delegation is unavailable (for example, the client did not advertise `fs.*`)
+/// so the caller may safely fall back to the local `cap-std` sandbox; returning
+/// `Err(_)` indicates an explicit client rejection or containment error and
+/// MUST NOT fall back silently.
+pub trait ClientFsDelegate: Send + Sync {
+    /// Attempts to read an authorized canonical workspace file from the
+    /// connected ACP editor client's live buffer state.
+    fn try_read_text_file(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<String>, CoreError>>;
+
+    /// Attempts to write an authorized canonical workspace file through the
+    /// connected ACP editor client so the change appears in the editor's live
+    /// buffers and Action Log.
+    fn try_write_text_file(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+        path: String,
+        content: String,
+    ) -> BoxFuture<'_, Result<Option<()>, CoreError>>;
 }

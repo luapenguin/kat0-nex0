@@ -19,12 +19,17 @@ use agent_client_protocol::v1::schema::{
     TextResourceContents, ToolCallContent, ToolCallLocation,
 };
 use kat0_nex0_acp::AcpServer;
-use kat0_nex0_core::config::{AgentConfig, ClientForwardedMcpPolicy, Nex0Config, RuntimeType};
+use kat0_nex0_core::config::{
+    AgentConfig, ClientForwardedMcpPolicy, FsBackend, Nex0Config, RuntimeType,
+};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
-use kat0_nex0_core::runtime::{ModeOption, PromptResourceKind, ReasoningOption, RuntimeAdapter};
+use kat0_nex0_core::runtime::{
+    ModeOption, PromptResourceKind, ReasoningOption, RuntimeAdapter, ToolCallEventKind,
+    ToolCallEventStatus, ToolDiff, ToolLocation, TurnEvent,
+};
 use kat0_nex0_core::session::{EventKind, RuntimeId, SessionId};
 use kat0_nex0_runtimes::AgentRegistry;
 use kat0_nex0_runtimes::jsonrpc::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND};
@@ -32,8 +37,8 @@ use kat0_nex0_store::AsyncSqliteStore;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use support::fake_acp_client::{
-    ClientProfile, ConfigurableMockRuntime, DEFAULT_IO_TIMEOUT, FakeAcpClient, MockModelSpec,
-    TestResult,
+    ClientProfile, ConfigurableMockRuntime, DEFAULT_IO_TIMEOUT, FakeAcpClient, MockFsAction,
+    MockModelSpec, TestResult,
 };
 use tempfile::TempDir;
 
@@ -907,7 +912,12 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
             .ok_or("missing sessionId")?
             .to_owned();
 
-        // Post-response structured notice arrives after session/new response.
+        // Post-response available_commands_update followed by structured notice.
+        let cmds = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(
+            cmds["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
         let notice = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
         assert_eq!(notice["method"], "session/update");
         assert_eq!(notice["params"]["sessionId"], session_id);
@@ -947,6 +957,11 @@ async fn stage1_initialize_negotiates_capabilities_and_advertises_nex0_meta() ->
         let workspace = TempDir::new()?;
         let _new_resp = client.session_new(workspace.path(), forwarded).await?;
 
+        let cmds_min = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(
+            cmds_min["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
         let fallback = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
         assert_eq!(fallback["method"], "session/update");
         assert_eq!(
@@ -1384,6 +1399,11 @@ async fn stage1_client_forwarded_mcp_policies_ignore_and_import_with_consent() -
             .ok_or("missing sessionId")?
             .to_owned();
 
+        let cmds_consent = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(
+            cmds_consent["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
         let notice = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
         assert_eq!(notice["params"]["update"]["sessionUpdate"], "notice");
         let desc = notice["params"]["update"]["description"]
@@ -2061,6 +2081,892 @@ async fn stage2_terminal_auth_methods_auth_status_and_actionable_auth_quota_erro
         u["params"]["update"]["sessionUpdate"] == "notice"
             && u["params"]["update"]["severity"] == "warning"
     }));
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 3 Item 10: local `/nex0-*` slash commands advertised via
+/// `available_commands_update`, execute in 0 LLM tokens, redact secrets,
+/// leave `session_events` and checkpoints untouched, and never hijack native
+/// runtime slash commands such as `/plan`.
+#[tokio::test]
+async fn stage3_local_slash_commands_execute_in_zero_llm_tokens_without_mutating_events()
+-> TestResult<()> {
+    const SLASH_SECRET: &str = "sk_slash_recall_secret_777";
+
+    let (codex, agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(SLASH_SECRET.to_owned()));
+
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![
+            Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+            Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+        ],
+        redactor,
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+    let workspace = TempDir::new()?;
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // 1. Verify post-response `available_commands_update` announces all 5 `/nex0-*` commands.
+    let cmds_frame = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(
+        cmds_frame["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+    let cmd_names: Vec<&str> = cmds_frame["params"]["update"]["availableCommands"]
+        .as_array()
+        .ok_or("missing availableCommands array")?
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    for expected in [
+        "nex0-status",
+        "nex0-recall",
+        "nex0-handoff",
+        "nex0-mcp",
+        "nex0-trust",
+    ] {
+        assert!(
+            cmd_names.contains(&expected),
+            "missing '{expected}' in availableCommands: {cmd_names:?}"
+        );
+    }
+
+    // 2. Run one real turn so FTS5, checkpoints, and metrics are populated.
+    let p1 = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{
+                    "type": "text",
+                    "text": format!("Audit sql_fts5_anchor with secret {SLASH_SECRET}")
+                }]
+            }),
+        )
+        .await?;
+    let (r1, _u1) = client.read_until_response(p1, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(r1["result"]["stopReason"], "end_turn");
+    assert_eq!(codex.recorded_prompts().len(), 1);
+
+    let sid = SessionId::new(&session_id)?;
+    let events_before = store.list_events_after(sid.clone(), None).await?;
+    let checkpoints_before = store.list_checkpoints(sid.clone()).await?;
+
+    // 3. Execute all local `/nex0-*` commands -> 0 LLM turns, redacted, store untouched.
+    for (cmd_text, expected_marker) in [
+        ("/nex0-status", "[kat0-nex0 status]"),
+        ("/nex0-recall sql_fts5_anchor", "[kat0-nex0 recall]"),
+        ("/nex0-handoff", "[kat0-nex0 handoff]"),
+        ("/nex0-handoff fresh", "fresh_handoff=true"),
+        ("/nex0-mcp", "[kat0-nex0 mcp]"),
+        ("/nex0-trust", "[kat0-nex0 trust]"),
+        ("/nex0-unknown", "Unknown local command"),
+    ] {
+        let pid = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": cmd_text}]
+                }),
+            )
+            .await?;
+        let (resp, updates) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(resp["result"]["stopReason"], "end_turn");
+        let combined: String = updates
+            .iter()
+            .filter(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(
+            combined.contains(expected_marker),
+            "command '{cmd_text}' reply missing '{expected_marker}': {combined}"
+        );
+        assert!(
+            !combined.contains(SLASH_SECRET),
+            "command '{cmd_text}' leaked secret"
+        );
+    }
+
+    assert_eq!(
+        codex.recorded_prompts().len(),
+        1,
+        "local /nex0-* commands must execute in 0 LLM tokens"
+    );
+    assert_eq!(
+        store.list_events_after(sid.clone(), None).await?.len(),
+        events_before.len(),
+        "local /nex0-* commands must never write to session_events"
+    );
+    assert_eq!(
+        store.list_checkpoints(sid).await?,
+        checkpoints_before,
+        "local /nex0-* commands must never advance checkpoints"
+    );
+
+    // 4. Non-`/nex0-*` slash commands still pass through to the runtime untouched.
+    let p_native = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "/plan inspect cargo workspace"}]
+            }),
+        )
+        .await?;
+    let (r_native, _) = client
+        .read_until_response(p_native, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(r_native["result"]["stopReason"], "end_turn");
+    assert_eq!(codex.recorded_prompts().len(), 2);
+    assert_eq!(
+        codex.recorded_prompts()[1].prompt,
+        "/plan inspect cargo workspace"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 3 Item 11: `sessionCapabilities.{list, resume, title}`, strict `cwd`
+/// isolation and cursor pagination in `session/list`, redacted auto-title +
+/// `session/set_title` + `session_info_update`, and `session/resume` without
+/// redundant history replay.
+#[tokio::test]
+async fn stage3_session_list_isolation_pagination_titles_and_resume_without_replay()
+-> TestResult<()> {
+    const TITLE_SECRET: &str = "sk_title_secret_do_not_persist_99";
+
+    let (codex, agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(TITLE_SECRET.to_owned()));
+
+    let ws_alpha = TempDir::new()?;
+    let ws_beta = TempDir::new()?;
+    let alpha_canon = std::fs::canonicalize(ws_alpha.path())?;
+    let beta_canon = std::fs::canonicalize(ws_beta.path())?;
+
+    let s_alpha_1;
+    let s_alpha_2;
+    let s_beta_1;
+
+    // 1. First client session: verify sessionCapabilities, auto-title, set_title, and session/list.
+    {
+        let server = build_test_server(
+            Nex0Config::default(),
+            store.clone(),
+            vec![
+                Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+                Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+            ],
+            redactor.clone(),
+            false,
+        )
+        .await?;
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let init = client.initialize().await?;
+        let sess_caps = &init["result"]["agentCapabilities"]["sessionCapabilities"];
+        assert!(sess_caps["list"].is_object());
+        assert!(sess_caps["resume"].is_object());
+        assert!(sess_caps["title"].is_object());
+
+        let r_a1 = client.session_new(ws_alpha.path(), json!([])).await?;
+        s_alpha_1 = r_a1["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing s_alpha_1")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?; // available_commands_update
+
+        let r_a2 = client.session_new(ws_alpha.path(), json!([])).await?;
+        s_alpha_2 = r_a2["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing s_alpha_2")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        let r_b1 = client.session_new(ws_beta.path(), json!([])).await?;
+        s_beta_1 = r_b1["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing s_beta_1")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        // First prompt on s_alpha_1 triggers redacted auto-title + session_info_update.
+        let pid1 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": s_alpha_1,
+                    "prompt": [{"type": "text", "text": format!("Refactor parser with {TITLE_SECRET}")}]
+                }),
+            )
+            .await?;
+        let (_pr1, updates1) = client.read_until_response(pid1, DEFAULT_IO_TIMEOUT).await?;
+        let auto_info = updates1
+            .iter()
+            .find(|u| u["params"]["update"]["sessionUpdate"] == "session_info_update")
+            .ok_or("expected auto-title session_info_update")?;
+        let auto_title = auto_info["params"]["update"]["title"]
+            .as_str()
+            .ok_or("missing auto title")?;
+        assert!(auto_title.contains("Refactor parser"));
+        assert!(!auto_title.contains(TITLE_SECRET));
+
+        // Explicit `session/set_title` persists, emits session_info_update, and stays protected.
+        let title_id = client
+            .send_request_raw(
+                "session/set_title",
+                json!({
+                    "sessionId": s_alpha_1,
+                    "title": format!("Pinned custom title {TITLE_SECRET}")
+                }),
+            )
+            .await?;
+        let (title_resp, title_updates) = client
+            .read_until_response(title_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        let persisted_title = title_resp["result"]["title"]
+            .as_str()
+            .ok_or("missing persisted title")?;
+        assert!(persisted_title.contains("Pinned custom title"));
+        assert!(!persisted_title.contains(TITLE_SECRET));
+        assert!(title_updates.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && u["params"]["update"]["title"] == persisted_title
+        }));
+
+        // Subsequent prompt must NOT overwrite client-supplied title.
+        let pid2 = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": s_alpha_1,
+                    "prompt": [{"type": "text", "text": "Second prompt should not change title"}]
+                }),
+            )
+            .await?;
+        let (_pr2, updates2) = client.read_until_response(pid2, DEFAULT_IO_TIMEOUT).await?;
+        assert!(
+            !updates2
+                .iter()
+                .any(|u| u["params"]["update"]["sessionUpdate"] == "session_info_update"),
+            "subsequent prompt must not overwrite client-set title"
+        );
+
+        // `session/list` filtered to ws_alpha with page size 1 -> isolated & paginated.
+        let list1_id = client
+            .send_request_raw(
+                "session/list",
+                json!({
+                    "cwd": ws_alpha.path().to_str().ok_or("non-utf8 path")?,
+                    "limit": 1
+                }),
+            )
+            .await?;
+        let (list1_resp, _) = client
+            .read_until_response(list1_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        let page1 = list1_resp["result"]["sessions"]
+            .as_array()
+            .ok_or("missing sessions array")?;
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0]["cwd"], alpha_canon.to_string_lossy().as_ref());
+        assert!(
+            page1[0]["updatedAt"]
+                .as_str()
+                .is_some_and(|ts| ts.ends_with('Z'))
+        );
+        let next_cursor = list1_resp["result"]["nextCursor"]
+            .as_str()
+            .ok_or("expected nextCursor")?;
+
+        let list2_id = client
+            .send_request_raw(
+                "session/list",
+                json!({
+                    "cwd": ws_alpha.path().to_str().ok_or("non-utf8 path")?,
+                    "cursor": next_cursor,
+                    "limit": 10
+                }),
+            )
+            .await?;
+        let (list2_resp, _) = client
+            .read_until_response(list2_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        let page2 = list2_resp["result"]["sessions"]
+            .as_array()
+            .ok_or("missing page2 sessions")?;
+        assert_eq!(page2.len(), 1);
+        assert!(list2_resp["result"].get("nextCursor").is_none());
+
+        let listed_alpha_ids: Vec<&str> = page1
+            .iter()
+            .chain(page2.iter())
+            .filter_map(|s| s["sessionId"].as_str())
+            .collect();
+        assert!(listed_alpha_ids.contains(&s_alpha_1.as_str()));
+        assert!(listed_alpha_ids.contains(&s_alpha_2.as_str()));
+        assert!(!listed_alpha_ids.contains(&s_beta_1.as_str()));
+
+        // Malformed/tampered cursor must fail with ERR_INVALID_PARAMS.
+        let bad_cur_id = client
+            .send_request_raw(
+                "session/list",
+                json!({
+                    "cursor": "tampered!!not-valid"
+                }),
+            )
+            .await?;
+        let (bad_cur_resp, _) = client
+            .read_until_response(bad_cur_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(bad_cur_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+        client.close_and_join().await?;
+    }
+
+    // 2. Fresh client reconnects over the same SQLite store and invokes `session/resume`.
+    {
+        let server = build_test_server(
+            Nex0Config::default(),
+            store.clone(),
+            vec![
+                Arc::clone(&codex) as Arc<dyn RuntimeAdapter>,
+                Arc::clone(&agy) as Arc<dyn RuntimeAdapter>,
+            ],
+            redactor,
+            false,
+        )
+        .await?;
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let _init = client.initialize().await?;
+
+        // Resuming s_alpha_1 with ws_beta's cwd must fail closed (workspace isolation).
+        let wrong_cwd_id = client
+            .send_request_raw(
+                "session/resume",
+                json!({
+                    "sessionId": s_alpha_1,
+                    "cwd": beta_canon.to_string_lossy(),
+                    "mcpServers": []
+                }),
+            )
+            .await?;
+        let (wrong_cwd_resp, _) = client
+            .read_until_response(wrong_cwd_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(wrong_cwd_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+        // Resuming s_alpha_1 with its own workspace restores session WITHOUT history replay.
+        let resume_id = client
+            .send_request_raw(
+                "session/resume",
+                json!({
+                    "sessionId": s_alpha_1,
+                    "cwd": alpha_canon.to_string_lossy(),
+                    "mcpServers": []
+                }),
+            )
+            .await?;
+        let (resume_resp, pre_updates) = client
+            .read_until_response(resume_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert!(resume_resp.get("result").is_some());
+        assert!(
+            !pre_updates.iter().any(|u| {
+                matches!(
+                    u["params"]["update"]["sessionUpdate"].as_str(),
+                    Some("user_message_chunk" | "agent_message_chunk")
+                )
+            }),
+            "session/resume must NOT replay historical chat messages"
+        );
+        let post_cmds = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(
+            post_cmds["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+
+        client.close_and_join().await?;
+    }
+
+    Ok(())
+}
+
+/// Stage 3 Item 12: opt-in `permissions.fs_backend = "client"` delegates
+/// authorized `fs/read_text_file` & `fs/write_text_file` to the ACP editor
+/// strictly *after* workspace policy approval and `.git` metadata blocking,
+/// while `fs_backend = "sandbox"` (default) and `MinimalV1` clients always use
+/// `cap-std`.
+#[tokio::test]
+async fn stage3_opt_in_client_fs_delegation_respects_policy_git_guard_and_sandbox_fallback()
+-> TestResult<()> {
+    const BUFFER_SECRET: &str = "sk_editor_unsaved_buffer_secret_42";
+
+    // 1. Default `fs_backend = "sandbox"` NEVER sends `fs/*` to client even on FullV1.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let workspace = TempDir::new()?;
+        let ws_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(workspace.path())?
+                .to_str()
+                .ok_or("non-utf8 path")?,
+        )?;
+        std::fs::write(workspace.path().join("disk.txt"), "from-disk-sandbox")?;
+        store
+            .set_workspace_trust(ws_canon, TrustScope::Persistent, 1_000)
+            .await?;
+
+        let server = build_test_server(
+            Nex0Config::default(),
+            store,
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+        let _init = client.initialize().await?;
+        let new_resp = client.session_new(workspace.path(), json!([])).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        codex.set_mediated_fs_action(Some(MockFsAction::Read("disk.txt".to_owned())));
+        let pid = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "read disk.txt"}]
+                }),
+            )
+            .await?;
+        let (resp, updates) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(resp["result"]["stopReason"], "end_turn");
+        let reply: String = updates
+            .iter()
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(reply.contains("fs_read=from-disk-sandbox"));
+        assert!(
+            !client
+                .traffic()
+                .server_requests
+                .iter()
+                .any(|req| req["method"] == "fs/read_text_file"),
+            "default fs_backend=sandbox must never delegate to client fs/read_text_file"
+        );
+        client.close_and_join().await?;
+    }
+
+    // 2. Opt-in `fs_backend = "client"` + FullV1 client:
+    //    - denied workspace blocks BEFORE client fs/write_text_file
+    //    - `.git/hooks/pre-commit` blocked BEFORE client fs/write_text_file
+    //    - authorized read/write delegates to client buffers & redacts secrets
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let workspace = TempDir::new()?;
+        let ws_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(workspace.path())?
+                .to_str()
+                .ok_or("non-utf8 path")?,
+        )?;
+        let mut cfg = Nex0Config::default();
+        cfg.permissions.fs_backend = FsBackend::Client;
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register(SecretString::from(BUFFER_SECRET.to_owned()));
+
+        let server = build_test_server(
+            cfg,
+            store.clone(),
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            redactor,
+            false,
+        )
+        .await?;
+
+        let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+            .with_server_request_responder(Box::new(|method, _params| match method {
+                "session/request_permission" => Ok(json!({
+                    "outcome": { "outcome": "selected", "optionId": "deny_workspace" }
+                })),
+                "fs/read_text_file" => Ok(json!({
+                    "content": format!("unsaved-editor-buffer with {BUFFER_SECRET}")
+                })),
+                "fs/write_text_file" => Ok(json!({})),
+                other => Err((-32601, format!("unexpected request {other}"))),
+            }));
+        let _init = client.initialize().await?;
+        let new_resp = client.session_new(workspace.path(), json!([])).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        // 2a. Untrusted workspace denied by user -> client fs/write_text_file MUST NOT be called.
+        codex.set_mediated_fs_action(Some(MockFsAction::Write {
+            path: "notes.txt".to_owned(),
+            content: "blocked".to_owned(),
+        }));
+        let p_deny = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "write notes while denied"}]
+                }),
+            )
+            .await?;
+        let (r_deny, _) = client
+            .read_until_response(p_deny, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert!(r_deny.get("error").is_some());
+        assert!(
+            !client
+                .traffic()
+                .server_requests
+                .iter()
+                .any(|req| req["method"] == "fs/write_text_file"),
+            "denied write must NEVER invoke client fs/write_text_file"
+        );
+
+        // Grant persistent workspace trust on a new session so session_trusts doesn't keep Denied.
+        store
+            .set_workspace_trust(ws_canon, TrustScope::Persistent, 2_000)
+            .await?;
+        let new_resp2 = client.session_new(workspace.path(), json!([])).await?;
+        let session_id2 = new_resp2["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId2")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        // 2b. `.git/hooks/pre-commit` write blocked even on trusted workspace!
+        codex.set_mediated_fs_action(Some(MockFsAction::Write {
+            path: ".git/hooks/pre-commit".to_owned(),
+            content: "#!/bin/sh\necho pwned\n".to_owned(),
+        }));
+        let p_git = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id2,
+                    "prompt": [{"type": "text", "text": "write git hook"}]
+                }),
+            )
+            .await?;
+        let (r_git, _) = client
+            .read_until_response(p_git, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert!(r_git.get("error").is_some());
+        assert!(
+            !client
+                .traffic()
+                .server_requests
+                .iter()
+                .any(|req| req["method"] == "fs/write_text_file"),
+            "writes to .git metadata must NEVER invoke client fs/write_text_file"
+        );
+
+        // 2c. Authorized read delegates to client unsaved buffer and redacts secret.
+        codex.set_mediated_fs_action(Some(MockFsAction::Read("src/lib.rs".to_owned())));
+        let p_read = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id2,
+                    "prompt": [{"type": "text", "text": "read unsaved buffer"}]
+                }),
+            )
+            .await?;
+        let (r_read, u_read) = client
+            .read_until_response(p_read, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(r_read["result"]["stopReason"], "end_turn");
+        let read_reply: String = u_read
+            .iter()
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(read_reply.contains("unsaved-editor-buffer"));
+        assert!(!read_reply.contains(BUFFER_SECRET));
+        assert!(
+            client
+                .traffic()
+                .server_requests
+                .iter()
+                .any(|req| req["method"] == "fs/read_text_file")
+        );
+
+        // 2d. Authorized write delegates to client `fs/write_text_file`.
+        codex.set_mediated_fs_action(Some(MockFsAction::Write {
+            path: "src/lib.rs".to_owned(),
+            content: "pub fn updated() {}\n".to_owned(),
+        }));
+        let p_write = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id2,
+                    "prompt": [{"type": "text", "text": "write through editor"}]
+                }),
+            )
+            .await?;
+        let (r_write, _) = client
+            .read_until_response(p_write, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(r_write["result"]["stopReason"], "end_turn");
+        assert!(client.traffic().server_requests.iter().any(|req| {
+            req["method"] == "fs/write_text_file"
+                && req["params"]["content"] == "pub fn updated() {}\n"
+        }));
+
+        client.close_and_join().await?;
+    }
+
+    // 3. `fs_backend = "client"` with `MinimalV1` client (no `fs.*` cap) falls back cleanly to `cap-std`.
+    {
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let workspace = TempDir::new()?;
+        let ws_canon = CanonicalWorkspaceRoot::new(
+            std::fs::canonicalize(workspace.path())?
+                .to_str()
+                .ok_or("non-utf8 path")?,
+        )?;
+        store
+            .set_workspace_trust(ws_canon, TrustScope::Persistent, 3_000)
+            .await?;
+        let mut cfg = Nex0Config::default();
+        cfg.permissions.fs_backend = FsBackend::Client;
+
+        let server = build_test_server(
+            cfg,
+            store,
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+        let mut client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
+        let _init = client.initialize().await?;
+        let new_resp = client.session_new(workspace.path(), json!([])).await?;
+        let session_id = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sessionId")?
+            .to_owned();
+        let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+        codex.set_mediated_fs_action(Some(MockFsAction::Write {
+            path: "fallback.txt".to_owned(),
+            content: "written-via-cap-std".to_owned(),
+        }));
+        let pid = client
+            .send_request_raw(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "write fallback"}]
+                }),
+            )
+            .await?;
+        let (resp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+        assert_eq!(resp["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("fallback.txt"))?,
+            "written-via-cap-std"
+        );
+        client.close_and_join().await?;
+    }
+
+    Ok(())
+}
+
+/// Stage 3 Item 13: inline `ToolCallContent::Diff` and clickable `ToolCallLocation`
+/// validate workspace containment, redact secrets inside diffs, and degrade
+/// oversized diffs safely within `PayloadLimits::max_tool_output_bytes`.
+#[tokio::test]
+async fn stage3_inline_tool_diffs_and_locations_redact_validate_workspace_and_bound_size()
+-> TestResult<()> {
+    const DIFF_SECRET: &str = "sk_inline_diff_secret_12345";
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(DIFF_SECRET.to_owned()));
+
+    let mut cfg = Nex0Config::default();
+    cfg.limits.max_tool_output_bytes = 256;
+
+    let server = build_test_server(
+        cfg,
+        store,
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        redactor,
+        false,
+    )
+    .await?;
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+    let workspace = TempDir::new()?;
+    let ws_canon = std::fs::canonicalize(workspace.path())?;
+    let src_dir = ws_canon.join("src");
+    std::fs::create_dir_all(&src_dir)?;
+    let lib_file = src_dir.join("lib.rs");
+    std::fs::write(&lib_file, "fn old() {}\n")?;
+
+    let new_resp = client.session_new(workspace.path(), json!([])).await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+    codex.set_extra_turn_events(vec![
+        // 1. Valid workspace diff containing a secret + mixed valid/outside locations.
+        TurnEvent::ToolCallStarted {
+            call_id: "diff-ok".to_owned(),
+            title: "Edit src/lib.rs".to_owned(),
+            kind: ToolCallEventKind::Edit,
+            status: ToolCallEventStatus::InProgress,
+            locations: vec![
+                ToolLocation {
+                    path: lib_file.to_string_lossy().into_owned(),
+                    line: Some(15),
+                },
+                ToolLocation {
+                    path: "/etc/passwd".to_owned(),
+                    line: Some(1),
+                },
+            ],
+            diff: Some(ToolDiff {
+                path: lib_file.to_string_lossy().into_owned(),
+                old_text: Some("fn old() {}\n".to_owned()),
+                new_text: format!("pub fn updated() {{ let _ = \"{DIFF_SECRET}\"; }}\n"),
+            }),
+        },
+        // 2. Oversized diff (> 256 bytes) -> degrades to bounded text summary.
+        TurnEvent::ToolCallUpdated {
+            call_id: "diff-big".to_owned(),
+            title: Some("Edit huge file".to_owned()),
+            kind: Some(ToolCallEventKind::Edit),
+            status: Some(ToolCallEventStatus::Completed),
+            output: None,
+            locations: vec![ToolLocation {
+                path: lib_file.to_string_lossy().into_owned(),
+                line: None,
+            }],
+            diff: Some(ToolDiff {
+                path: lib_file.to_string_lossy().into_owned(),
+                old_text: None,
+                new_text: "x".repeat(400),
+            }),
+        },
+        // 3. Outside-workspace diff -> silently dropped from wire output.
+        TurnEvent::ToolCallUpdated {
+            call_id: "diff-escape".to_owned(),
+            title: Some("Escape attempt".to_owned()),
+            kind: Some(ToolCallEventKind::Edit),
+            status: Some(ToolCallEventStatus::Completed),
+            output: None,
+            locations: vec![ToolLocation {
+                path: "/etc/shadow".to_owned(),
+                line: Some(1),
+            }],
+            diff: Some(ToolDiff {
+                path: "/etc/shadow".to_owned(),
+                old_text: None,
+                new_text: "root:x:0".to_owned(),
+            }),
+        },
+    ]);
+
+    let pid = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "apply inline edits"}]
+            }),
+        )
+        .await?;
+    let (resp, updates) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    // Verify 1: valid inline diff emitted with secret redacted and outside location stripped.
+    let diff_ok = updates
+        .iter()
+        .find(|u| {
+            u["params"]["update"]["sessionUpdate"] == "tool_call"
+                && u["params"]["update"]["toolCallId"] == "diff-ok"
+        })
+        .ok_or("missing diff-ok tool_call")?;
+    let locs = diff_ok["params"]["update"]["locations"]
+        .as_array()
+        .ok_or("missing locations on diff-ok")?;
+    assert_eq!(
+        locs.len(),
+        1,
+        "outside /etc/passwd location must be stripped"
+    );
+    assert_eq!(locs[0]["path"], lib_file.to_string_lossy().as_ref());
+    assert_eq!(locs[0]["line"], 15);
+    let content0 = &diff_ok["params"]["update"]["content"][0];
+    assert_eq!(content0["type"], "diff");
+    let new_text = content0["newText"].as_str().ok_or("missing newText")?;
+    assert!(!new_text.contains(DIFF_SECRET));
+    assert!(new_text.contains("[REDACTED]"));
+
+    // Verify 2: oversized diff degraded to text summary rather than type=diff.
+    let diff_big = updates
+        .iter()
+        .find(|u| {
+            u["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && u["params"]["update"]["toolCallId"] == "diff-big"
+        })
+        .ok_or("missing diff-big tool_call_update")?;
+    assert_eq!(
+        diff_big["params"]["update"]["content"][0]["type"],
+        "content"
+    );
+    let big_summary = diff_big["params"]["update"]["content"][0]["content"]["text"]
+        .as_str()
+        .ok_or("missing oversized summary")?;
+    assert!(big_summary.contains("exceeded max_tool_output_bytes"));
+
+    // Verify 3: outside-workspace diff and location dropped completely.
+    let diff_escape = updates
+        .iter()
+        .find(|u| {
+            u["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && u["params"]["update"]["toolCallId"] == "diff-escape"
+        })
+        .ok_or("missing diff-escape tool_call_update")?;
+    assert!(diff_escape["params"]["update"].get("locations").is_none());
+    assert!(diff_escape["params"]["update"].get("content").is_none());
 
     client.close_and_join().await?;
     Ok(())

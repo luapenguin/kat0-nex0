@@ -36,8 +36,8 @@ use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModeOption, ModelDescriptor,
     NativeSessionHandle, PlanStep, PlanStepPriority, PromptInput, PromptResourceKind,
     ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog, RuntimeHostMediator,
-    SessionConfigRequest, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
-    TurnOutcome, classify_runtime_error,
+    SessionConfigRequest, ToolCallEventKind, ToolCallEventStatus, ToolDiff, ToolLocation,
+    TurnEvent, TurnEventSink, TurnOutcome, classify_runtime_error,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -1412,11 +1412,15 @@ fn handle_acp_session_update(
                 }
             }
             SessionUpdate::ToolCall(tc) => {
+                let locations = map_acp_tool_locations(&tc.locations);
+                let diff = extract_tool_call_diff(&tc.content);
                 sink(TurnEvent::ToolCallStarted {
                     call_id: tc.tool_call_id.0.to_string(),
                     title: tc.title,
                     kind: map_acp_tool_kind(tc.kind),
                     status: map_acp_tool_status(tc.status),
+                    locations,
+                    diff,
                 });
             }
             SessionUpdate::ToolCallUpdate(upd) => {
@@ -1425,12 +1429,25 @@ fn handle_acp_session_update(
                     .content
                     .as_deref()
                     .and_then(extract_tool_call_content_text);
+                let diff = upd
+                    .fields
+                    .content
+                    .as_deref()
+                    .and_then(extract_tool_call_diff);
+                let locations = upd
+                    .fields
+                    .locations
+                    .as_deref()
+                    .map(map_acp_tool_locations)
+                    .unwrap_or_default();
                 sink(TurnEvent::ToolCallUpdated {
                     call_id: upd.tool_call_id.0.to_string(),
                     title: upd.fields.title,
                     kind: upd.fields.kind.map(map_acp_tool_kind),
                     status: upd.fields.status.map(map_acp_tool_status),
                     output,
+                    locations,
+                    diff,
                 });
             }
             SessionUpdate::Plan(plan) => {
@@ -1536,6 +1553,32 @@ fn extract_tool_call_content_text(items: &[ToolCallContent]) -> Option<String> {
     } else {
         Some(parts.join("\n"))
     }
+}
+
+fn extract_tool_call_diff(items: &[ToolCallContent]) -> Option<ToolDiff> {
+    items.iter().find_map(|item| {
+        if let ToolCallContent::Diff(diff) = item {
+            Some(ToolDiff {
+                path: diff.path.to_string_lossy().into_owned(),
+                old_text: diff.old_text.clone(),
+                new_text: diff.new_text.clone(),
+            })
+        } else {
+            None
+        }
+    })
+}
+
+fn map_acp_tool_locations(
+    locations: &[agent_client_protocol::v1::schema::ToolCallLocation],
+) -> Vec<ToolLocation> {
+    locations
+        .iter()
+        .map(|loc| ToolLocation {
+            path: loc.path.to_string_lossy().into_owned(),
+            line: loc.line,
+        })
+        .collect()
 }
 
 fn map_stop_reason(reason: StopReason) -> TurnState {
@@ -2011,5 +2054,84 @@ mod tests {
             resolve_default_mode(&absent.modes, absent.current_mode),
             None
         );
+    }
+
+    #[test]
+    fn handle_acp_session_update_preserves_structured_diff_and_locations() {
+        let mut accumulated = String::new();
+        let mut events = Vec::new();
+        let mut sink = |ev: TurnEvent| events.push(ev);
+
+        let tool_call_params = json!({
+            "sessionId": "native-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "title": "Edit src/lib.rs",
+                "kind": "edit",
+                "status": "in_progress",
+                "locations": [
+                    { "path": "/workspace/src/lib.rs", "line": 12 }
+                ],
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "/workspace/src/lib.rs",
+                        "oldText": "fn a() {}\n",
+                        "newText": "pub fn a() {}\n"
+                    }
+                ]
+            }
+        });
+        handle_acp_session_update(&tool_call_params, &mut accumulated, &mut sink);
+
+        let tool_upd_params = json!({
+            "sessionId": "native-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "edit-1",
+                "status": "completed",
+                "locations": [
+                    { "path": "/workspace/src/lib.rs", "line": 12 }
+                ],
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "/workspace/src/lib.rs",
+                        "oldText": "fn a() {}\n",
+                        "newText": "pub fn a() {}\n"
+                    }
+                ]
+            }
+        });
+        handle_acp_session_update(&tool_upd_params, &mut accumulated, &mut sink);
+
+        assert!(matches!(
+            events.first(),
+            Some(TurnEvent::ToolCallStarted {
+                call_id,
+                locations,
+                diff: Some(diff),
+                ..
+            }) if call_id == "edit-1"
+                && locations.len() == 1
+                && locations[0].path == "/workspace/src/lib.rs"
+                && locations[0].line == Some(12)
+                && diff.path == "/workspace/src/lib.rs"
+                && diff.old_text.as_deref() == Some("fn a() {}\n")
+                && diff.new_text == "pub fn a() {}\n"
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(TurnEvent::ToolCallUpdated {
+                call_id,
+                status: Some(ToolCallEventStatus::Completed),
+                locations,
+                diff: Some(diff),
+                ..
+            }) if call_id == "edit-1"
+                && locations.len() == 1
+                && diff.new_text == "pub fn a() {}\n"
+        ));
     }
 }

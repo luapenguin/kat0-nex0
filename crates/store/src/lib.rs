@@ -37,8 +37,9 @@ mod tests {
     use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
     use kat0_nex0_core::runtime::{CachedCatalogRecord, NativeSessionHandle};
     use kat0_nex0_core::session::{
-        Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId, TaskItem,
-        TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId, WorkspaceSnapshot,
+        Checkpoint, Criticality, EventId, EventKind, PayloadBlob, RuntimeId, SessionId,
+        SessionTitle, TaskItem, TaskStatus, TokenMetricRecord, TokenSavingsBreakdown, TurnId,
+        WorkspaceSnapshot,
     };
     use kat0_nex0_core::traits::{NewSessionEvent, SessionStore};
     use rusqlite::{Connection, params};
@@ -700,7 +701,6 @@ mod tests {
 
         let upgraded = SqliteStore::open(&db_path)?;
         let health = upgraded.health_check()?;
-        assert_eq!(health.schema_version, 5);
         assert_eq!(health.schema_version, LATEST_SCHEMA_VERSION);
 
         let sid = SessionId::new("sess-v5")?;
@@ -753,6 +753,186 @@ mod tests {
         let metrics = upgraded.list_token_metrics(&sid)?;
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].model_id.as_deref(), Some("claude-opus-5-5"));
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v5_to_v6_backfills_updated_at_and_paginates_by_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let db_path = dir.path().join("legacy-v5.db");
+
+        // Build a real v5 database populated with sessions across two workspaces.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(MIGRATION_V1)?;
+            conn.execute_batch(
+                r#"
+                ALTER TABLE session_events ADD COLUMN model_id TEXT;
+                CREATE TABLE IF NOT EXISTS runtime_sessions (
+                    session_id TEXT NOT NULL,
+                    runtime_id TEXT NOT NULL,
+                    native_session_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (session_id, runtime_id)
+                );
+                CREATE TABLE IF NOT EXISTS task_state (
+                    task_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (session_id, task_id)
+                );
+                CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    git_head TEXT,
+                    git_status_summary TEXT NOT NULL,
+                    diff_stat TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    recorded_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS payload_blobs (
+                    blob_hash TEXT PRIMARY KEY,
+                    content_bytes BLOB NOT NULL,
+                    byte_len INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mcp_tool_grants (
+                    workspace_root TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_root, tool_name)
+                );
+                CREATE TABLE IF NOT EXISTS token_metrics (
+                    metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    runtime_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    estimated_original_tokens INTEGER NOT NULL,
+                    estimated_final_tokens INTEGER NOT NULL,
+                    real_input_tokens INTEGER,
+                    real_output_tokens INTEGER,
+                    compression_ms INTEGER NOT NULL,
+                    used_fallback INTEGER NOT NULL,
+                    recorded_at_ms INTEGER NOT NULL,
+                    estimated_original_bytes INTEGER NOT NULL DEFAULT 0,
+                    estimated_final_bytes INTEGER NOT NULL DEFAULT 0,
+                    baseline_full_history_tokens INTEGER NOT NULL DEFAULT 0,
+                    checkpoint_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                    dedup_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                    fts5_and_ref_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                    mcp_progressive_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                    compression_saved_tokens INTEGER NOT NULL DEFAULT 0,
+                    peak_rss_kb INTEGER,
+                    compressor_backend TEXT NOT NULL DEFAULT 'noop',
+                    model_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS model_cache (
+                    runtime_id TEXT PRIMARY KEY,
+                    binary_version TEXT NOT NULL,
+                    models_json TEXT NOT NULL,
+                    cached_at_ms INTEGER NOT NULL,
+                    ttl_secs INTEGER NOT NULL
+                );
+                "#,
+            )?;
+            for version in 1_i64..=5 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 0)",
+                    params![version],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, ?2, ?3)",
+                params!["ws-a-1", "/workspace/alpha", 1_000_i64],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, ?2, ?3)",
+                params!["ws-a-2", "/workspace/alpha", 2_000_i64],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, ?2, ?3)",
+                params!["ws-b-1", "/workspace/beta", 3_000_i64],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_root, created_at_ms) VALUES (?1, NULL, ?2)",
+                params!["orphan-no-cwd", 4_000_i64],
+            )?;
+            // Give ws-a-1 a newer event so backfill sets its updated_at_ms = 5_500.
+            let hash = kat0_nex0_core::session::ContentHash::from_bytes(b"v5 event");
+            conn.execute(
+                "INSERT INTO session_events
+                    (session_id, turn_id, runtime_id, model_id, kind, criticality, content_hash, content, created_at_ms)
+                 VALUES (?1, 't-1', 'codex', 'gpt-5.3', 'user_prompt', 'critical', ?2, 'v5 event', 5500)",
+                params!["ws-a-1", hash.as_str()],
+            )?;
+        }
+
+        let store = SqliteStore::open(&db_path)?;
+        let health = store.health_check()?;
+        assert_eq!(health.schema_version, 6);
+        assert!(health.fts5_ready);
+
+        // Verify backfill: ws-a-1 updated_at_ms = 5500 (from event), ws-a-2 = 2000 (from created_at_ms).
+        let s_a1 = store
+            .get_session_summary(&SessionId::new("ws-a-1")?)?
+            .ok_or("missing ws-a-1")?;
+        assert_eq!(s_a1.updated_at_ms, 5_500);
+        assert_eq!(s_a1.title, None);
+
+        let s_a2 = store
+            .get_session_summary(&SessionId::new("ws-a-2")?)?
+            .ok_or("missing ws-a-2")?;
+        assert_eq!(s_a2.updated_at_ms, 2_000);
+
+        // Strict workspace isolation & keyset pagination with page size 1.
+        let alpha = CanonicalWorkspaceRoot::new("/workspace/alpha")?;
+        let beta = CanonicalWorkspaceRoot::new("/workspace/beta")?;
+
+        let page1 = store.list_session_summaries(Some(&alpha), None, 1)?;
+        assert_eq!(page1.sessions.len(), 1);
+        assert_eq!(page1.sessions[0].session_id.as_str(), "ws-a-1");
+        let cur = page1.next_cursor.ok_or("expected next_cursor")?;
+
+        let page2 = store.list_session_summaries(Some(&alpha), Some(&cur), 1)?;
+        assert_eq!(page2.sessions.len(), 1);
+        assert_eq!(page2.sessions[0].session_id.as_str(), "ws-a-2");
+        assert!(page2.next_cursor.is_none());
+
+        // Beta never sees alpha sessions, and unfiltered list omits NULL-cwd rows.
+        let beta_page = store.list_session_summaries(Some(&beta), None, 10)?;
+        assert_eq!(beta_page.sessions.len(), 1);
+        assert_eq!(beta_page.sessions[0].session_id.as_str(), "ws-b-1");
+
+        let all_with_cwd = store.list_session_summaries(None, None, 10)?;
+        assert_eq!(all_with_cwd.sessions.len(), 3);
+        assert!(
+            all_with_cwd
+                .sessions
+                .iter()
+                .all(|s| s.workspace_root.is_some())
+        );
+
+        // Title update persists and advances updated_at_ms.
+        let new_title = SessionTitle::new("Alpha migration check")?;
+        assert!(store.update_session_title(&SessionId::new("ws-a-2")?, &new_title, 9_000)?);
+        let updated = store
+            .get_session_summary(&SessionId::new("ws-a-2")?)?
+            .ok_or("missing ws-a-2")?;
+        assert_eq!(updated.title.as_deref(), Some("Alpha migration check"));
+        assert_eq!(updated.updated_at_ms, 9_000);
+
+        // Touching with an older timestamp never regresses updated_at_ms.
+        store.touch_session_updated_at(&SessionId::new("ws-a-2")?, 1_000)?;
+        let untouched = store
+            .get_session_summary(&SessionId::new("ws-a-2")?)?
+            .ok_or("missing ws-a-2")?;
+        assert_eq!(untouched.updated_at_ms, 9_000);
         Ok(())
     }
 }

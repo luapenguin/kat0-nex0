@@ -721,6 +721,26 @@ pub struct PlanStep {
     pub status: TaskStatus,
 }
 
+/// Clickable workspace file location associated with a tool call (`ToolCallLocation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLocation {
+    /// Absolute or workspace-relative file path reported by the runtime.
+    pub path: String,
+    /// Optional 1-based line number inside `path`.
+    pub line: Option<u32>,
+}
+
+/// Structured file modification diff associated with a tool call (`ToolCallContent::Diff`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDiff {
+    /// Absolute or workspace-relative file path modified by the tool.
+    pub path: String,
+    /// Previous file content (`None` for newly created files).
+    pub old_text: Option<String>,
+    /// New file content after applying the edit.
+    pub new_text: String,
+}
+
 /// Incremental observable update emitted while a turn is executing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEvent {
@@ -738,6 +758,10 @@ pub enum TurnEvent {
         kind: ToolCallEventKind,
         /// Initial execution status.
         status: ToolCallEventStatus,
+        /// Optional clickable file locations referenced by this call.
+        locations: Vec<ToolLocation>,
+        /// Optional structured inline file diff emitted by this call.
+        diff: Option<ToolDiff>,
     },
     /// Progress or completion update for an existing tool call (`tool_call_update`).
     ToolCallUpdated {
@@ -751,6 +775,10 @@ pub enum TurnEvent {
         status: Option<ToolCallEventStatus>,
         /// Optional concise textual output or error summary.
         output: Option<String>,
+        /// Optional clickable file locations referenced by this update.
+        locations: Vec<ToolLocation>,
+        /// Optional structured inline file diff emitted by this update.
+        diff: Option<ToolDiff>,
     },
     /// Full replacement of the agent's current execution plan (`plan`).
     PlanUpdated(Vec<PlanStep>),

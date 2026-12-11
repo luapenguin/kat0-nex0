@@ -2855,6 +2855,8 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                     title: "Execute: cargo test".to_owned(),
                     kind: ToolCallEventKind::Execute,
                     status: ToolCallEventStatus::InProgress,
+                    locations: Vec::new(),
+                    diff: None,
                 });
                 sink(TurnEvent::ToolCallUpdated {
                     call_id: "tc-1".to_owned(),
@@ -2862,6 +2864,8 @@ async fn rich_turn_events_stream_to_zed_and_populate_task_state_and_tool_summary
                     kind: None,
                     status: Some(ToolCallEventStatus::Failed),
                     output: Some("error[E0382] with TOP_SECRET_KEY_999".to_owned()),
+                    locations: Vec::new(),
+                    diff: None,
                 });
                 sink(TurnEvent::TextDelta("Done checking.".to_owned()));
                 Ok(TurnOutcome {
