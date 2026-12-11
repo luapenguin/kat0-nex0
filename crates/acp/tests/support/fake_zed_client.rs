@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Fake Zed ACP client harness and deterministic mock runtime for contract tests.
+//!
+//! Mirrors Zed's real ACP v1 handshake (`clientCapabilities`, `clientInfo`),
+//! bidirectional server-to-client request handling, and full JSON-RPC wire
+//! recording so Stages 0–6 can verify protocol behavior without sleeping or
+//! spawning external LLM runtimes.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use kat0_nex0_acp::AcpServer;
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::McpServerInjection;
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, NativeSandboxPolicy, OperationKind, PermissionDecision,
+};
+use kat0_nex0_core::runtime::{
+    BoxFuture, ConfirmedSessionConfig, ModeOption, ModelDescriptor, NativeSessionHandle,
+    PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities, RuntimeCatalog,
+    SessionConfigRequest, TurnEvent, TurnEventSink, TurnOutcome,
+};
+use kat0_nex0_core::session::{RuntimeId, SessionId, TurnState};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+/// Shared error type for integration tests avoiding `unwrap`/`expect`/`panic!`.
+pub type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Default bounded timeout for waiting on JSON-RPC frames in contract tests.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Capability profile advertised by [`FakeZedClient`] during `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientProfile {
+    /// Minimal ACP v1 client advertising no optional capabilities.
+    MinimalV1,
+    /// Full Zed-style ACP client advertising `fs`, `terminal`, `auth.terminal`,
+    /// boolean config options, compaction, notices, cursors, elicitation,
+    /// subagents, plan, and `_meta.{terminal_output, terminal-auth}`.
+    ZedFull,
+}
+
+impl ClientProfile {
+    /// Builds the `initialize` `params` payload corresponding to this profile.
+    #[must_use]
+    pub fn initialize_params(self) -> Value {
+        match self {
+            Self::MinimalV1 => json!({
+                "protocolVersion": 1
+            }),
+            Self::ZedFull => json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": true,
+                        "writeTextFile": true
+                    },
+                    "terminal": true,
+                    "auth": {
+                        "terminal": true
+                    },
+                    "session": {
+                        "configOptions": {
+                            "boolean": true
+                        },
+                        "compaction": {},
+                        "notices": {},
+                        "cursors": {}
+                    },
+                    "elicitation": {
+                        "form": {},
+                        "url": {}
+                    },
+                    "subagents": {},
+                    "plan": {},
+                    "_meta": {
+                        "terminal_output": true,
+                        "terminal-auth": true
+                    }
+                },
+                "clientInfo": {
+                    "name": "zed-fake-client",
+                    "version": "0.180.0-test"
+                }
+            }),
+        }
+    }
+}
+
+/// Callback used by [`FakeZedClient`] to answer server-initiated JSON-RPC
+/// requests (`session/request_permission`, `fs/*`, `elicitation/create`, etc.).
+pub type ServerRequestResponder =
+    Box<dyn FnMut(&str, &Value) -> Result<Value, (i64, String)> + Send>;
+
+/// Recorded wire frames observed from the client's perspective.
+#[derive(Debug, Default)]
+pub struct RecordedTraffic {
+    /// Frames transmitted from [`FakeZedClient`] to `kat0-nex0`.
+    pub outbound_frames: Vec<Value>,
+    /// Frames received by [`FakeZedClient`] from `kat0-nex0` (responses,
+    /// notifications, and server-initiated requests).
+    pub inbound_frames: Vec<Value>,
+    /// Server-initiated JSON-RPC requests handled during the session.
+    pub server_requests: Vec<Value>,
+}
+
+/// Deterministic in-process ACP client mirroring Zed's wire sequences.
+pub struct FakeZedClient {
+    profile: ClientProfile,
+    writer: Option<DuplexStream>,
+    reader: BufReader<DuplexStream>,
+    server_task: JoinHandle<Result<(), CoreError>>,
+    next_id: AtomicU64,
+    responder: ServerRequestResponder,
+    traffic: RecordedTraffic,
+}
+
+impl FakeZedClient {
+    /// Connects a new [`FakeZedClient`] to `server` over an in-memory duplex
+    /// transport using `profile`.
+    #[must_use]
+    pub fn connect(server: AcpServer, profile: ClientProfile) -> Self {
+        let (client_to_srv, srv_from_client) = tokio::io::duplex(64 * 1024);
+        let (srv_to_client, client_from_srv) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_io(BufReader::new(srv_from_client), srv_to_client)
+                .await
+        });
+
+        Self {
+            profile,
+            writer: Some(client_to_srv),
+            reader: BufReader::new(client_from_srv),
+            server_task,
+            next_id: AtomicU64::new(1),
+            responder: Box::new(default_server_request_responder),
+            traffic: RecordedTraffic::default(),
+        }
+    }
+
+    /// Overrides the handler for server-initiated JSON-RPC requests.
+    #[must_use]
+    pub fn with_server_request_responder(mut self, responder: ServerRequestResponder) -> Self {
+        self.responder = responder;
+        self
+    }
+
+    /// Returns all recorded outbound/inbound frames and server requests.
+    #[must_use]
+    pub fn traffic(&self) -> &RecordedTraffic {
+        &self.traffic
+    }
+
+    /// Performs the ACP `initialize` handshake according to the configured [`ClientProfile`].
+    pub async fn initialize(&mut self) -> TestResult<Value> {
+        let id = self
+            .send_request_raw("initialize", self.profile.initialize_params())
+            .await?;
+        let (resp, _updates) = self.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+        Ok(resp)
+    }
+
+    /// Sends `session/new` for `cwd` with explicit `mcp_servers` JSON array.
+    pub async fn session_new(&mut self, cwd: &Path, mcp_servers: Value) -> TestResult<Value> {
+        let cwd_str = cwd.to_str().ok_or("workspace path is not valid UTF-8")?;
+        let id = self
+            .send_request_raw(
+                "session/new",
+                json!({
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                }),
+            )
+            .await?;
+        let (resp, _updates) = self.read_until_response(id, DEFAULT_IO_TIMEOUT).await?;
+        Ok(resp)
+    }
+
+    /// Sends `session/load` and returns `(response, replayed_notifications)`.
+    pub async fn session_load(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: Value,
+    ) -> TestResult<(Value, Vec<Value>)> {
+        let cwd_str = cwd.to_str().ok_or("workspace path is not valid UTF-8")?;
+        let id = self
+            .send_request_raw(
+                "session/load",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                }),
+            )
+            .await?;
+        self.read_until_response(id, DEFAULT_IO_TIMEOUT).await
+    }
+
+    /// Sends `session/set_config_option` and returns `(response, notifications)`.
+    pub async fn set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> TestResult<(Value, Vec<Value>)> {
+        let id = self
+            .send_request_raw(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )
+            .await?;
+        self.read_until_response(id, DEFAULT_IO_TIMEOUT).await
+    }
+
+    /// Sends an arbitrary JSON-RPC request and returns its allocated request ID
+    /// without waiting for the response (useful for concurrent `cancel` / `EOF` tests).
+    pub async fn send_request_raw(&mut self, method: &str, params: Value) -> TestResult<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send_frame(&frame).await?;
+        Ok(id)
+    }
+
+    /// Sends a JSON-RPC notification (no `id`).
+    pub async fn send_notification(&mut self, method: &str, params: Value) -> TestResult<()> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_frame(&frame).await
+    }
+
+    /// Reads one JSON-RPC frame from the server within `timeout`, automatically
+    /// dispatching any server-initiated request through the configured responder.
+    pub async fn read_next_frame(&mut self, timeout: Duration) -> TestResult<Value> {
+        loop {
+            let frame = self.read_raw_frame(timeout).await?;
+            if frame.get("method").is_some() && frame.get("id").is_some() {
+                self.handle_server_request(frame).await?;
+                continue;
+            }
+            return Ok(frame);
+        }
+    }
+
+    /// Reads frames until a JSON-RPC response matching `target_id` arrives,
+    /// dispatching server-initiated requests transparently and returning
+    /// `(response, collected_notifications_and_other_frames)`.
+    pub async fn read_until_response(
+        &mut self,
+        target_id: u64,
+        timeout: Duration,
+    ) -> TestResult<(Value, Vec<Value>)> {
+        let mut notifications = Vec::new();
+        loop {
+            let frame = self.read_next_frame(timeout).await?;
+            if frame.get("id").and_then(Value::as_u64) == Some(target_id)
+                && frame.get("method").is_none()
+            {
+                return Ok((frame, notifications));
+            }
+            notifications.push(frame);
+        }
+    }
+
+    /// Closes client stdin (`EOF`) and awaits clean server shutdown within a
+    /// bounded timeout.
+    pub async fn close_and_join(mut self) -> TestResult<()> {
+        drop(self.writer.take());
+        let outcome = tokio::time::timeout(DEFAULT_IO_TIMEOUT, self.server_task).await??;
+        outcome?;
+        Ok(())
+    }
+
+    async fn send_frame(&mut self, frame: &Value) -> TestResult<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or("cannot send ACP frame after client EOF")?;
+        self.traffic.outbound_frames.push(frame.clone());
+        let mut line = serde_json::to_string(frame)?;
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    async fn read_raw_frame(&mut self, timeout: Duration) -> TestResult<Value> {
+        let mut line = String::new();
+        let bytes = tokio::time::timeout(timeout, self.reader.read_line(&mut line)).await??;
+        if bytes == 0 {
+            return Err("unexpected EOF while waiting for ACP frame from server".into());
+        }
+        let parsed: Value = serde_json::from_str(&line)?;
+        self.traffic.inbound_frames.push(parsed.clone());
+        Ok(parsed)
+    }
+
+    async fn handle_server_request(&mut self, frame: Value) -> TestResult<()> {
+        self.traffic.server_requests.push(frame.clone());
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+        let reply = match (self.responder)(method, &params) {
+            Ok(result) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": code,
+                    "message": message,
+                }
+            }),
+        };
+        self.send_frame(&reply).await
+    }
+}
+
+fn default_server_request_responder(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match method {
+        "session/request_permission" => {
+            let option_id = params
+                .get("options")
+                .and_then(Value::as_array)
+                .and_then(|opts| opts.first())
+                .and_then(|opt| opt.get("optionId"))
+                .and_then(Value::as_str)
+                .unwrap_or("allow_once");
+            Ok(json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id
+                }
+            }))
+        }
+        other => Err((-32601, format!("fake Zed client does not handle '{other}'"))),
+    }
+}
+
+/// Model + reasoning specification for [`ConfigurableMockRuntime`].
+#[derive(Debug, Clone)]
+pub struct MockModelSpec {
+    /// Runtime-local model identifier.
+    pub model_id: &'static str,
+    /// Human-readable display name.
+    pub display_name: &'static str,
+    /// Supported reasoning efforts for this model.
+    pub reasoning: Vec<ReasoningOption>,
+}
+
+/// Recorded turn invocation observed by [`ConfigurableMockRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedMockPrompt {
+    /// Active model identifier sent to the runtime.
+    pub model_id: String,
+    /// Active reasoning effort sent to the runtime, if any.
+    pub reasoning: Option<String>,
+    /// Active native mode identifier sent to the runtime, if any.
+    pub mode: Option<String>,
+    /// User prompt text sent to the runtime.
+    pub prompt: String,
+}
+
+/// Deterministic mock [`RuntimeAdapter`] supporting multi-model catalogs,
+/// native modes, host permission mediation, and barrier-synchronized cancellation.
+pub struct ConfigurableMockRuntime {
+    runtime_id: RuntimeId,
+    provider: &'static str,
+    models: Vec<MockModelSpec>,
+    modes: Vec<ModeOption>,
+    default_mode: Option<String>,
+    reply_prefix: &'static str,
+    session_seq: AtomicUsize,
+    turn_calls: AtomicUsize,
+    cancel_calls: AtomicUsize,
+    shutdown_calls: AtomicUsize,
+    turn_started: Arc<Notify>,
+    cancel_requested: Arc<Notify>,
+    release_cancelled_turn: Arc<Notify>,
+    block_until_released: StdMutex<bool>,
+    trigger_permission_path: StdMutex<Option<String>>,
+    recorded_prompts: StdMutex<Vec<RecordedMockPrompt>>,
+}
+
+impl ConfigurableMockRuntime {
+    /// Creates a new [`ConfigurableMockRuntime`] with explicit models and native modes.
+    pub fn new(
+        runtime_id: &str,
+        provider: &'static str,
+        models: Vec<MockModelSpec>,
+        modes: Vec<ModeOption>,
+        default_mode: Option<&str>,
+        reply_prefix: &'static str,
+    ) -> Result<Self, CoreError> {
+        Ok(Self {
+            runtime_id: RuntimeId::new(runtime_id)?,
+            provider,
+            models,
+            modes,
+            default_mode: default_mode.map(str::to_owned),
+            reply_prefix,
+            session_seq: AtomicUsize::new(0),
+            turn_calls: AtomicUsize::new(0),
+            cancel_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
+            turn_started: Arc::new(Notify::new()),
+            cancel_requested: Arc::new(Notify::new()),
+            release_cancelled_turn: Arc::new(Notify::new()),
+            block_until_released: StdMutex::new(false),
+            trigger_permission_path: StdMutex::new(None),
+            recorded_prompts: StdMutex::new(Vec::new()),
+        })
+    }
+
+    /// Configures whether the next turn blocks on `cancel_requested` + `release_cancelled_turn`.
+    pub fn set_block_until_released(&self, enabled: bool) {
+        if let Ok(mut guard) = self.block_until_released.lock() {
+            *guard = enabled;
+        }
+    }
+
+    /// Configures a file path that triggers a mediated permission check via `RuntimeHostMediator`.
+    pub fn set_trigger_permission_path(&self, path: Option<String>) {
+        if let Ok(mut guard) = self.trigger_permission_path.lock() {
+            *guard = path;
+        }
+    }
+
+    /// Returns a handle notified as soon as `run_turn` begins executing.
+    #[must_use]
+    pub fn turn_started_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.turn_started)
+    }
+
+    /// Releases a blocked cancelling turn so it returns `TurnState::Cancelled`.
+    pub fn release_cancelled_turn(&self) {
+        self.release_cancelled_turn.notify_waiters();
+    }
+
+    /// Returns the number of `cancel_turn` invocations observed.
+    #[must_use]
+    pub fn cancel_calls(&self) -> usize {
+        self.cancel_calls.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of `shutdown` invocations observed.
+    #[must_use]
+    pub fn shutdown_calls(&self) -> usize {
+        self.shutdown_calls.load(Ordering::SeqCst)
+    }
+
+    /// Returns recorded turn invocations observed by this runtime.
+    #[must_use]
+    pub fn recorded_prompts(&self) -> Vec<RecordedMockPrompt> {
+        self.recorded_prompts
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl RuntimeAdapter for ConfigurableMockRuntime {
+    fn runtime_id(&self) -> &RuntimeId {
+        &self.runtime_id
+    }
+
+    fn binary_version(&self) -> BoxFuture<'_, Result<String, CoreError>> {
+        Box::pin(async move { Ok("zed-mock-1.0".to_owned()) })
+    }
+
+    fn discover_models(&self) -> BoxFuture<'_, Result<RuntimeCatalog, CoreError>> {
+        let models = self
+            .models
+            .iter()
+            .map(|spec| ModelDescriptor {
+                runtime_id: self.runtime_id.clone(),
+                provider: self.provider.to_owned(),
+                model_id: spec.model_id.to_owned(),
+                display_name: spec.display_name.to_owned(),
+                reasoning_options: spec.reasoning.clone(),
+                default_reasoning: spec.reasoning.first().map(|r| r.id.clone()),
+            })
+            .collect();
+        let has_reasoning = self.models.iter().any(|m| !m.reasoning.is_empty());
+        let modes = self.modes.clone();
+        let default_mode = self.default_mode.clone();
+
+        Box::pin(async move {
+            Ok(RuntimeCatalog {
+                runtime_id: self.runtime_id.clone(),
+                binary_version: "zed-mock-1.0".to_owned(),
+                capabilities: RuntimeCapabilities {
+                    load_session: true,
+                    resume_session: true,
+                    reasoning_options: has_reasoning,
+                    mcp_injection: false,
+                },
+                models,
+                modes,
+                default_mode,
+                discovered_at_ms: 1_700_000_000_000,
+            })
+        })
+    }
+
+    fn start_session(
+        &self,
+        _logical_session_id: &SessionId,
+        _cwd: &CanonicalWorkspaceRoot,
+        _model_id: &str,
+        _reasoning_effort: Option<&str>,
+        _mcp_servers: &[McpServerInjection],
+        _sandbox: &NativeSandboxPolicy,
+    ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>> {
+        Box::pin(async move {
+            let seq = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(NativeSessionHandle {
+                runtime_id: self.runtime_id.clone(),
+                native_session_id: format!("mock-{}-{seq}", self.runtime_id.as_str()),
+            })
+        })
+    }
+
+    fn configure_session(
+        &self,
+        _native_session: &NativeSessionHandle,
+        config: SessionConfigRequest<'_>,
+    ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
+        let model_id = config.model_id.to_owned();
+        let reasoning_effort = config.reasoning_effort.map(str::to_owned);
+        let confirmed_mode_id = config.mode_id.map(str::to_owned);
+        Box::pin(async move {
+            Ok(ConfirmedSessionConfig {
+                model_id,
+                reasoning_effort,
+                confirmed_mode_id,
+                verified_by_runtime: true,
+            })
+        })
+    }
+
+    fn run_turn(
+        &self,
+        input: PromptInput,
+        mut sink: TurnEventSink,
+    ) -> BoxFuture<'_, Result<TurnOutcome, CoreError>> {
+        self.turn_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.recorded_prompts.lock() {
+            guard.push(RecordedMockPrompt {
+                model_id: input.model_id.clone(),
+                reasoning: input.reasoning_effort.clone(),
+                mode: input.mode_id.clone(),
+                prompt: input.prompt.clone(),
+            });
+        }
+
+        let block_until_released = self
+            .block_until_released
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(false);
+        let permission_path = self
+            .trigger_permission_path
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let turn_started = Arc::clone(&self.turn_started);
+        let cancel_requested = Arc::clone(&self.cancel_requested);
+        let release_cancelled_turn = Arc::clone(&self.release_cancelled_turn);
+        let prefix = self.reply_prefix;
+
+        let runtime_id = self.runtime_id.clone();
+        Box::pin(async move {
+            turn_started.notify_waiters();
+
+            if let Some(target_path) = permission_path
+                && let Some(mediator) = input.host_mediator.as_ref()
+            {
+                let decision = mediator
+                    .authorize_operation(
+                        input.session_id.clone(),
+                        input.workspace_root.clone(),
+                        runtime_id,
+                        OperationKind::FilesystemWrite {
+                            path: target_path.clone(),
+                        },
+                        PermissionDecision::Ask,
+                    )
+                    .await?;
+                if decision != PermissionDecision::Allow {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "mock runtime denied write to '{target_path}'"
+                    )));
+                }
+            }
+
+            if block_until_released {
+                cancel_requested.notified().await;
+                release_cancelled_turn.notified().await;
+                return Ok(TurnOutcome {
+                    state: TurnState::Cancelled,
+                    final_text: String::new(),
+                    real_input_tokens: None,
+                    real_output_tokens: None,
+                    confirmed_model_id: Some(input.model_id),
+                });
+            }
+
+            let text = format!(
+                "{prefix}[{}|{}|{}]: {}",
+                input.model_id,
+                input.reasoning_effort.as_deref().unwrap_or("none"),
+                input.mode_id.as_deref().unwrap_or("none"),
+                input.prompt
+            );
+            sink(TurnEvent::TextDelta(text.clone()));
+            Ok(TurnOutcome {
+                state: TurnState::Completed,
+                final_text: text,
+                real_input_tokens: Some(42),
+                real_output_tokens: Some(12),
+                confirmed_model_id: Some(input.model_id),
+            })
+        })
+    }
+
+    fn cancel_turn(
+        &self,
+        _native_session: &NativeSessionHandle,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        let cancel_requested = Arc::clone(&self.cancel_requested);
+        Box::pin(async move {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            cancel_requested.notify_waiters();
+            Ok(())
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
