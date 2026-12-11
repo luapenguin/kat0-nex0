@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `kat0-nex0 doctor` diagnostic command handler.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use kat0_nex0_context::{HandoffBuilder, LLMLINGUA2_MULTILINGUAL_SPEC, NoopCompressor};
+use kat0_nex0_core::config::{SUPPORTED_SCHEMA_VERSION, ToolDiscoveryMode};
+use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::permissions::PermissionDecision;
+use kat0_nex0_core::session::TokenBudget;
+use kat0_nex0_mcp::{
+    BrokerBindTarget, BrokerCredentialResolver, EnvCredentialProvider, McpPolicyEvaluator,
+    PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL, PROGRESSIVE_SEARCH_TOOL,
+    detect_duplicate_mcp_configs,
+};
+use kat0_nex0_runtimes::{RuntimeProbeReport, probe_configured_runtimes};
+use kat0_nex0_store::{AsyncSqliteStore, StoreHealth};
+
+use crate::paths::{AppPaths, build_redactor_and_tracer, load_config};
+
+pub(crate) async fn run_doctor_cmd(
+    paths: &AppPaths,
+    trace_wire: bool,
+) -> Result<ExitCode, CoreError> {
+    let healthy = run_doctor(paths, trace_wire).await?;
+    if healthy {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
+    }
+}
+
+async fn run_doctor(paths: &AppPaths, trace_wire: bool) -> Result<bool, CoreError> {
+    println!("kat0-nex0 doctor");
+    println!("----------------");
+
+    let (config, from_file) = load_config(&paths.config_path)?;
+    if from_file {
+        println!(
+            "[ok]   config: {} (schema v{}/{SUPPORTED_SCHEMA_VERSION})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    } else {
+        println!(
+            "[info] config: {} not found; using validated defaults (schema v{}/{SUPPORTED_SCHEMA_VERSION})",
+            paths.config_path.display(),
+            config.schema_version
+        );
+    }
+    println!(
+        "[ok]   limits: max_message_bytes={}, max_tool_output_bytes={}, max_trace_line_bytes={}",
+        config.limits.max_message_bytes,
+        config.limits.max_tool_output_bytes,
+        config.limits.max_trace_line_bytes,
+    );
+
+    let creds = EnvCredentialProvider;
+    let (_redactor, tracer) = build_redactor_and_tracer(&config, trace_wire, &creds)?;
+    println!(
+        "[ok]   trace:  wire={}",
+        if tracer.is_enabled() {
+            "enabled (redacted)"
+        } else {
+            "disabled"
+        }
+    );
+
+    let store = AsyncSqliteStore::open(&paths.db_path).await?;
+    let health = store.health_check().await?;
+    print_store_health(&paths.db_path, &health);
+
+    let budget = TokenBudget::new(config.context.max_handoff_tokens)?;
+    let _builder = HandoffBuilder::new(budget, config.context.deduplicate);
+    let _baseline = NoopCompressor;
+    println!(
+        "[ok]   context: strategy={}, max_handoff_tokens={}, compression={} ({}, fallback={}, ref_window={})",
+        config.context.strategy,
+        budget.max_tokens(),
+        config.context.compression.engine,
+        config.context.compression.backend,
+        config.context.compression.fallback,
+        LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
+    );
+
+    print_mcp_doctor_summary(&config);
+
+    let reports = probe_configured_runtimes(&config).await;
+    let any_enabled_available = print_runtime_reports(&reports);
+    println!(
+        "[info] prerequisites: ACP Registry installs 'kat0-nex0' only — external runtimes ('codex', 'agy') must be installed and authenticated separately via their official CLIs ('codex login', 'agy login')."
+    );
+    for report in &reports {
+        if report.enabled && !report.available {
+            println!(
+                "       [hint] install '{}' on PATH and run '{} login' to enable the '{}' runtime",
+                report.command, report.command, report.name
+            );
+        }
+    }
+
+    Ok(health.fts5_ready && health.permissions_restricted && any_enabled_available)
+}
+
+fn print_mcp_doctor_summary(config: &kat0_nex0_core::config::Nex0Config) {
+    let broker_bind = BrokerBindTarget::ephemeral_loopback();
+    let cred_resolver = BrokerCredentialResolver::default();
+    let policy_eval = McpPolicyEvaluator::new(config.permissions.mcp.clone());
+    let default_unknown =
+        policy_eval.evaluate_call("unknown", false, false, PermissionDecision::Allow);
+    println!(
+        "[ok]   mcp:    enabled={}, mode={}, broker={broker_bind:?}, discovery={}, unknown_tool={default_unknown:?}",
+        config.mcp.enabled,
+        config.mcp.access_mode.as_str(),
+        config.mcp.tool_discovery,
+    );
+    if config.mcp.tool_discovery == ToolDiscoveryMode::Progressive {
+        println!(
+            "       progressive tools: {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}"
+        );
+    }
+    if config.mcp.servers.is_empty() {
+        println!("       servers: none configured (local MCPs and MCPHub are optional)");
+        return;
+    }
+    for (name, server) in &config.mcp.servers {
+        let cred_status = cred_resolver.describe_sources(server);
+        let target = server
+            .url
+            .as_deref()
+            .or(server.command.as_deref())
+            .unwrap_or("(unconfigured)");
+        println!(
+            "       server '{name}': role={}, transport={}, target={target}, enabled={}, creds=[{cred_status}]",
+            server.role.as_str(),
+            server.transport,
+            server.enabled,
+        );
+    }
+    let duplicates = detect_duplicate_mcp_configs(&config.mcp.servers);
+    for dup in duplicates {
+        println!(
+            "       [warn] duplicate global MCP '{}' in {} ({}): {}",
+            dup.entry_name,
+            dup.runtime_or_editor,
+            dup.config_path.display(),
+            dup.detail
+        );
+    }
+}
+
+fn print_store_health(db_path: &Path, health: &StoreHealth) {
+    let perms = if health.permissions_restricted {
+        "owner-only"
+    } else {
+        "unrestricted-warn"
+    };
+    println!(
+        "[ok]   store:  {} (journal={}, fts5={}, schema=v{}, perms={perms})",
+        db_path.display(),
+        health.journal_mode,
+        health.fts5_ready,
+        health.schema_version,
+    );
+}
+
+fn print_runtime_reports(reports: &[RuntimeProbeReport]) -> bool {
+    let mut any_enabled_available = false;
+    println!("[info] runtimes:");
+    for report in reports {
+        if report.available {
+            any_enabled_available = true;
+            println!(
+                "       [ok]   {:<12} ({:?}) -> {} [{}]",
+                report.name,
+                report.runtime_type,
+                report.command,
+                report.version.as_deref().unwrap_or("unknown version")
+            );
+        } else if !report.enabled {
+            println!(
+                "       [skip] {:<12} ({:?}) -> disabled",
+                report.name, report.runtime_type
+            );
+        } else {
+            println!(
+                "       [warn] {:<12} ({:?}) -> {} ({})",
+                report.name,
+                report.runtime_type,
+                report.command,
+                report.detail.as_deref().unwrap_or("unavailable")
+            );
+        }
+    }
+    any_enabled_available
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_server_credentials_lists_gui_sources_without_leaking_values() {
+        use std::collections::BTreeMap;
+
+        use kat0_nex0_core::config::{McpServerConfig, McpServerRole};
+
+        let server = McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Broker,
+            transport: "streamable-http".to_owned(),
+            url: Some("http://127.0.0.1:3000/mcp".to_owned()),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            token_env: Some("MCPHUB_TOKEN".to_owned()),
+            token_file: None,
+            keyring_service: Some("kat0-nex0".to_owned()),
+            keyring_account: Some("mcphub".to_owned()),
+            token_command: Some(vec!["pass".to_owned(), "show".to_owned()]),
+        };
+        let resolver = BrokerCredentialResolver::default();
+        let summary = resolver.describe_sources(&server);
+        assert!(summary.contains("env:MCPHUB_TOKEN="));
+        assert!(summary.contains("keyring:kat0-nex0/mcphub=configured"));
+        assert!(summary.contains("token_command:pass=configured"));
+    }
+}

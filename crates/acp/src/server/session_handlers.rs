@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Synchronous ACP `initialize`, `auth/status`, `session/new`, `session/load`,
+//! and forwarded MCP notification handlers.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+#[cfg(not(feature = "acp-unstable-v2"))]
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, ContentBlock, ContentChunk, Implementation, InitializeResponse,
+    LoadSessionRequest, NewSessionRequest, PromptCapabilities, SessionId as AcpSessionId,
+    SessionNotification, SessionUpdate, TextContent,
+};
+use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
+use kat0_nex0_core::config::ClientForwardedMcpPolicy;
+use kat0_nex0_core::jsonrpc::{ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_notification};
+use kat0_nex0_core::mcp::summarize_client_mcp_server_names;
+use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, WorkspaceRootSet};
+use kat0_nex0_core::runtime::ModelDescriptor;
+use kat0_nex0_core::session::{EventKind, RuntimeSessionStatus, SessionEvent, SessionId};
+use kat0_nex0_core::time::now_epoch_ms;
+use kat0_nex0_runtimes::{UnifiedCatalog, probe_configured_runtimes, resolve_linked_git_worktree};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::commands::build_available_commands_notification;
+use crate::config_options::{SessionSelection, build_config_options_json};
+use crate::errors::core_to_rpc;
+use crate::updates::{build_ephemeral_notice, emit_usage_update};
+
+use super::prompt_content::{canonicalize_cwd, random_session_nonce};
+use super::state::{LogicalSessionState, ServerState};
+
+enum InitialConfigVal {
+    Str(String),
+    Bool(bool),
+}
+
+pub(super) async fn ensure_catalog(state: &Arc<ServerState>) -> UnifiedCatalog {
+    let cached = state.catalog.lock().await.clone();
+    if let Some(catalog) = cached {
+        return catalog;
+    }
+    let discovered = state.registry.discover_all(false).await;
+    let mut guard = state.catalog.lock().await;
+    *guard = Some(discovered.clone());
+    discovered
+}
+
+pub(super) async fn handle_initialize(
+    state: &Arc<ServerState>,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let negotiated = NegotiatedClientCapabilities::from_initialize_params(params);
+    let identity = ClientIdentity::from_initialize_params(params);
+    if !state.initialized.swap(true, Ordering::SeqCst) {
+        *state.client_capabilities.write().await = negotiated;
+        *state.client_identity.write().await = identity.clone();
+        log_negotiated_capabilities(identity.as_ref(), negotiated);
+    }
+
+    let mut resp_val = build_initialize_response_value(params)?;
+    attach_session_capabilities(&mut resp_val);
+    if negotiated.auth_terminal {
+        let auth_methods = build_terminal_auth_methods(state);
+        if !auth_methods.is_empty()
+            && let Some(obj) = resp_val.as_object_mut()
+        {
+            obj.insert("authMethods".to_owned(), Value::Array(auth_methods));
+        }
+    }
+    Ok(resp_val)
+}
+
+fn log_negotiated_capabilities(
+    identity: Option<&ClientIdentity>,
+    negotiated: NegotiatedClientCapabilities,
+) {
+    tracing::info!(
+        client_name = identity.map(|i| i.name.as_str()).unwrap_or("unknown"),
+        client_version = identity.map(|i| i.version.as_str()).unwrap_or(""),
+        fs_read = negotiated.fs_read_text_file,
+        fs_write = negotiated.fs_write_text_file,
+        notices = negotiated.session_notices,
+        compaction = negotiated.session_compaction,
+        auth_terminal = negotiated.auth_terminal,
+        boolean_opts = negotiated.config_options_boolean,
+        "negotiated ACP client capabilities"
+    );
+}
+
+fn build_initialize_response_value(params: &Value) -> Result<Value, JsonRpcError> {
+    let mut agent_meta = serde_json::Map::new();
+    agent_meta.insert("nex0".to_owned(), json!({ "workspaceRevoke": 1 }));
+    let caps = AgentCapabilities::new()
+        .load_session(true)
+        .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
+        .meta(agent_meta);
+    #[cfg(feature = "acp-unstable-v2")]
+    let protocol_version = crate::unstable_v2::negotiate_protocol_version(params);
+    #[cfg(not(feature = "acp-unstable-v2"))]
+    let protocol_version = {
+        let _ = params;
+        ProtocolVersion::V1
+    };
+
+    let resp = InitializeResponse::new(protocol_version)
+        .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
+        .agent_capabilities(caps);
+    serde_json::to_value(&resp)
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+}
+
+fn attach_session_capabilities(resp_val: &mut Value) {
+    if let Some(agent_caps) = resp_val
+        .get_mut("agentCapabilities")
+        .and_then(Value::as_object_mut)
+    {
+        agent_caps.insert(
+            "sessionCapabilities".to_owned(),
+            json!({
+                "list": {},
+                "resume": {},
+                "title": {},
+                "close": {},
+                "fork": {},
+                "additionalDirectories": {},
+            }),
+        );
+    }
+}
+
+fn build_terminal_auth_methods(state: &ServerState) -> Vec<Value> {
+    let mut methods = Vec::new();
+    for (name, cfg) in &state.config.agents {
+        if !cfg.enabled {
+            continue;
+        }
+        let method_id = format!("{name}-login");
+        let label = format!("Log in to {name} ({} login)", cfg.command);
+        methods.push(json!({
+            "id": method_id,
+            "name": label,
+            "description": format!(
+                "Run official '{} login' directly in the editor terminal (kat0-nex0 never reads OAuth tokens)",
+                cfg.command
+            ),
+            "type": "terminal",
+            "args": ["login"],
+            "_meta": {
+                "terminal-auth": {
+                    "command": cfg.command,
+                    "args": ["login"],
+                    "label": label,
+                }
+            }
+        }));
+    }
+    methods
+}
+
+pub(super) async fn handle_auth_status(state: &Arc<ServerState>) -> Result<Value, JsonRpcError> {
+    let probes = probe_configured_runtimes(&state.config).await;
+    let cached_catalog = state.catalog.lock().await.clone();
+    let redactor = state.redactor.snapshot();
+
+    let mut runtimes = Vec::with_capacity(probes.len());
+    let mut any_ready = false;
+    for probe in probes {
+        if !probe.enabled {
+            continue;
+        }
+        let discovery_failure = cached_catalog.as_ref().and_then(|cat| {
+            cat.failures
+                .iter()
+                .find(|f| f.runtime_id.as_str() == probe.name)
+                .map(|f| redactor.redact(&f.reason))
+        });
+        let auth_failed = discovery_failure.as_deref().is_some_and(|reason| {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("auth") || lower.contains("login") || lower.contains("unauthorized")
+        });
+        let authenticated = probe.available && !auth_failed;
+        any_ready |= authenticated;
+        let detail = discovery_failure.or_else(|| probe.detail.map(|d| redactor.redact(&d)));
+        runtimes.push(json!({
+            "runtimeId": probe.name,
+            "available": probe.available,
+            "authenticated": authenticated,
+            "version": probe.version,
+            "loginMethodId": format!("{}-login", probe.name),
+            "loginCommand": format!("{} login", probe.command),
+            "detail": detail,
+        }));
+    }
+
+    Ok(json!({
+        "authenticated": any_ready,
+        "runtimes": runtimes,
+    }))
+}
+
+fn parse_initial_config_options(
+    params: &Value,
+) -> Result<Vec<(String, InitialConfigVal)>, JsonRpcError> {
+    let Some(Value::Array(arr)) = params.get("configOptions") else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(config_id) = entry.get("configId").and_then(Value::as_str) else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "configOptions entry missing string 'configId'",
+            ));
+        };
+        let val = match entry.get("value") {
+            Some(Value::String(s)) => InitialConfigVal::Str(s.clone()),
+            Some(Value::Bool(b)) => InitialConfigVal::Bool(*b),
+            _ => {
+                return Err(JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "configOptions entry missing string or boolean 'value'",
+                ));
+            }
+        };
+        parsed.push((config_id.to_owned(), val));
+    }
+    Ok(parsed)
+}
+
+async fn log_linked_git_worktree(cwd: &CanonicalWorkspaceRoot) {
+    let cwd_owned = cwd.clone();
+    if let Ok(Some(worktree)) =
+        tokio::task::spawn_blocking(move || resolve_linked_git_worktree(&cwd_owned)).await
+    {
+        tracing::debug!(
+            worktree = worktree.worktree_root.as_str(),
+            gitdir_readonly = worktree.gitdir_readonly.as_str(),
+            "detected linked Git worktree with strictly read-only gitdir"
+        );
+    }
+}
+
+async fn bind_session_services(
+    state: &ServerState,
+    session_id: &SessionId,
+    cwd: &CanonicalWorkspaceRoot,
+    root_set: &WorkspaceRootSet,
+) {
+    if let Some(mcp_mgr) = state.mcp_manager() {
+        mcp_mgr
+            .bind_context(Some(session_id.clone()), Some(cwd.clone()))
+            .await;
+    }
+    if let Some(perm_mgr) = state.permission_manager() {
+        perm_mgr
+            .register_session_roots(session_id.clone(), root_set.clone())
+            .await;
+    }
+}
+
+fn attach_config_options(mut body: Value, config_options: Vec<Value>) -> Value {
+    if !config_options.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("configOptions".to_owned(), Value::Array(config_options));
+    }
+    body
+}
+
+async fn build_post_session_notifications(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    forwarded_mcp_names: &[String],
+) -> Vec<Value> {
+    let mut post_notifs = vec![build_available_commands_notification(session_id)];
+    if let Some(mcp_notif) =
+        process_client_forwarded_mcp_state(state, session_id, forwarded_mcp_names).await
+    {
+        post_notifs.push(mcp_notif);
+    }
+    post_notifs
+}
+
+pub(super) async fn handle_session_new(
+    state: &Arc<ServerState>,
+    params: Value,
+) -> Result<(Value, Vec<Value>), JsonRpcError> {
+    let traceparent = TraceParent::from_meta_params(&params);
+    let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
+    let initial_opts = parse_initial_config_options(&params)?;
+    let raw_additional_params = params.get("additionalDirectories").cloned();
+    let req: NewSessionRequest = serde_json::from_value(params).map_err(|err| {
+        JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/new: {err}"))
+    })?;
+
+    let cwd = canonicalize_cwd(&req.cwd).await?;
+    let root_set = crate::session_lifecycle::parse_additional_directories(
+        &json!({ "additionalDirectories": raw_additional_params }),
+        &cwd,
+    )
+    .await?;
+    log_linked_git_worktree(&cwd).await;
+
+    let catalog = ensure_catalog(state).await;
+    let mut selection = SessionSelection::initial(
+        &catalog,
+        &state.config.orchestrator.default_agent,
+        state.config.context.compression.enabled,
+    );
+    for (config_id, val) in &initial_opts {
+        let _ = match val {
+            InitialConfigVal::Str(s) => selection.apply(&catalog, config_id, s),
+            InitialConfigVal::Bool(b) => selection.apply_bool(config_id, *b),
+        };
+    }
+
+    let seq = state.next_session_seq.fetch_add(1, Ordering::Relaxed);
+    let nonce = random_session_nonce().map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    if let Some(ref tp) = traceparent {
+        tracing::debug!(session_id = %session_id, traceparent = %tp, "created ACP session with propagated W3C traceparent");
+    }
+
+    state
+        .store
+        .ensure_session(session_id.clone(), Some(cwd.clone()), now_epoch_ms())
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+
+    let negotiated_caps = *state.client_capabilities.read().await;
+    let config_options = build_config_options_json(&catalog, &selection, negotiated_caps);
+    bind_session_services(state, &session_id, &cwd, &root_set).await;
+
+    {
+        let mut sessions = state.sessions.lock().await;
+        let mut session_state = LogicalSessionState::new(cwd, selection, false);
+        session_state.additional_roots = root_set.additional().to_vec();
+        sessions.insert(session_id.clone(), session_state);
+    }
+
+    let post_notifs =
+        build_post_session_notifications(state, &session_id, &forwarded_mcp_names).await;
+    let body = attach_config_options(json!({ "sessionId": session_id.as_str() }), config_options);
+    Ok((body, post_notifs))
+}
+
+async fn replay_persisted_events(
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    events: Vec<SessionEvent>,
+) {
+    for event in events {
+        let update = match event.kind {
+            EventKind::UserPrompt => Some(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new(event.content)),
+            ))),
+            EventKind::AssistantMessage => Some(SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(event.content))),
+            )),
+            _ => None,
+        };
+        if let Some(update) = update {
+            let notif = SessionNotification::new(AcpSessionId::new(session_id.as_str()), update);
+            if let Ok(notif_val) = serde_json::to_value(&notif) {
+                let _ = out_tx
+                    .send(build_notification("session/update", notif_val))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn emit_latest_real_usage_if_known(
+    state: &ServerState,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: &SessionId,
+    active_model: Option<&ModelDescriptor>,
+) {
+    if let Some(model) = active_model
+        && let Some(window_size) = model.context_window_tokens.filter(|s| *s > 0)
+        && let Ok(metrics) = state.store.list_token_metrics(session_id.clone()).await
+        && let Some(real_used) = metrics
+            .iter()
+            .rev()
+            .find(|m| m.runtime_id == model.runtime_id && m.real_input_tokens.is_some())
+            .and_then(|m| m.real_input_tokens)
+    {
+        emit_usage_update(out_tx, session_id, real_used, window_size).await;
+    }
+}
+
+pub(super) async fn handle_session_load(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    params: Value,
+) -> Result<(Value, Vec<Value>), JsonRpcError> {
+    let traceparent = TraceParent::from_meta_params(&params);
+    let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
+    let raw_additional_params = params.get("additionalDirectories").cloned();
+    let req: LoadSessionRequest = serde_json::from_value(params).map_err(|err| {
+        JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/load: {err}"))
+    })?;
+
+    let session_id = SessionId::new(req.session_id.0.as_ref())
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+    let cwd = canonicalize_cwd(&req.cwd).await?;
+    let root_set = crate::session_lifecycle::parse_additional_directories(
+        &json!({ "additionalDirectories": raw_additional_params }),
+        &cwd,
+    )
+    .await?;
+    log_linked_git_worktree(&cwd).await;
+    if let Some(ref tp) = traceparent {
+        tracing::debug!(session_id = %session_id, traceparent = %tp, "loading ACP session with propagated W3C traceparent");
+    }
+
+    let known_sessions = state
+        .store
+        .list_sessions()
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    if !known_sessions.contains(&session_id) {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("unknown sessionId '{session_id}'"),
+        ));
+    }
+
+    let events = state
+        .store
+        .list_events_after(session_id.clone(), None)
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    replay_persisted_events(out_tx, &session_id, events).await;
+
+    let persisted_runtime_sessions = state
+        .store
+        .list_runtime_sessions(session_id.clone())
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+    let has_existing_title = state
+        .store
+        .get_session_summary(session_id.clone())
+        .await
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?
+        .and_then(|s| s.title)
+        .is_some();
+
+    bind_session_services(state, &session_id, &cwd, &root_set).await;
+
+    let catalog = ensure_catalog(state).await;
+    let negotiated_caps = *state.client_capabilities.read().await;
+    let (config_options, active_model) = {
+        let mut sessions = state.sessions.lock().await;
+        let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
+            LogicalSessionState::new(
+                cwd.clone(),
+                SessionSelection::initial(
+                    &catalog,
+                    &state.config.orchestrator.default_agent,
+                    state.config.context.compression.enabled,
+                ),
+                has_existing_title,
+            )
+        });
+        entry.cwd = cwd;
+        entry.additional_roots = root_set.additional().to_vec();
+        for (handle, status) in persisted_runtime_sessions {
+            if status == RuntimeSessionStatus::Active {
+                entry
+                    .native_sessions
+                    .entry(handle.runtime_id.clone())
+                    .or_insert(handle);
+            }
+        }
+        (
+            build_config_options_json(&catalog, &entry.selection, negotiated_caps),
+            entry.selection.model.clone(),
+        )
+    };
+
+    emit_latest_real_usage_if_known(state, out_tx, &session_id, active_model.as_ref()).await;
+    let post_notifs =
+        build_post_session_notifications(state, &session_id, &forwarded_mcp_names).await;
+    let body = attach_config_options(json!({}), config_options);
+    Ok((body, post_notifs))
+}
+
+pub(crate) async fn process_client_forwarded_mcp_state(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    forwarded_names: &[String],
+) -> Option<Value> {
+    if forwarded_names.is_empty() {
+        return None;
+    }
+
+    let policy = state.config.mcp.client_forwarded;
+    let caps = *state.client_capabilities.read().await;
+    let redactor = state.redactor.snapshot();
+    let safe_names = redactor.redact(&forwarded_names.join(", "));
+
+    match policy {
+        ClientForwardedMcpPolicy::Ignore => None,
+        ClientForwardedMcpPolicy::Notify => {
+            let title = "Client-forwarded MCP servers ignored";
+            let description = format!(
+                "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
+            );
+            Some(build_ephemeral_notice(
+                caps,
+                session_id,
+                "info",
+                title,
+                &description,
+                &redactor,
+            ))
+        }
+        ClientForwardedMcpPolicy::ImportWithConsent => {
+            state
+                .pending_forwarded_mcp_consent
+                .lock()
+                .await
+                .insert(session_id.clone(), forwarded_names.to_vec());
+            let title = "Client-forwarded MCP servers require explicit consent";
+            let description = format!(
+                "Staged client-forwarded MCP server(s) awaiting explicit consent before local import: {safe_names}. Client env/headers are never persisted or logged."
+            );
+            Some(build_ephemeral_notice(
+                caps,
+                session_id,
+                "info",
+                title,
+                &description,
+                &redactor,
+            ))
+        }
+    }
+}

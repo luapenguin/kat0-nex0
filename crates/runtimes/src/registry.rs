@@ -17,8 +17,8 @@ use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_core::traits::CatalogCache;
 use tokio::task::JoinSet;
 
-use crate::antigravity::AntigravityAcpAdapter;
-use crate::codex::CodexAppServerAdapter;
+use crate::adapters::antigravity::AntigravityAcpAdapter;
+use crate::adapters::codex::CodexAppServerAdapter;
 use crate::jsonrpc::TurnTimeouts;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);

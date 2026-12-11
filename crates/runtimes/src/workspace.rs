@@ -170,6 +170,7 @@ async fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         stdout: Stdio::piped(),
         stderr: Stdio::null(),
     })
+    .await
     .ok()?;
 
     let output = proc_handle

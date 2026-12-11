@@ -81,7 +81,7 @@ impl ManagedProcess {
     /// Spawns `program` with separated `args` (never via a shell) inside its
     /// own Unix process group using `AllowlistOnly` env policy (test helper).
     #[cfg(test)]
-    pub(crate) fn spawn(
+    pub(crate) async fn spawn(
         program: &str,
         args: &[String],
         stdin: Stdio,
@@ -98,10 +98,13 @@ impl ManagedProcess {
             stdout,
             stderr,
         })
+        .await
     }
 
     /// Spawns a child process according to `spec` inside its own Unix process group.
-    pub(crate) fn spawn_with_policy(spec: ProcessSpawnSpec<'_>) -> Result<Self, std::io::Error> {
+    pub(crate) async fn spawn_with_policy(
+        spec: ProcessSpawnSpec<'_>,
+    ) -> Result<Self, std::io::Error> {
         let mut cmd = Command::new(spec.program);
         cmd.args(spec.args)
             .stdin(spec.stdin)
@@ -151,7 +154,7 @@ impl ManagedProcess {
                         if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
                     {
                         attempts += 1;
-                        std::thread::sleep(Duration::from_millis(5 * u64::from(attempts)));
+                        tokio::time::sleep(Duration::from_millis(5 * u64::from(attempts))).await;
                     }
                     Err(err) => return Err(err),
                 }

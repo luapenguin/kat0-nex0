@@ -15,10 +15,10 @@
 //! - Parent `session/cancel` and `session/close` cascade safely to all active
 //!   child sessions, releasing semaphore permits cleanly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::jsonrpc::{ERR_INVALID_PARAMS, JsonRpcError, build_notification};
@@ -27,7 +27,7 @@ use kat0_nex0_core::session::SessionId;
 use kat0_nex0_core::time::now_epoch_ms;
 use kat0_nex0_runtimes::UnifiedCatalog;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::commands::build_available_commands_notification;
 use crate::config_options::{SessionSelection, build_config_options_json};
@@ -35,14 +35,19 @@ use crate::errors::core_to_rpc;
 use crate::server::{LogicalSessionState, ServerState, canonicalize_cwd, random_session_nonce};
 use crate::session_lifecycle::parse_additional_directories;
 
+#[derive(Debug, Default)]
+struct SubagentRegistry {
+    active_permits: HashMap<SessionId, OwnedSemaphorePermit>,
+    children_by_parent: HashMap<SessionId, Vec<SessionId>>,
+    parent_by_child: HashMap<SessionId, SessionId>,
+}
+
 /// Bounded concurrency & parent-child ownership tracker for active subagents.
 #[derive(Debug)]
 pub(crate) struct SubagentManager {
     max_parallel_agents: usize,
     semaphore: Arc<Semaphore>,
-    active_permits: Mutex<HashMap<SessionId, OwnedSemaphorePermit>>,
-    children_by_parent: Mutex<HashMap<SessionId, Vec<SessionId>>>,
-    parent_by_child: Mutex<HashMap<SessionId, SessionId>>,
+    registry: StdMutex<SubagentRegistry>,
 }
 
 impl SubagentManager {
@@ -53,9 +58,7 @@ impl SubagentManager {
         Self {
             max_parallel_agents,
             semaphore: Arc::new(Semaphore::new(cap)),
-            active_permits: Mutex::new(HashMap::new()),
-            children_by_parent: Mutex::new(HashMap::new()),
-            parent_by_child: Mutex::new(HashMap::new()),
+            registry: StdMutex::new(SubagentRegistry::default()),
         }
     }
 
@@ -68,7 +71,7 @@ impl SubagentManager {
 
     /// Acquires a bounded concurrency permit for `child_id` under `parent_id`,
     /// failing fast if `max_parallel_agents` slots are already occupied.
-    pub(crate) async fn try_acquire_slot(
+    pub(crate) fn try_acquire_slot(
         &self,
         child_id: SessionId,
         parent_id: SessionId,
@@ -82,44 +85,37 @@ impl SubagentManager {
                 ),
             )
         })?;
-        self.active_permits
-            .lock()
-            .await
-            .insert(child_id.clone(), permit);
-        self.children_by_parent
-            .lock()
-            .await
+        let mut reg = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        reg.active_permits.insert(child_id.clone(), permit);
+        reg.children_by_parent
             .entry(parent_id.clone())
             .or_default()
             .push(child_id.clone());
-        self.parent_by_child
-            .lock()
-            .await
-            .insert(child_id, parent_id);
+        reg.parent_by_child.insert(child_id, parent_id);
         Ok(())
     }
 
     /// Releases the semaphore permit and parent linkage for a closed child session.
-    pub(crate) async fn release_slot(&self, child_id: &SessionId) {
-        self.active_permits.lock().await.remove(child_id);
-        if let Some(parent_id) = self.parent_by_child.lock().await.remove(child_id) {
-            let mut by_parent = self.children_by_parent.lock().await;
-            if let Some(list) = by_parent.get_mut(&parent_id) {
-                list.retain(|cid| cid != child_id);
-                if list.is_empty() {
-                    by_parent.remove(&parent_id);
-                }
+    pub(crate) fn release_slot(&self, child_id: &SessionId) {
+        let mut reg = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        reg.active_permits.remove(child_id);
+        if let Some(parent_id) = reg.parent_by_child.remove(child_id)
+            && let Some(list) = reg.children_by_parent.get_mut(&parent_id)
+        {
+            list.retain(|cid| cid != child_id);
+            if list.is_empty() {
+                reg.children_by_parent.remove(&parent_id);
             }
         }
     }
 
     /// Returns a snapshot of all active child sessions (including nested
     /// descendants in breadth-first order) owned by `parent_id`.
-    pub(crate) async fn descendants_of(&self, parent_id: &SessionId) -> Vec<SessionId> {
-        let by_parent = self.children_by_parent.lock().await;
-        let mut queue = std::collections::VecDeque::new();
+    pub(crate) fn descendants_of(&self, parent_id: &SessionId) -> Vec<SessionId> {
+        let reg = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = VecDeque::new();
         let mut out = Vec::new();
-        if let Some(direct) = by_parent.get(parent_id) {
+        if let Some(direct) = reg.children_by_parent.get(parent_id) {
             for cid in direct {
                 queue.push_back(cid.clone());
             }
@@ -128,7 +124,7 @@ impl SubagentManager {
             if out.contains(&cid) {
                 continue;
             }
-            if let Some(nested) = by_parent.get(&cid) {
+            if let Some(nested) = reg.children_by_parent.get(&cid) {
                 for ncid in nested {
                     queue.push_back(ncid.clone());
                 }
@@ -254,7 +250,7 @@ pub(crate) async fn handle_subagent_spawn(
 
     let child_primary = match params.get("cwd") {
         None | Some(Value::Null) => parent_roots.primary().clone(),
-        Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd))?,
+        Some(Value::String(raw_cwd)) => canonicalize_cwd(Path::new(raw_cwd)).await?,
         Some(_) => {
             return Err(JsonRpcError::new(
                 ERR_INVALID_PARAMS,
@@ -264,7 +260,7 @@ pub(crate) async fn handle_subagent_spawn(
     };
 
     let child_roots = if params.get("additionalDirectories").is_some() {
-        parse_additional_directories(&params, &child_primary)?
+        parse_additional_directories(&params, &child_primary).await?
     } else if child_primary == *parent_roots.primary() {
         parent_roots.clone()
     } else {
@@ -296,8 +292,7 @@ pub(crate) async fn handle_subagent_spawn(
     // Acquire bounded semaphore slot BEFORE mutating SQLite or memory.
     state
         .subagents
-        .try_acquire_slot(child_id.clone(), parent_id.clone())
-        .await?;
+        .try_acquire_slot(child_id.clone(), parent_id.clone())?;
 
     let created_ms = now_epoch_ms();
     if let Err(err) = state
@@ -309,7 +304,7 @@ pub(crate) async fn handle_subagent_spawn(
         )
         .await
     {
-        state.subagents.release_slot(&child_id).await;
+        state.subagents.release_slot(&child_id);
         return Err(core_to_rpc(&err, &state.redactor));
     }
     if let Err(err) = state
@@ -317,11 +312,11 @@ pub(crate) async fn handle_subagent_spawn(
         .set_session_parent(child_id.clone(), parent_id.clone())
         .await
     {
-        state.subagents.release_slot(&child_id).await;
+        state.subagents.release_slot(&child_id);
         return Err(core_to_rpc(&err, &state.redactor));
     }
 
-    if let Some(perm_mgr) = state.permission_manager.read().await.clone() {
+    if let Some(perm_mgr) = state.permission_manager() {
         perm_mgr
             .register_session_roots(child_id.clone(), child_roots.clone())
             .await;

@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Turn orchestration pipeline for ACP `session/prompt`:
+//! reservation → drift snapshot → handoff → prompt persistence → native execution
+//! (with conservative single reconstruction) → outcome & metrics persistence.
+
+mod handoff;
+mod native;
+mod persist;
+mod reserve;
+mod sink;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use agent_client_protocol::v1::schema::{PromptRequest, PromptResponse, StopReason};
+use kat0_nex0_core::capabilities::TraceParent;
+use kat0_nex0_core::jsonrpc::{
+    ERR_INTERNAL, ERR_INVALID_PARAMS, JsonRpcError, build_response_err, build_response_ok,
+};
+use kat0_nex0_core::runtime::{PromptImage, PromptResource};
+use kat0_nex0_core::session::{SessionId, TurnId, TurnState};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::commands::{execute_local_command, parse_local_command};
+use crate::errors::core_to_rpc;
+use crate::mcp_bridge::ActiveTurnAttribution;
+use crate::session_lifecycle::maybe_auto_title_session;
+use crate::updates::emit_state_update;
+
+use super::prompt_content::extract_prompt_content;
+use super::state::{ActiveTurnAttributionGuard, ServerState};
+
+use self::handoff::{HandoffBuildRequest, build_handoff_if_needed, persist_handoff_event};
+use self::native::{
+    PrepareNativeSessionRequest, TurnExecutionRequest, emit_model_banner_if_changed,
+    ensure_or_reconstruct_native_session, run_turn_with_single_reconstruction, set_active_turn,
+};
+use self::persist::{
+    TurnOutcomePersistence, capture_and_record_workspace_drift, emit_turn_usage_update,
+    persist_turn_outcomes, persist_user_prompt_with_attachments, record_turn_token_metrics,
+};
+use self::reserve::{PromptPayload, ReservedTurnPlan, release_turn_slot, reserve_turn_slot};
+
+pub(super) async fn handle_session_prompt(
+    state: Arc<ServerState>,
+    out_tx: mpsc::Sender<Value>,
+    id: Value,
+    params: Value,
+) {
+    let result = execute_session_prompt(&state, &out_tx, params).await;
+    let frame = match result {
+        Ok(val) => build_response_ok(id, val),
+        Err(err) => build_response_err(id, &err),
+    };
+    let _ = out_tx.send(frame).await;
+}
+
+async fn execute_session_prompt(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    params: Value,
+) -> Result<Value, JsonRpcError> {
+    let traceparent = TraceParent::from_meta_params(&params);
+    let req: PromptRequest = serde_json::from_value(params).map_err(|err| {
+        JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/prompt: {err}"))
+    })?;
+
+    let session_id = SessionId::new(req.session_id.0.as_ref())
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+
+    let session_cwd = {
+        let sessions = state.sessions.lock().await;
+        let Some(session) = sessions.get(&session_id) else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                format!("unknown sessionId '{session_id}'"),
+            ));
+        };
+        session.cwd.clone()
+    };
+
+    let prompt_redactor = state.redactor.snapshot();
+    let (prompt_text, prompt_images, prompt_resources) =
+        extract_prompt_content(&req.prompt, &session_cwd, &prompt_redactor).await?;
+    if prompt_text.trim().is_empty() && prompt_images.is_empty() && prompt_resources.is_empty() {
+        return Err(JsonRpcError::new(
+            ERR_INVALID_PARAMS,
+            "prompt must contain at least one non-empty text, image, or embedded resource block",
+        ));
+    }
+    let total_prompt_bytes = prompt_images
+        .iter()
+        .fold(prompt_text.len(), |acc, img| {
+            acc.saturating_add(img.base64_len())
+        })
+        .saturating_add(
+            prompt_resources
+                .iter()
+                .fold(0usize, |acc, res| acc.saturating_add(res.byte_len())),
+        );
+    state
+        .config
+        .limits
+        .check_message_bytes(total_prompt_bytes)
+        .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+
+    // Intercept local `/nex0-*` slash commands in 0 LLM tokens without touching
+    // `session_events`, checkpoints, or external runtime adapters.
+    if prompt_images.is_empty()
+        && prompt_resources.is_empty()
+        && let Some(local_cmd) = parse_local_command(&prompt_text)
+    {
+        return execute_local_command(state, out_tx, &session_id, local_cmd).await;
+    }
+
+    let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
+    let turn_id = TurnId::new(format!("turn-{turn_seq}"))
+        .map_err(|err| core_to_rpc(&err, &state.redactor))?;
+
+    let reserved = reserve_turn_slot(state, &session_id, &turn_id).await?;
+    let negotiated_caps = *state.client_capabilities.read().await;
+    emit_state_update(negotiated_caps, out_tx, &session_id, "running").await;
+
+    let result = execute_reserved_prompt(
+        state,
+        out_tx,
+        session_id.clone(),
+        turn_id,
+        reserved,
+        PromptPayload {
+            text: prompt_text,
+            images: prompt_images,
+            resources: prompt_resources,
+            traceparent,
+        },
+    )
+    .await;
+
+    release_turn_slot(state, &session_id).await;
+    emit_state_update(negotiated_caps, out_tx, &session_id, "idle").await;
+    result
+}
+
+async fn execute_reserved_prompt(
+    state: &Arc<ServerState>,
+    out_tx: &mpsc::Sender<Value>,
+    session_id: SessionId,
+    turn_id: TurnId,
+    plan: ReservedTurnPlan,
+    payload: PromptPayload,
+) -> Result<Value, JsonRpcError> {
+    let Some(adapter) = state.registry.adapter(&plan.model.runtime_id) else {
+        return Err(JsonRpcError::new(
+            ERR_INTERNAL,
+            format!(
+                "runtime adapter '{}' is not registered",
+                plan.model.runtime_id
+            ),
+        ));
+    };
+
+    if let Some(ref tp) = payload.traceparent {
+        tracing::debug!(
+            session_id = %session_id,
+            turn_id = turn_id.as_str(),
+            runtime = %plan.model.runtime_id,
+            traceparent = %tp,
+            "starting ACP turn with propagated W3C traceparent"
+        );
+    }
+
+    // 1. Capture workspace drift snapshot at turn boundary and record WorkspaceDiff on change.
+    let active_workspace = capture_and_record_workspace_drift(
+        state,
+        &session_id,
+        &turn_id,
+        &plan.model.runtime_id,
+        Some(&plan.model.model_id),
+        &plan.cwd,
+    )
+    .await?;
+
+    // 2. Build incremental handoff from confirmed checkpoint BEFORE appending current prompt.
+    let mut active_handoff = build_handoff_if_needed(
+        state,
+        out_tx,
+        HandoffBuildRequest {
+            session_id: &session_id,
+            runtime_id: &plan.model.runtime_id,
+            prompt_text: &payload.text,
+            active_workspace: active_workspace.as_ref(),
+            force_reconstruct: plan.force_fresh_handoff,
+            ignore_checkpoint: plan.existing_native.is_none() || plan.force_fresh_handoff,
+            compression_enabled: plan.compression_enabled,
+            exclude_event_id: None,
+        },
+    )
+    .await?;
+    if let Some((pkg, _)) = &active_handoff {
+        persist_handoff_event(
+            state,
+            &session_id,
+            &turn_id,
+            &plan.model.runtime_id,
+            &plan.model.model_id,
+            pkg,
+        )
+        .await?;
+    }
+
+    // 3. Persist attached images/resources and redacted UserPrompt event.
+    let user_prompt_event =
+        persist_user_prompt_with_attachments(state, &session_id, &turn_id, &plan.model, &payload)
+            .await?;
+    maybe_auto_title_session(state, out_tx, &session_id, &payload.text).await;
+    let stream_message_id = format!("msg-ev-{}", user_prompt_event.event_id.0);
+
+    #[cfg(feature = "acp-unstable-v2")]
+    {
+        let caps = *state.client_capabilities.read().await;
+        if let Some(cursor_id) = crate::unstable_v2::emit_fork_cursor_update(
+            caps,
+            out_tx,
+            &session_id,
+            user_prompt_event.event_id,
+            &stream_message_id,
+        )
+        .await
+        {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(&session_id) {
+                session
+                    .fork_cursors
+                    .insert(cursor_id, user_prompt_event.event_id);
+            }
+        }
+    }
+
+    if let Some(mcp_mgr) = state.mcp_manager() {
+        mcp_mgr
+            .bind_context(Some(session_id.clone()), Some(plan.cwd.clone()))
+            .await;
+    }
+    let _attribution_guard = ActiveTurnAttributionGuard::enter(
+        Arc::clone(&state.active_turn_attribution),
+        ActiveTurnAttribution {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            runtime_id: plan.model.runtime_id.clone(),
+            model_id: Some(plan.model.model_id.clone()),
+        },
+    );
+
+    // 4. Obtain or start the native runtime session and confirm active model/reasoning/mode.
+    let prepared = ensure_or_reconstruct_native_session(
+        PrepareNativeSessionRequest {
+            state,
+            out_tx,
+            adapter: adapter.as_ref(),
+            session_id: &session_id,
+            turn_id: &turn_id,
+            plan: &plan,
+            prompt_text: &payload.text,
+            active_workspace: active_workspace.as_ref(),
+            user_prompt_event_id: user_prompt_event.event_id,
+        },
+        &mut active_handoff,
+    )
+    .await?;
+
+    if set_active_turn(
+        state,
+        &session_id,
+        &plan.model.runtime_id,
+        &prepared.native_session,
+    )
+    .await
+    {
+        let _ = adapter.cancel_turn(&prepared.native_session).await;
+        return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
+    }
+
+    let turn_redactor = state.redactor.snapshot();
+    emit_model_banner_if_changed(
+        state,
+        out_tx,
+        &session_id,
+        &plan.model,
+        &prepared,
+        active_handoff.as_ref().map(|(pkg, _)| pkg.reconstructed),
+        &turn_redactor,
+    )
+    .await;
+
+    // 5. Execute turn with conservative single reconstruction on NativeSessionLost.
+    let prompt_images: Arc<[PromptImage]> = Arc::from(payload.images);
+    let prompt_resources: Arc<[PromptResource]> = Arc::from(payload.resources);
+    let exec_result = run_turn_with_single_reconstruction(
+        TurnExecutionRequest {
+            state,
+            out_tx,
+            adapter: adapter.as_ref(),
+            session_id: &session_id,
+            turn_id: &turn_id,
+            cwd: &plan.cwd,
+            model: &plan.model,
+            reasoning: plan.reasoning,
+            effective_mode: prepared.effective_mode,
+            compression_enabled: plan.compression_enabled,
+            active_workspace: active_workspace.as_ref(),
+            user_prompt_event_id: user_prompt_event.event_id,
+            stream_message_id,
+            prompt_text: payload.text,
+            prompt_images,
+            prompt_resources,
+            traceparent: payload.traceparent,
+            turn_redactor: &turn_redactor,
+            native_session: prepared.native_session,
+        },
+        &mut active_handoff,
+    )
+    .await?;
+
+    let Some((outcome, activity)) = exec_result else {
+        return serde_json::to_value(PromptResponse::new(StopReason::Cancelled))
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")));
+    };
+
+    drop(_attribution_guard);
+
+    let effective_model_id = outcome
+        .confirmed_model_id
+        .clone()
+        .unwrap_or_else(|| plan.model.model_id.clone());
+
+    // 6–9. Persist reply/tool/task outcomes, advance checkpoints conservatively,
+    //      record disaggregated token telemetry, and emit real usage updates.
+    persist_turn_outcomes(TurnOutcomePersistence {
+        state,
+        session_id: &session_id,
+        turn_id: &turn_id,
+        runtime_id: &plan.model.runtime_id,
+        effective_model_id: &effective_model_id,
+        user_prompt_event: &user_prompt_event,
+        outcome: &outcome,
+        activity: &activity,
+        turn_redactor: &turn_redactor,
+    })
+    .await?;
+
+    record_turn_token_metrics(
+        state,
+        &session_id,
+        turn_id,
+        &plan.model.runtime_id,
+        effective_model_id,
+        active_handoff,
+        &outcome,
+    )
+    .await;
+
+    emit_turn_usage_update(out_tx, &session_id, &plan.model, outcome.real_input_tokens).await;
+
+    let stop_reason = match outcome.state {
+        TurnState::Completed => StopReason::EndTurn,
+        TurnState::Cancelled => StopReason::Cancelled,
+        TurnState::Failed | TurnState::Uncertain | TurnState::Running => StopReason::Refusal,
+    };
+
+    serde_json::to_value(PromptResponse::new(stop_reason))
+        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use kat0_nex0_core::config::Nex0Config;
+    use kat0_nex0_core::error::CoreError;
+    use kat0_nex0_core::redaction::{SharedRedactor, WireTracer};
+    use kat0_nex0_core::session::{Criticality, EventKind, RuntimeId, TokenBudget};
+    use kat0_nex0_core::traits::{NewSessionEvent, PromptCompressor};
+    use kat0_nex0_runtimes::AgentRegistry;
+    use kat0_nex0_store::AsyncSqliteStore;
+
+    use crate::AcpServer;
+
+    use super::*;
+
+    struct CountingCompressor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PromptCompressor for CountingCompressor {
+        fn compress(&self, text: &str, _budget: TokenBudget) -> Result<String, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("[injected] {text}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_server_uses_injected_prompt_compressor_in_handoffs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let registry = AgentRegistry::with_adapters(Vec::new(), 300, Some(Arc::new(store.clone())));
+        let redactor = SharedRedactor::default();
+        let tracer = WireTracer::new(false, 2048, redactor.clone())?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = AcpServer::new(
+            Nex0Config::default(),
+            store.clone(),
+            registry,
+            redactor,
+            tracer,
+        )
+        .with_compressor(Arc::new(CountingCompressor {
+            calls: Arc::clone(&calls),
+        }));
+
+        let sid = SessionId::new("sess-injected-comp")?;
+        let rt = RuntimeId::new("codex")?;
+        store.ensure_session(sid.clone(), None, 1_000).await?;
+        store
+            .append_event(NewSessionEvent {
+                session_id: sid.clone(),
+                turn_id: TurnId::new("t-1")?,
+                runtime_id: rt.clone(),
+                model_id: None,
+                kind: EventKind::AssistantMessage,
+                criticality: Criticality::Compressible,
+                content: "Verbose narrative context ".repeat(40),
+                created_at_ms: 1_001,
+            })
+            .await?;
+
+        let (out_tx, _out_rx) = mpsc::channel::<Value>(16);
+        let built = build_handoff_if_needed(
+            &server.state,
+            &out_tx,
+            HandoffBuildRequest {
+                session_id: &sid,
+                runtime_id: &rt,
+                prompt_text: "continue",
+                active_workspace: None,
+                force_reconstruct: true,
+                ignore_checkpoint: true,
+                compression_enabled: true,
+                exclude_event_id: None,
+            },
+        )
+        .await
+        .map_err(|e| e.message)?
+        .ok_or("expected handoff package")?;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(built.0.rendered.contains("[injected]"));
+        Ok(())
+    }
+}

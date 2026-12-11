@@ -7,7 +7,16 @@
 //! plus child `stderr`) correlated by `session_id` and `traceparent` into:
 //! - a strictly bounded in-memory ring buffer (`MAX_RING_BUFFER_ENTRIES`), and
 //! - bounded rotating JSONL files in `~/.local/share/kat0-nex0/traces/` created
-//!   with restrictive owner-only Unix permissions (`0700` dir / `0600` file).
+//!   with restrictive owner-only Unix permissions (`0700` dir / `0600` file) and
+//!   written asynchronously by a dedicated background writer thread so Tokio
+//!   worker threads never perform blocking disk I/O.
+//!
+//! Multi-instance safety:
+//! - Each [`TwoHopDebugLog`] instance writes to its own per-process/per-instance
+//!   rotated file series (`trace-<pid>-<instance>-0.jsonl`..`trace-<pid>-<instance>-4.jsonl`),
+//!   eliminating concurrent `rename` races across parallel `kat0-nex0` instances.
+//! - [`read_session_trace_records`] reads all `trace-*.jsonl` files in the traces
+//!   directory with bounded line length and record caps.
 //!
 //! Security guarantees (see ADR-0008):
 //! - Applies inbound MCP credential scrubbing and longest-first `SecretRedactor`
@@ -15,11 +24,13 @@
 //! - Strips raw base64 / image / binary / oversized (`> 4 KiB`) payloads,
 //!   recording only `{ "omitted_payload": true, "blake3": "<hex>", "bytes": N }`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
@@ -28,11 +39,12 @@ use kat0_nex0_core::session::ContentHash;
 use kat0_nex0_core::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 
 /// Maximum number of entries retained in the in-memory ring buffer.
 const MAX_RING_BUFFER_ENTRIES: usize = 512;
 
-/// Maximum number of rotated JSONL trace files kept on disk.
+/// Maximum number of rotated JSONL trace files kept on disk per instance.
 const MAX_TRACE_FILES: usize = 5;
 
 /// Default maximum byte size per rotated trace file (`2 MiB`).
@@ -40,6 +52,18 @@ const DEFAULT_MAX_TRACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum string payload byte length retained inline in debug traces (`4 KiB`).
 const MAX_INLINE_FIELD_BYTES: usize = 4096;
+
+/// Bounded queue depth between synchronous [`WireTraceSink::record_frame`] callers
+/// and the dedicated background file writer thread.
+const DEBUG_LOG_QUEUE_CAPACITY: usize = 1024;
+
+/// Maximum byte length of a single JSONL line accepted by [`read_session_trace_records`].
+const MAX_TRACE_READ_LINE_BYTES: usize = 128 * 1024;
+
+/// Maximum total parsed records retained in memory by [`read_session_trace_records`].
+const MAX_TRACE_READ_RECORDS: usize = 50_000;
+
+static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Single correlated two-hop traffic record stored in the ring buffer and
 /// rotating JSONL files.
@@ -64,34 +88,107 @@ pub struct DebugTraceRecord {
     pub payload: Value,
 }
 
-struct DebugLogInner {
-    ring: VecDeque<DebugTraceRecord>,
+enum DebugWriteCommand {
+    WriteLine(String),
+    Flush(oneshot::Sender<()>),
+}
+
+struct BackgroundTraceWriter {
+    traces_dir: PathBuf,
+    file_prefix: String,
+    max_file_bytes: u64,
+    active_file: File,
     active_file_bytes: u64,
 }
 
-/// Bounded in-memory + rotating on-disk two-hop traffic inspector implementing
-/// [`WireTraceSink`].
+impl BackgroundTraceWriter {
+    fn active_path(&self) -> PathBuf {
+        self.traces_dir
+            .join(format!("{}-0.jsonl", self.file_prefix))
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        if self.active_file_bytes.saturating_add(line_bytes) > self.max_file_bytes
+            && self.rotate_files().is_ok()
+        {
+            self.active_file_bytes = 0;
+        }
+        if self.active_file.write_all(line.as_bytes()).is_ok() {
+            let _ = self.active_file.flush();
+            self.active_file_bytes = self.active_file_bytes.saturating_add(line_bytes);
+        }
+    }
+
+    fn rotate_files(&mut self) -> Result<(), CoreError> {
+        // Shift `<prefix>-(N-2).jsonl` -> `<prefix>-(N-1).jsonl` ... `<prefix>-0.jsonl` -> `<prefix>-1.jsonl`.
+        let _ = self.active_file.flush();
+        for idx in (0..MAX_TRACE_FILES.saturating_sub(1)).rev() {
+            let src = self
+                .traces_dir
+                .join(format!("{}-{idx}.jsonl", self.file_prefix));
+            let dst = self
+                .traces_dir
+                .join(format!("{}-{}.jsonl", self.file_prefix, idx + 1));
+            if src.exists() {
+                fs::rename(&src, &dst).map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed to rotate debug trace file '{}': {err}",
+                        src.display()
+                    ))
+                })?;
+            }
+        }
+        self.active_file = open_restrictive_truncate(&self.active_path())?;
+        Ok(())
+    }
+
+    fn run(mut self, mut rx: mpsc::Receiver<DebugWriteCommand>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                DebugWriteCommand::WriteLine(line) => self.write_line(&line),
+                DebugWriteCommand::Flush(reply) => {
+                    let _ = self.active_file.flush();
+                    let _ = reply.send(());
+                }
+            }
+        }
+        let _ = self.active_file.flush();
+    }
+}
+
+/// Bounded in-memory + asynchronously rotating on-disk two-hop traffic inspector
+/// implementing [`WireTraceSink`].
 pub struct TwoHopDebugLog {
     traces_dir: PathBuf,
+    file_prefix: String,
     max_file_bytes: u64,
     max_ring_entries: usize,
     redactor: SharedRedactor,
-    inner: Mutex<DebugLogInner>,
+    ring: Mutex<VecDeque<DebugTraceRecord>>,
+    dropped_frames: AtomicU64,
+    writer_tx: Mutex<Option<mpsc::Sender<DebugWriteCommand>>>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for TwoHopDebugLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TwoHopDebugLog")
             .field("traces_dir", &self.traces_dir)
+            .field("file_prefix", &self.file_prefix)
             .field("max_file_bytes", &self.max_file_bytes)
             .field("max_ring_entries", &self.max_ring_entries)
+            .field(
+                "dropped_frames",
+                &self.dropped_frames.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
 
 impl TwoHopDebugLog {
     /// Opens or creates the restrictive `0700` traces directory and initializes
-    /// a bounded rotating `0600` JSONL inspector.
+    /// a bounded asynchronously rotating `0600` JSONL inspector.
     pub fn open(
         traces_dir: PathBuf,
         redactor: impl Into<SharedRedactor>,
@@ -118,18 +215,39 @@ impl TwoHopDebugLog {
             ));
         }
         ensure_restrictive_dir(&traces_dir)?;
-        let active_path = traces_dir.join("trace-0.jsonl");
-        let file = open_restrictive_append(&active_path)?;
-        let active_file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let instance_seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_prefix = format!("trace-{}-{instance_seq}", std::process::id());
+        let active_path = traces_dir.join(format!("{file_prefix}-0.jsonl"));
+        let active_file = open_restrictive_append(&active_path)?;
+        let active_file_bytes = active_file.metadata().map(|m| m.len()).unwrap_or(0);
+
+        let (tx, rx) = mpsc::channel(DEBUG_LOG_QUEUE_CAPACITY);
+        let writer = BackgroundTraceWriter {
+            traces_dir: traces_dir.clone(),
+            file_prefix: file_prefix.clone(),
+            max_file_bytes,
+            active_file,
+            active_file_bytes,
+        };
+        let handle = std::thread::Builder::new()
+            .name("nex0-debug-log-writer".to_owned())
+            .spawn(move || writer.run(rx))
+            .map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed to spawn debug log background writer thread: {err}"
+                ))
+            })?;
+
         Ok(Self {
             traces_dir,
+            file_prefix,
             max_file_bytes,
             max_ring_entries,
             redactor: redactor.into(),
-            inner: Mutex::new(DebugLogInner {
-                ring: VecDeque::with_capacity(max_ring_entries.min(512)),
-                active_file_bytes,
-            }),
+            ring: Mutex::new(VecDeque::with_capacity(max_ring_entries.min(512))),
+            dropped_frames: AtomicU64::new(0),
+            writer_tx: Mutex::new(Some(tx)),
+            writer_handle: Mutex::new(Some(handle)),
         })
     }
 
@@ -139,30 +257,53 @@ impl TwoHopDebugLog {
         &self.traces_dir
     }
 
+    /// Returns the number of frames dropped due to bounded queue backpressure.
+    #[must_use]
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
     /// Returns a snapshot of the bounded in-memory ring buffer.
     #[must_use]
     pub fn ring_snapshot(&self) -> Vec<DebugTraceRecord> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.ring.iter().cloned().collect()
+        let guard = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.iter().cloned().collect()
     }
 
-    fn rotate_files_locked(&self) -> Result<(), CoreError> {
-        // Shift trace-(N-2).jsonl -> trace-(N-1).jsonl ... trace-0.jsonl -> trace-1.jsonl.
-        for idx in (0..MAX_TRACE_FILES.saturating_sub(1)).rev() {
-            let src = self.traces_dir.join(format!("trace-{idx}.jsonl"));
-            let dst = self.traces_dir.join(format!("trace-{}.jsonl", idx + 1));
-            if src.exists() {
-                fs::rename(&src, &dst).map_err(|err| {
-                    CoreError::Storage(format!(
-                        "failed to rotate debug trace file '{}': {err}",
-                        src.display()
-                    ))
-                })?;
+    /// Waits asynchronously until all frames currently enqueued have been
+    /// written and flushed to disk by the background writer thread.
+    pub async fn flush(&self) {
+        let tx = {
+            let guard = self
+                .writer_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if let Some(sender) = tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if sender
+                .send(DebugWriteCommand::Flush(reply_tx))
+                .await
+                .is_ok()
+            {
+                let _ = reply_rx.await;
             }
         }
-        let fresh = self.traces_dir.join("trace-0.jsonl");
-        let _ = open_restrictive_truncate(&fresh)?;
-        Ok(())
+    }
+}
+
+impl Drop for TwoHopDebugLog {
+    fn drop(&mut self) {
+        // Drop sender first so the background thread drains all queued lines and exits.
+        if let Ok(mut tx_slot) = self.writer_tx.lock() {
+            *tx_slot = None;
+        }
+        if let Ok(mut handle_slot) = self.writer_handle.lock()
+            && let Some(handle) = handle_slot.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -174,32 +315,33 @@ impl WireTraceSink for TwoHopDebugLog {
             return;
         };
         line.push('\n');
-        let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
 
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.ring.len() >= self.max_ring_entries {
-            guard.ring.pop_front();
-        }
-        guard.ring.push_back(record);
-
-        if guard.active_file_bytes.saturating_add(line_bytes) > self.max_file_bytes
-            && self.rotate_files_locked().is_ok()
         {
-            guard.active_file_bytes = 0;
+            let mut guard = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= self.max_ring_entries {
+                guard.pop_front();
+            }
+            guard.push_back(record);
         }
 
-        let active_path = self.traces_dir.join("trace-0.jsonl");
-        if let Ok(mut file) = open_restrictive_append(&active_path)
-            && file.write_all(line.as_bytes()).is_ok()
+        let tx_opt = {
+            let guard = self
+                .writer_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if let Some(tx) = tx_opt
+            && tx.try_send(DebugWriteCommand::WriteLine(line)).is_err()
         {
-            guard.active_file_bytes = guard.active_file_bytes.saturating_add(line_bytes);
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Reads rotated JSONL trace files from `traces_dir` in chronological order and
-/// returns up to `limit` records matching `session_id` (plus any child-hop
-/// frames sharing a `traceparent` observed on `session_id`).
+/// Reads rotated JSONL trace files (`trace-*.jsonl`) from `traces_dir` in
+/// chronological order and returns up to `limit` records matching `session_id`
+/// (plus any child-hop frames sharing a `traceparent` observed on `session_id`).
 pub fn read_session_trace_records(
     traces_dir: &Path,
     session_id: &str,
@@ -208,36 +350,22 @@ pub fn read_session_trace_records(
     if !traces_dir.exists() {
         return Ok(Vec::new());
     }
+    let trace_files = collect_sorted_trace_files(traces_dir)?;
     let mut all_records = Vec::new();
-    // Oldest rotated file first (`trace-(N-1).jsonl` .. `trace-0.jsonl`).
-    for idx in (0..MAX_TRACE_FILES).rev() {
-        let path = traces_dir.join(format!("trace-{idx}.jsonl"));
-        if !path.exists() {
-            continue;
-        }
-        let file = File::open(&path).map_err(|err| {
-            CoreError::Storage(format!(
-                "failed to open trace file '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let Ok(raw) = line else {
-                continue;
-            };
-            if raw.trim().is_empty() {
-                continue;
-            }
-            if let Ok(rec) = serde_json::from_str::<DebugTraceRecord>(&raw) {
-                all_records.push(rec);
-            }
+
+    for path in trace_files {
+        read_records_from_file(&path, &mut all_records)?;
+        if all_records.len() >= MAX_TRACE_READ_RECORDS {
+            break;
         }
     }
 
+    // Preserve chronological order across multiple concurrent instance files.
+    all_records.sort_by_key(|rec| rec.timestamp_ms);
+
     // Collect every W3C `traceparent` observed on `session_id` so second-hop
     // child frames carrying the same `traceparent` are correlated too.
-    let session_traceparents: std::collections::HashSet<String> = all_records
+    let session_traceparents: HashSet<String> = all_records
         .iter()
         .filter(|r| r.session_id.as_deref() == Some(session_id))
         .filter_map(|r| r.traceparent.clone())
@@ -258,6 +386,78 @@ pub fn read_session_trace_records(
         matched.drain(..keep_from);
     }
     Ok(matched)
+}
+
+fn collect_sorted_trace_files(traces_dir: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    let entries = fs::read_dir(traces_dir).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed to read traces directory '{}': {err}",
+            traces_dir.display()
+        ))
+    })?;
+    let mut keyed: Vec<(String, std::cmp::Reverse<u64>, PathBuf)> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("trace-")
+            .and_then(|s| s.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        let (prefix, idx) = match stem.rsplit_once('-') {
+            Some((pfx, num)) => (pfx.to_owned(), num.parse::<u64>().unwrap_or(0)),
+            None => (String::new(), stem.parse::<u64>().unwrap_or(0)),
+        };
+        // Within each instance prefix, read oldest rotated index first (`4` down to `0`).
+        keyed.push((prefix, std::cmp::Reverse(idx), path));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(keyed.into_iter().map(|(_, _, path)| path).collect())
+}
+
+fn read_records_from_file(path: &Path, out: &mut Vec<DebugTraceRecord>) -> Result<(), CoreError> {
+    let file = File::open(path).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed to open trace file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+
+    while out.len() < MAX_TRACE_READ_RECORDS {
+        buf.clear();
+        let mut bounded =
+            (&mut reader).take(u64::try_from(MAX_TRACE_READ_LINE_BYTES + 1).unwrap_or(u64::MAX));
+        let bytes_read = match bounded.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if bytes_read > MAX_TRACE_READ_LINE_BYTES {
+            // Skip oversized/corrupted line up to the next newline without allocating unbounded memory.
+            let mut discard = Vec::new();
+            let _ = reader.read_until(b'\n', &mut discard);
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<DebugTraceRecord>(trimmed) {
+            out.push(rec);
+        }
+    }
+    Ok(())
 }
 
 fn build_sanitized_record(
@@ -412,7 +612,7 @@ fn open_restrictive_append(path: &Path) -> Result<File, CoreError> {
             path.display()
         ))
     })?;
-    enforce_file_mode_0600(path)?;
+    enforce_file_handle_mode_0600(&file, path)?;
     Ok(file)
 }
 
@@ -430,16 +630,16 @@ fn open_restrictive_truncate(path: &Path) -> Result<File, CoreError> {
             path.display()
         ))
     })?;
-    enforce_file_mode_0600(path)?;
+    enforce_file_handle_mode_0600(&file, path)?;
     Ok(file)
 }
 
-fn enforce_file_mode_0600(path: &Path) -> Result<(), CoreError> {
+fn enforce_file_handle_mode_0600(file: &File, path: &Path) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms).map_err(|err| {
+        file.set_permissions(perms).map_err(|err| {
             CoreError::Storage(format!(
                 "failed to enforce 0600 permissions on '{}': {err}",
                 path.display()
@@ -448,7 +648,90 @@ fn enforce_file_mode_0600(path: &Path) -> Result<(), CoreError> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (file, path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stage5_concurrent_multi_instance_debug_log_rotation_is_race_free()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let traces_dir = dir.path().join("traces");
+        let redactor = SharedRedactor::default();
+
+        let mut handles = Vec::new();
+        for inst_idx in 0..4usize {
+            let log = Arc::new(TwoHopDebugLog::open_with_limits(
+                traces_dir.clone(),
+                512,
+                32,
+                redactor.clone(),
+            )?);
+            let session_id = format!("multi-inst-sess-{inst_idx}");
+            handles.push(tokio::spawn(async move {
+                for frame_idx in 0..40usize {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": session_id,
+                            "seq": frame_idx,
+                            "text": format!("concurrent-frame-{inst_idx}-{frame_idx}-padding-payload")
+                        }
+                    })
+                    .to_string();
+                    log.record_frame("acp", WireDirection::Inbound, &payload);
+                }
+                log.flush().await;
+                assert_eq!(log.dropped_frames(), 0);
+            }));
+        }
+
+        for h in handles {
+            h.await?;
+        }
+
+        // Every generated JSONL line across all rotated files must parse cleanly and obey 0600.
+        let mut total_files = 0usize;
+        let mut total_lines = 0usize;
+        for entry in fs::read_dir(&traces_dir)? {
+            let entry = entry?;
+            total_files += 1;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = entry.metadata()?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            let content = fs::read_to_string(entry.path())?;
+            for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                let _: DebugTraceRecord = serde_json::from_str(line)?;
+                total_lines += 1;
+            }
+        }
+        assert!(total_files >= 4, "expected rotated files from 4 instances");
+        assert!(total_lines > 0, "expected persisted debug trace lines");
+
+        for inst_idx in 0..4usize {
+            let recs = read_session_trace_records(
+                &traces_dir,
+                &format!("multi-inst-sess-{inst_idx}"),
+                100,
+            )?;
+            assert!(
+                !recs.is_empty(),
+                "expected correlated records for multi-inst-sess-{inst_idx}"
+            );
+        }
+        Ok(())
+    }
 }

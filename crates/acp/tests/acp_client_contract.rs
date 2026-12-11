@@ -4907,8 +4907,7 @@ async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_bl
     }
 
     client.close_and_join().await?;
-
-    // 1. Ring buffer stays strictly bounded (`<= 16`).
+    debug_log.flush().await;
     assert!(
         debug_log.ring_snapshot().len() <= 16,
         "ring buffer exceeded configured bound"
@@ -5382,7 +5381,8 @@ async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() 
     // LocalMcpManager (mirrors `kat0-nex0 acp --debug-log` in CLI).
     let shared = SharedRedactor::default();
     let debug_log = Arc::new(TwoHopDebugLog::open(traces_dir.clone(), shared.clone())?);
-    let tracer = WireTracer::new(false, 4096, shared.clone())?.with_sink(debug_log);
+    let tracer = WireTracer::new(false, 4096, shared.clone())?
+        .with_sink(Arc::clone(&debug_log) as Arc<dyn WireTraceSink>);
 
     let (codex, _agy) = build_multi_runtime_adapters()?;
     let store = AsyncSqliteStore::open_in_memory().await?;
@@ -5415,15 +5415,19 @@ async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() 
     let (resp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
     assert_eq!(resp["result"]["stopReason"], "end_turn");
     client.close_and_join().await?;
+    debug_log.flush().await;
 
-    let trace_raw = std::fs::read_to_string(traces_dir.join("trace-0.jsonl"))?;
+    let mut trace_raw = String::new();
+    for entry in std::fs::read_dir(&traces_dir)? {
+        trace_raw.push_str(&std::fs::read_to_string(entry?.path())?);
+    }
     assert!(
         !trace_raw.contains(file_secret),
-        "token_file secret resolved inside LocalMcpManager::start must NEVER leak into trace-0.jsonl"
+        "token_file secret resolved inside LocalMcpManager::start must NEVER leak into trace files"
     );
     assert!(
         trace_raw.contains("[REDACTED]"),
-        "expected [REDACTED] placeholder in trace-0.jsonl"
+        "expected [REDACTED] placeholder in trace files"
     );
     Ok(())
 }

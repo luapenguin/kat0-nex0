@@ -627,9 +627,9 @@ pub struct PromptInput {
     /// User prompt text to send to the runtime.
     pub prompt: String,
     /// Validated inline image attachments included in the user prompt.
-    pub images: Vec<PromptImage>,
+    pub images: Arc<[PromptImage]>,
     /// Validated embedded context resources and resource links (`@` mentions).
-    pub embedded_resources: Vec<PromptResource>,
+    pub embedded_resources: Arc<[PromptResource]>,
     /// Optional bidirectional host mediator handling runtime approval, `fs/*`,
     /// and `terminal/*` callbacks.
     pub host_mediator: Option<Arc<dyn RuntimeHostMediator>>,

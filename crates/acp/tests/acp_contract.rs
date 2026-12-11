@@ -183,7 +183,7 @@ impl RuntimeAdapter for MockRuntimeAdapter {
                 native_session_id: input.native_session.native_session_id.clone(),
                 prompt: input.prompt.clone(),
                 handoff_context: input.handoff_context.clone(),
-                images: input.images.clone(),
+                images: input.images.to_vec(),
             });
         }
         let should_lose = self

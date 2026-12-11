@@ -689,7 +689,7 @@ impl RuntimeAdapter for ConfigurableMockRuntime {
                 mode: input.mode_id.clone(),
                 prompt: input.prompt.clone(),
                 traceparent: input.traceparent.as_ref().map(|tp| tp.as_str().to_owned()),
-                embedded_resources: input.embedded_resources.clone(),
+                embedded_resources: input.embedded_resources.to_vec(),
                 handoff_context: input.handoff_context.clone(),
             });
         }

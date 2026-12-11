@@ -236,7 +236,7 @@ impl ChildJsonRpcClient {
     /// Spawns a child process with explicit extra environment variables inside
     /// its own Unix process group, removing any configured secret `blocked_env_vars`,
     /// and attaches bounded NDJSON JSON-RPC pipes.
-    pub(crate) fn spawn_with_env(spec: ChildJsonRpcSpawn<'_>) -> Result<Self, CoreError> {
+    pub(crate) async fn spawn_with_env(spec: ChildJsonRpcSpawn<'_>) -> Result<Self, CoreError> {
         let ChildJsonRpcSpawn {
             channel,
             program,
@@ -256,6 +256,7 @@ impl ChildJsonRpcClient {
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
         })
+        .await
         .map_err(|err| CoreError::Runtime(format!("failed to spawn runtime '{program}': {err}")))?;
 
         let stdin_pipe = process
