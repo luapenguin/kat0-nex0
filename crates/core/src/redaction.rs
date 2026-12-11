@@ -12,6 +12,20 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::error::CoreError;
 
 /// Redactor that masks registered secrets before persistence, logging, or handoff.
+///
+/// # Examples
+///
+/// ```
+/// use kat0_nex0_core::redaction::SecretRedactor;
+/// use secrecy::SecretString;
+///
+/// let mut redactor = SecretRedactor::new();
+/// redactor.register(SecretString::from("tok_secret_value"));
+///
+/// let sanitized = redactor.redact("Authorization: Bearer tok_secret_value");
+/// assert_eq!(sanitized, "Authorization: Bearer [REDACTED]");
+/// assert!(!sanitized.contains("tok_secret_value"));
+/// ```
 #[derive(Clone, Default)]
 pub struct SecretRedactor {
     secrets: Vec<SecretString>,

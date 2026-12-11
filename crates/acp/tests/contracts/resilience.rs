@@ -26,7 +26,9 @@ use kat0_nex0_runtimes::AgentRegistry;
 use kat0_nex0_store::AsyncSqliteStore;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
+
+use crate::support::wire::{read_until_response_id, send_json};
 
 struct ResilienceMockAdapter {
     runtime_id: RuntimeId,
@@ -159,37 +161,6 @@ impl RuntimeAdapter for ResilienceMockAdapter {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
-    }
-}
-
-async fn send_json(
-    writer: &mut tokio::io::DuplexStream,
-    payload: &Value,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut line = serde_json::to_string(payload)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn read_until_response_id(
-    reader: &mut BufReader<tokio::io::DuplexStream>,
-    expected_id: i64,
-) -> Result<Value, Box<dyn std::error::Error>> {
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        assert!(
-            n > 0,
-            "unexpected EOF waiting for response id {expected_id}"
-        );
-        let frame: Value = serde_json::from_str(line.trim())?;
-        if frame.get("method").is_some() {
-            continue;
-        }
-        assert_eq!(frame["id"], expected_id);
-        return Ok(frame);
     }
 }
 
@@ -333,7 +304,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             }),
         )
         .await?;
-        let resp = read_until_response_id(&mut reader, 1).await?;
+        let resp = read_until_response_id(&mut reader, 1).await?.0;
         let sid = resp["result"]["sessionId"]
             .as_str()
             .ok_or("missing sessionId")?
@@ -353,7 +324,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             }),
         )
         .await?;
-        let p1 = read_until_response_id(&mut reader, 2).await?;
+        let p1 = read_until_response_id(&mut reader, 2).await?.0;
         assert_eq!(p1["result"]["stopReason"], "end_turn");
 
         // Switch to Antigravity and run Turn 2
@@ -371,7 +342,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             }),
         )
         .await?;
-        let _ = read_until_response_id(&mut reader, 3).await?;
+        let _ = read_until_response_id(&mut reader, 3).await?.0;
 
         send_json(
             &mut c2s,
@@ -386,7 +357,7 @@ async fn concurrent_acp_instances_share_sqlite_wal_and_isolated_ephemeral_broker
             }),
         )
         .await?;
-        let p2 = read_until_response_id(&mut reader, 4).await?;
+        let p2 = read_until_response_id(&mut reader, 4).await?.0;
         assert_eq!(p2["result"]["stopReason"], "end_turn");
 
         drop(c2s);
@@ -481,7 +452,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let sid_str = read_until_response_id(&mut reader, 1).await?["result"]["sessionId"]
+    let sid_str = read_until_response_id(&mut reader, 1).await?.0["result"]["sessionId"]
         .as_str()
         .ok_or("missing sessionId")?
         .to_owned();
@@ -501,7 +472,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let p1 = read_until_response_id(&mut reader, 2).await?;
+    let p1 = read_until_response_id(&mut reader, 2).await?.0;
     assert_eq!(p1["result"]["stopReason"], "end_turn");
     let cp_before_crash = store
         .get_checkpoint(sid.clone(), RuntimeId::new("codex")?)
@@ -523,7 +494,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let crash_resp = read_until_response_id(&mut reader, 3).await?;
+    let crash_resp = read_until_response_id(&mut reader, 3).await?.0;
     assert!(
         crash_resp.get("error").is_some(),
         "expected JSON-RPC error on mid-turn crash"
@@ -554,7 +525,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let _ = read_until_response_id(&mut reader, 4).await?;
+    let _ = read_until_response_id(&mut reader, 4).await?.0;
 
     send_json(
         &mut c2s,
@@ -569,7 +540,7 @@ async fn mid_turn_runtime_crash_unlocks_session_preserves_checkpoint_and_allows_
         }),
     )
     .await?;
-    let p3 = read_until_response_id(&mut reader, 5).await?;
+    let p3 = read_until_response_id(&mut reader, 5).await?.0;
     assert_eq!(p3["result"]["stopReason"], "end_turn");
 
     drop(c2s);
@@ -778,7 +749,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
         }),
     )
     .await?;
-    let sid = read_until_response_id(&mut reader, 1).await?["result"]["sessionId"]
+    let sid = read_until_response_id(&mut reader, 1).await?.0["result"]["sessionId"]
         .as_str()
         .ok_or("missing sessionId")?
         .to_owned();
@@ -796,7 +767,7 @@ async fn mid_turn_mcp_upstream_crash_degrades_cleanly_without_secret_leak()
         }),
     )
     .await?;
-    let resp = read_until_response_id(&mut reader, 2).await?;
+    let resp = read_until_response_id(&mut reader, 2).await?.0;
     assert_eq!(resp["result"]["stopReason"], "end_turn");
 
     drop(c2s);
@@ -830,6 +801,9 @@ while IFS= read -r line; do
       ;;
     *'"method":"model/list"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"gpt-5.3-codex","displayName":"GPT-5.3 Codex"}}]}}}}\n' "$id"
+      ;;
+    *'"method":"collaborationMode/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found"}}}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thread-orphan-1"}}}}}}\n' "$id"
@@ -883,7 +857,7 @@ done
         }),
     )
     .await?;
-    let sid = read_until_response_id(&mut reader, 1).await?["result"]["sessionId"]
+    let sid = read_until_response_id(&mut reader, 1).await?.0["result"]["sessionId"]
         .as_str()
         .ok_or("missing sessionId")?
         .to_owned();
@@ -901,7 +875,7 @@ done
         }),
     )
     .await?;
-    let resp = read_until_response_id(&mut reader, 2).await?;
+    let resp = read_until_response_id(&mut reader, 2).await?.0;
     assert_eq!(resp["result"]["stopReason"], "end_turn");
 
     let raw_pids = std::fs::read_to_string(&pids_file)?;

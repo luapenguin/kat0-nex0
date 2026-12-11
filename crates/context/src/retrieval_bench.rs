@@ -34,42 +34,42 @@ const EVAL_TOP_K: usize = 5;
 
 /// Per-scenario retrieval evaluation result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RetrievalCaseResult {
+pub(crate) struct RetrievalCaseResult {
     /// Short stable identifier for the scenario.
-    pub case_id: String,
+    pub(crate) case_id: String,
     /// Human-readable description of what retrieval capability is tested.
-    pub description: String,
+    pub(crate) description: String,
     /// Query submitted to the session store's FTS5 retriever.
-    pub query: String,
+    pub(crate) query: String,
     /// Number of ground-truth relevant pre-checkpoint events in the scenario.
-    pub relevant_count: usize,
+    pub(crate) relevant_count: usize,
     /// Number of candidate events returned in top-K (`k = 5`).
-    pub retrieved_count: usize,
+    pub(crate) retrieved_count: usize,
     /// Number of ground-truth relevant events found within top-K.
-    pub hits_in_top_k: usize,
+    pub(crate) hits_in_top_k: usize,
     /// `Recall@5` (`hits_in_top_k / relevant_count`, `0.0..=1.0`).
-    pub recall_at_k: f64,
+    pub(crate) recall_at_k: f64,
     /// `Precision@5` (`hits_in_top_k / retrieved_count`, `0.0..=1.0`).
-    pub precision_at_k: f64,
+    pub(crate) precision_at_k: f64,
     /// Reciprocal rank (`1.0 / rank_of_first_relevant_hit`, `0.0` if missed).
-    pub reciprocal_rank: f64,
+    pub(crate) reciprocal_rank: f64,
     /// Golden fact coverage (`0.0..=100.0`) in the handoff WITHOUT retrieval.
-    pub fact_coverage_without_retrieval_pct: f64,
+    pub(crate) fact_coverage_without_retrieval_pct: f64,
     /// Golden fact coverage (`0.0..=100.0`) in the handoff WITH retrieval.
-    pub fact_coverage_with_retrieval_pct: f64,
+    pub(crate) fact_coverage_with_retrieval_pct: f64,
 }
 
 /// End-to-end comparison entry across all scenarios for one handoff strategy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EndToEndRetrievalStrategy {
+pub(crate) struct EndToEndRetrievalStrategy {
     /// Strategy display name.
-    pub strategy_name: String,
+    pub(crate) strategy_name: String,
     /// Total delivered tokens summed across all scenarios.
-    pub total_delivered_tokens: usize,
+    pub(crate) total_delivered_tokens: usize,
     /// Token savings percentage relative to naive full-history replay (`0.0..=100.0`).
-    pub net_savings_pct: f64,
+    pub(crate) net_savings_pct: f64,
     /// Mean percentage of golden pre-checkpoint facts preserved in the handoff (`0.0..=100.0`).
-    pub mean_fact_coverage_pct: f64,
+    pub(crate) mean_fact_coverage_pct: f64,
 }
 
 /// Complete reproducible Context Retrieval benchmark report.
@@ -86,9 +86,64 @@ pub struct RetrievalBenchmarkReport {
     /// Mean Reciprocal Rank (`MRR`) across all scenarios (`0.0..=1.0`).
     pub mean_mrr: f64,
     /// Detailed metrics per scenario.
-    pub cases: Vec<RetrievalCaseResult>,
+    pub(crate) cases: Vec<RetrievalCaseResult>,
     /// Three-way end-to-end comparison (Full History vs Optimized w/o Retrieval vs Optimized w/ Retrieval).
-    pub end_to_end: Vec<EndToEndRetrievalStrategy>,
+    pub(crate) end_to_end: Vec<EndToEndRetrievalStrategy>,
+}
+
+impl RetrievalBenchmarkReport {
+    /// Formats a human-readable summary table for `kat0-nex0 context bench-retrieval`.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "kat0-nex0 context bench-retrieval ({} scenarios, top-k={})\n",
+            self.scenario_count, self.top_k
+        ));
+        out.push_str(&format!(
+            "Aggregate IR metrics: Recall@{}={:.1}% | Precision@{}={:.1}% | MRR={:.3}\n",
+            self.top_k,
+            self.mean_recall_at_k * 100.0,
+            self.top_k,
+            self.mean_precision_at_k * 100.0,
+            self.mean_mrr,
+        ));
+        out.push_str(
+            "--------------------------------------------------------------------------------\n",
+        );
+        out.push_str("Per-scenario retrieval breakdown:\n");
+        for case in &self.cases {
+            out.push_str(&format!(
+                "- {} ({})\n  hits={}/{} (returned={}) | Recall@{}={:.1}% | Precision@{}={:.1}% | RR={:.3}\n  fact_coverage: without_retrieval={:.1}% -> with_retrieval={:.1}%\n",
+                case.case_id,
+                case.description,
+                case.hits_in_top_k,
+                case.relevant_count,
+                case.retrieved_count,
+                self.top_k,
+                case.recall_at_k * 100.0,
+                self.top_k,
+                case.precision_at_k * 100.0,
+                case.reciprocal_rank,
+                case.fact_coverage_without_retrieval_pct,
+                case.fact_coverage_with_retrieval_pct,
+            ));
+        }
+        out.push_str(
+            "--------------------------------------------------------------------------------\n",
+        );
+        out.push_str("End-to-end comparison (Context Optimization vs Context Retrieval):\n");
+        for strat in &self.end_to_end {
+            out.push_str(&format!(
+                "- {}\n  delivered_tokens={} (savings={:.1}%) | mean_fact_coverage={:.1}%\n",
+                strat.strategy_name,
+                strat.total_delivered_tokens,
+                strat.net_savings_pct,
+                strat.mean_fact_coverage_pct,
+            ));
+        }
+        out
+    }
 }
 
 struct SeededEvent {

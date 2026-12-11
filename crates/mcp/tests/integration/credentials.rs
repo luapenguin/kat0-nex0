@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Local MCP manager modes (`none`, `local_individual`, `local_broker`) and credential isolation tests.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole, Nex0Config};
+use kat0_nex0_core::mcp::McpServerInjection;
+use kat0_nex0_core::redaction::SharedRedactor;
+use kat0_nex0_mcp::{
+    BrokerCredentialResolver, DenyOnAskPrompter, LocalMcpManager, LocalMcpStartOptions,
+    McpPermissionPrompter, NoopToolEventRecorder, ToolEventRecorder,
+};
+use secrecy::ExposeSecret;
+use serde_json::json;
+use tempfile::TempDir;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn local_mcp_manager_supports_none_individual_and_broker_modes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let resolver = BrokerCredentialResolver::default();
+    let prompter: Arc<dyn McpPermissionPrompter> = Arc::new(DenyOnAskPrompter);
+    let recorder: Arc<dyn ToolEventRecorder> = Arc::new(NoopToolEventRecorder);
+
+    // 1. Default config has zero MCP servers -> zero injections (MCPHub not required).
+    let default_cfg = Nex0Config::default();
+    let redactor = SharedRedactor::default();
+    let (none_mgr, none_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        config: &default_cfg,
+        store: None,
+        redactor: &redactor,
+        credential_resolver: &resolver,
+        prompter: Arc::clone(&prompter),
+        recorder: Arc::clone(&recorder),
+        self_binary: None,
+        config_path: None,
+        db_path: None,
+    })
+    .await?;
+    assert!(none_mgr.injections().is_empty());
+    assert_eq!(none_report.enabled_servers, 0);
+    none_mgr.shutdown().await;
+
+    // 2. LocalIndividual mode with an unauthenticated individual STDIO MCP + loopback HTTP MCP.
+    let mut indiv_cfg = Nex0Config::default();
+    indiv_cfg.mcp.access_mode = McpAccessMode::LocalIndividual;
+    indiv_cfg.mcp.auto_discover = false;
+    indiv_cfg.mcp.servers.insert(
+        "local_stdio".to_owned(),
+        McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Individual,
+            transport: "stdio".to_owned(),
+            url: None,
+            command: "/bin/echo".to_owned().into(),
+            args: vec!["--stdio".to_owned()],
+            env: BTreeMap::new(),
+            token_env: None,
+            token_file: None,
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+    );
+    indiv_cfg.mcp.servers.insert(
+        "local_http".to_owned(),
+        McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Individual,
+            transport: "streamable-http".to_owned(),
+            url: Some("http://127.0.0.1:40999/mcp".to_owned()),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            token_env: None,
+            token_file: None,
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+    );
+    let (indiv_mgr, indiv_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        config: &indiv_cfg,
+        store: None,
+        redactor: &redactor,
+        credential_resolver: &resolver,
+        prompter: Arc::clone(&prompter),
+        recorder: Arc::clone(&recorder),
+        self_binary: None,
+        config_path: None,
+        db_path: None,
+    })
+    .await?;
+    assert_eq!(indiv_report.enabled_servers, 2);
+    assert_eq!(indiv_mgr.injections().len(), 2);
+    assert!(matches!(
+        &indiv_mgr.injections()[0],
+        McpServerInjection::LoopbackHttp { name, .. } if name == "local_http"
+    ));
+    assert!(matches!(
+        &indiv_mgr.injections()[1],
+        McpServerInjection::Stdio { name, .. } if name == "local_stdio"
+    ));
+    indiv_mgr.shutdown().await;
+
+    // 3. Wiremock loopback simulating a local authenticated MCPHub broker:
+    // upstream token is sent ONLY by kat0-nex0's client, never placed into injections.
+    let mock_hub = MockServer::start().await;
+    let hub_secret = "LOCAL_HUB_SECRET_TOKEN_XYZ";
+    let dir = TempDir::new()?;
+    let token_file = dir.path().join("hub.token");
+    std::fs::write(&token_file, hub_secret)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("authorization", format!("Bearer {hub_secret}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "mock-local-hub", "version": "1.0.0" }
+            }
+        })))
+        .mount(&mock_hub)
+        .await;
+
+    let mut broker_cfg = Nex0Config::default();
+    broker_cfg.mcp.access_mode = McpAccessMode::LocalBroker;
+    broker_cfg.mcp.auto_discover = false;
+    broker_cfg.mcp.servers.insert(
+        "mcphub".to_owned(),
+        McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Broker,
+            transport: "streamable-http".to_owned(),
+            url: Some(format!("{}/mcp", mock_hub.uri())),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            token_env: None,
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+    );
+
+    let (broker_mgr, broker_report) = LocalMcpManager::start(LocalMcpStartOptions {
+        config: &broker_cfg,
+        store: None,
+        redactor: &redactor,
+        credential_resolver: &resolver,
+        prompter,
+        recorder,
+        self_binary: None,
+        config_path: None,
+        db_path: None,
+    })
+    .await?;
+    assert_eq!(broker_report.enabled_servers, 1);
+    assert_eq!(broker_mgr.injections().len(), 1);
+    match &broker_mgr.injections()[0] {
+        McpServerInjection::LoopbackHttp {
+            name,
+            url,
+            ephemeral_session_token,
+        } => {
+            assert_eq!(name, "kat0-nex0");
+            assert!(url.starts_with("http://127.0.0.1:"));
+            let session_tok = ephemeral_session_token
+                .as_ref()
+                .ok_or("expected ephemeral session token")?
+                .expose_secret();
+            assert_ne!(session_tok, hub_secret);
+        }
+        McpServerInjection::Stdio { .. } => {
+            return Err("expected LoopbackHttp injection".into());
+        }
+    }
+    assert_eq!(redactor.redact(hub_secret), "[REDACTED]");
+    broker_mgr.shutdown().await;
+    Ok(())
+}

@@ -369,7 +369,7 @@ fn signal_process_group(raw_pid: u32, signal: rustix::process::Signal) {
 }
 
 #[cfg(unix)]
-pub(crate) fn process_group_alive(raw_pid: u32) -> bool {
+fn process_group_alive(raw_pid: u32) -> bool {
     let Some(pid) = valid_group_pid(raw_pid) else {
         return false;
     };
@@ -383,5 +383,78 @@ pub(crate) fn process_group_alive(raw_pid: u32) -> bool {
 fn ensure_group_cleaned(raw_pid: u32) {
     if process_group_alive(raw_pid) {
         signal_process_group(raw_pid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn graceful_shutdown_terminates_process_on_sigterm()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        let mut proc_handle =
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::null(), Stdio::null()).await?;
+        let pgid = proc_handle.pgid().ok_or("expected child pgid")?;
+
+        let stage = proc_handle
+            .shutdown_gracefully(Duration::from_secs(2))
+            .await;
+        assert_eq!(stage, ShutdownStage::TerminatedGracefully);
+        assert!(!process_group_alive(pgid));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_to_sigkill_and_leaves_no_orphans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let args = vec![
+            "-c".to_owned(),
+            "trap '' TERM; sleep 30 & echo ready; wait".to_owned(),
+        ];
+        let mut proc_handle =
+            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::piped(), Stdio::null())
+                .await?;
+        let mut stdout = proc_handle.take_stdout().ok_or("expected piped stdout")?;
+
+        let mut ready_buf = [0_u8; 6];
+        stdout.read_exact(&mut ready_buf).await?;
+        assert_eq!(&ready_buf, b"ready\n");
+
+        let stage = proc_handle
+            .shutdown_gracefully(Duration::from_millis(120))
+            .await;
+        assert_eq!(stage, ShutdownStage::ForceKilled);
+
+        let mut tail = Vec::new();
+        let eof_read =
+            tokio::time::timeout(Duration::from_secs(1), stdout.read_to_end(&mut tail)).await?;
+        assert_eq!(eof_read?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_managed_process_terminates_cleanly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let args = vec!["10".to_owned()];
+        let handle = ManagedProcess::spawn(
+            "sleep",
+            &args,
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+        .await?;
+        let res = handle
+            .wait_with_output_timeout(
+                Duration::from_millis(60),
+                Duration::from_millis(200),
+                16_384,
+            )
+            .await;
+        assert!(matches!(res, Err(ProcessRunError::TimedOut { .. })));
+        Ok(())
     }
 }

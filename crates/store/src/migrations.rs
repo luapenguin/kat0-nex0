@@ -10,14 +10,14 @@ use rusqlite::{Connection, TransactionBehavior, params};
 pub(crate) const LATEST_SCHEMA_VERSION: u32 = 8;
 
 /// DDL creating the `schema_migrations` ledger table.
-pub(crate) const SCHEMA_MIGRATIONS_DDL: &str = r#"
+const SCHEMA_MIGRATIONS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at_ms INTEGER NOT NULL
 );
 "#;
 
-pub(crate) const MIGRATION_V1: &str = r#"
+const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     workspace_root TEXT,

@@ -42,11 +42,15 @@
    - Unstable ACP v2 protocol features are isolated behind the opt-in `--features acp-unstable-v2` Cargo feature (disabled by default), enabling only `unstable_protocol_v2`, `unstable_session_cursors`, and `unstable_session_fork` — never `unstable_llm_providers` or `unstable_quota`.
    - Subprocesses are launched with `tokio::process::Command` (or `std::process::Command` in the optional `llmlingua-reference` feature) using separated arguments (no shell interpolation). On Unix, child runtimes run in isolated process groups (`process_group(0)`) and shut down cleanly via `rustix::process` (`SIGTERM` → grace period → `SIGKILL`) on `EOF` or termination, leaving zero orphan processes.
 
-## Explicit limits
+## Explicit limits and residual risks
 
 - `kat0-nex0` does not replace operating system sandboxes or the native restrictions of external runtimes.
 - Turns in the `uncertain` state whose external effects have not been confirmed are never retried automatically and never advance checkpoints.
 - MCP tool outputs and prior agent narratives are explicitly framed as untrusted data to mitigate prompt injection.
+- **Unix process-group escape (`setsid`):** isolating child runtimes with `process_group(0)` and terminating `-pgid` via `rustix::process` reaps normal descendant trees reliably, but a child process that explicitly calls `setsid()` creates a new session and process group outside the managed PGID.
+- **Theoretical PGID reuse window:** signaling a process group carries a narrow theoretical OS PID/PGID reuse window after a process exits and is reaped; `kat0-nex0` mitigates this by signaling while holding the unreaped child handle (`Child::try_wait` before final reap) and rejecting PIDs `<= 1`, though complete kernel-level race elimination requires Linux `pidfd`/cgroup containment outside a portable userspace CLI.
+- **Scope of `zeroize` guarantees:** intermediate credential buffers (`token_file`, `token_command`, `keyring`) use `zeroize::Zeroizing` and `secrecy::SecretString` to zero sensitive bytes on drop, but OS page caches, allocator freelists, and downstream owned `String` or serialized transport copies remain best-effort rather than hardware-enforced memory encryption.
+- **Subprocess environment sanitization boundaries:** auxiliary commands (`WorkspaceSandbox`, `git`, `StdioMcpClient`, `token_command`, and `llmlingua-reference`) run under a strict environment variable allowlist (`filter_allowlisted_env`). Official agent runtimes (`codex`, `agy`) inherit the host environment so native authentication sessions continue working, while explicitly stripping configured MCP `token_env` variables and `KAT0_NEX0_MCP_SESSION_TOKEN*`.
 
 ## Responsible vulnerability reporting
 

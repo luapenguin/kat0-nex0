@@ -589,6 +589,19 @@ pub struct Checkpoint {
 }
 
 /// Bounded token budget for building handoff packages.
+///
+/// # Examples
+///
+/// ```
+/// use kat0_nex0_core::session::TokenBudget;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let budget = TokenBudget::new(4_096)?;
+/// assert_eq!(budget.max_tokens(), 4_096);
+/// assert!(TokenBudget::new(0).is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenBudget {
     max_tokens: usize,
