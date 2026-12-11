@@ -27,7 +27,7 @@ use kat0_nex0_core::permissions::{
     PermissionAuditRecord, PermissionDecision, TrustScope, WorkspacePolicyEvaluator,
     WorkspaceRootSet, targets_git_metadata,
 };
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::{BoxFuture, MediatedCommandOutput, RuntimeHostMediator};
 use kat0_nex0_core::session::{RuntimeId, SessionId};
 use kat0_nex0_core::traits::ClientFsDelegate;
@@ -54,7 +54,7 @@ pub struct WorkspacePermissionManager {
     workspace_cfg: WorkspaceConfig,
     limits: PayloadLimits,
     store: AsyncSqliteStore,
-    redactor: Arc<RwLock<SecretRedactor>>,
+    redactor: SharedRedactor,
     rpc: Arc<OutboundClientRpc>,
     out_tx: mpsc::Sender<Value>,
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
@@ -84,7 +84,7 @@ impl WorkspacePermissionManager {
         workspace_cfg: WorkspaceConfig,
         limits: PayloadLimits,
         store: AsyncSqliteStore,
-        redactor: Arc<RwLock<SecretRedactor>>,
+        redactor: SharedRedactor,
         rpc: Arc<OutboundClientRpc>,
         out_tx: mpsc::Sender<Value>,
         client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
@@ -757,7 +757,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             .await
             .map_err(|err| CoreError::Runtime(format!("sandbox read task failed: {err}")))??;
 
-            Ok(self.redactor.read().await.redact(&raw))
+            Ok(self.redactor.redact(&raw))
         })
     }
 
@@ -878,7 +878,7 @@ impl RuntimeHostMediator for WorkspacePermissionManager {
             let call_id = format!("sandbox-cmd-{seq}");
             let terminal_id = format!("nex0-term-{seq}");
             let caps = *self.client_capabilities.read().await;
-            let redactor = self.redactor.read().await.clone();
+            let redactor = self.redactor.snapshot();
 
             let mut out = run_sandbox_command_with_live_terminal(
                 caps,

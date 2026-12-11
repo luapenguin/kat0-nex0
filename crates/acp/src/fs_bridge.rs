@@ -24,7 +24,7 @@ use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
 use kat0_nex0_core::config::PayloadLimits;
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, targets_git_metadata};
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use kat0_nex0_core::session::SessionId;
 use kat0_nex0_core::traits::ClientFsDelegate;
@@ -40,7 +40,7 @@ pub(crate) struct ClientFsBridge {
     rpc: Arc<OutboundClientRpc>,
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     limits: PayloadLimits,
-    redactor: Arc<RwLock<SecretRedactor>>,
+    redactor: SharedRedactor,
 }
 
 impl std::fmt::Debug for ClientFsBridge {
@@ -60,7 +60,7 @@ impl ClientFsBridge {
         rpc: Arc<OutboundClientRpc>,
         client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
         limits: PayloadLimits,
-        redactor: Arc<RwLock<SecretRedactor>>,
+        redactor: SharedRedactor,
     ) -> Self {
         Self {
             rpc,
@@ -112,7 +112,7 @@ impl ClientFsDelegate for ClientFsBridge {
                 });
             }
 
-            Ok(Some(self.redactor.read().await.redact(content)))
+            Ok(Some(self.redactor.redact(content)))
         })
     }
 

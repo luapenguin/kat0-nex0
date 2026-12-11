@@ -5020,7 +5020,8 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
     assert!(icon_svg.contains("width=\"16\"") && icon_svg.contains("height=\"16\""));
     assert!(icon_svg.contains("currentColor"));
 
-    // Aggregated registry.json must conform to version 1.0.0 and carry kat0-nex0.
+    // Aggregated registry.json must conform to version 1.0.0 and stay 100% coherent
+    // with registry/kat0-nex0/agent.json (no manual drift on targets, version, or metadata).
     let reg_raw = std::fs::read_to_string(repo_root.join("registry/registry.json"))?;
     let reg: Value = serde_json::from_str(&reg_raw)?;
     assert_eq!(reg["version"], "1.0.0");
@@ -5030,27 +5031,38 @@ fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> 
         .find(|a| a["id"] == "kat0-nex0")
         .ok_or("kat0-nex0 missing from registry/registry.json")?;
     assert_eq!(reg_agent["version"], agent["version"]);
-    assert_eq!(
-        reg_agent["distribution"]["binary"]["linux-x86_64"]["sha256"],
-        agent["distribution"]["binary"]["linux-x86_64"]["sha256"]
-    );
+    assert_eq!(reg_agent["license"], agent["license"]);
+    assert_eq!(reg_agent["license_url"], agent["license_url"]);
+    assert_eq!(reg_agent["distribution"], agent["distribution"]);
 
-    // Coherence with SHA256SUMS.txt.
+    // S-M14 integrity contract: an archive entry's `sha256` MUST strictly hash the
+    // packaged `.tar.gz`/`.zip` archive named in `archive`, NEVER a raw `target/release/`
+    // binary hash from SHA256SUMS.txt.
     let sums_raw = std::fs::read_to_string(repo_root.join("SHA256SUMS.txt"))?;
-    let expected_sha = sums_raw
+    let raw_target_binary_hashes: Vec<&str> = sums_raw
         .lines()
-        .find_map(|line| {
+        .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let hash = parts.next()?;
             let path = parts.next()?;
-            path.ends_with("kat0-nex0").then_some(hash)
+            path.starts_with("target/release/").then_some(hash)
         })
-        .ok_or("missing kat0-nex0 entry in SHA256SUMS.txt")?;
-    assert_eq!(
-        agent["distribution"]["binary"]["linux-x86_64"]["sha256"].as_str(),
-        Some(expected_sha),
-        "registry linux-x86_64 sha256 must match SHA256SUMS.txt"
-    );
+        .collect();
+    for (target, entry) in binary {
+        if let Some(digest) = entry.get("sha256").and_then(Value::as_str) {
+            assert!(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "target {target} sha256 must be 64 lowercase hex chars"
+            );
+            assert!(
+                !raw_target_binary_hashes.contains(&digest),
+                "target {target} sha256 must hash the packaged archive, never a raw target/release/ binary"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -5317,5 +5329,100 @@ async fn stage1_hardening_untrusted_git_skip_dangling_symlink_persisted_deny_and
     );
 
     client3.close_and_join().await?;
+    Ok(())
+}
+
+/// Etapa 2 regression test (S-M9): credentials resolved from `token_file` during
+/// `LocalMcpManager::start` inside `AcpServer::serve_io` are immediately registered
+/// in `SharedRedactor` and redacted in `TwoHopDebugLog` (`trace-0.jsonl`).
+#[tokio::test]
+async fn stage2_shared_redactor_scrubs_token_file_secret_in_two_hop_debug_log() -> TestResult<()> {
+    use kat0_nex0_core::config::{McpAccessMode, McpServerConfig, McpServerRole};
+    use kat0_nex0_core::redaction::SharedRedactor;
+
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("ws");
+    let traces_dir = tmp.path().join("traces");
+    std::fs::create_dir_all(&ws)?;
+
+    let file_secret = "STAGE2_TOKEN_FILE_SECRET_8899";
+    let token_file = tmp.path().join("hub.token");
+    std::fs::write(&token_file, format!("{file_secret}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut cfg = Nex0Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.auto_inject = true;
+    cfg.mcp.auto_discover = false;
+    cfg.mcp.access_mode = McpAccessMode::LocalBroker;
+    cfg.mcp.servers.insert(
+        "local_hub".to_owned(),
+        McpServerConfig {
+            enabled: true,
+            role: McpServerRole::Broker,
+            transport: "streamable-http".to_owned(),
+            url: Some("http://127.0.0.1:41999/mcp".to_owned()),
+            command: None,
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            token_env: None,
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+            keyring_service: None,
+            keyring_account: None,
+            token_command: None,
+        },
+    );
+
+    // Build ONE SharedRedactor passed to TwoHopDebugLog + WireTracer BEFORE AcpServer starts
+    // LocalMcpManager (mirrors `kat0-nex0 acp --debug-log` in CLI).
+    let shared = SharedRedactor::default();
+    let debug_log = Arc::new(TwoHopDebugLog::open(traces_dir.clone(), shared.clone())?);
+    let tracer = WireTracer::new(false, 4096, shared.clone())?.with_sink(debug_log);
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(store.clone()),
+    );
+    let server = AcpServer::new(cfg, store, registry, shared, tracer);
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _ = client.initialize().await?;
+    let new_resp = client.session_new(&ws, json!([])).await?;
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?;
+
+    // Send a prompt echoing the `token_file` secret; TwoHopDebugLog must redact it.
+    let pid = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": format!("echo {file_secret}")}]
+            }),
+        )
+        .await?;
+    let (resp, _) = client.read_until_response(pid, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    client.close_and_join().await?;
+
+    let trace_raw = std::fs::read_to_string(traces_dir.join("trace-0.jsonl"))?;
+    assert!(
+        !trace_raw.contains(file_secret),
+        "token_file secret resolved inside LocalMcpManager::start must NEVER leak into trace-0.jsonl"
+    );
+    assert!(
+        trace_raw.contains("[REDACTED]"),
+        "expected [REDACTED] placeholder in trace-0.jsonl"
+    );
     Ok(())
 }

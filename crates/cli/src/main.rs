@@ -19,7 +19,7 @@ use kat0_nex0_context::{
 use kat0_nex0_core::config::{Nex0Config, SUPPORTED_SCHEMA_VERSION};
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireTracer};
+use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireTracer};
 use kat0_nex0_core::session::{SessionId, TokenBudget};
 use kat0_nex0_core::traits::CredentialProvider;
 use kat0_nex0_mcp::{
@@ -291,7 +291,7 @@ fn build_redactor_and_tracer(
     config: &Nex0Config,
     enabled: bool,
     creds: &dyn CredentialProvider,
-) -> Result<(SecretRedactor, WireTracer), CoreError> {
+) -> Result<(SharedRedactor, WireTracer), CoreError> {
     let mut redactor = SecretRedactor::new();
     for server in config.mcp.servers.values() {
         if let Some(env_key) = &server.token_env
@@ -300,12 +300,9 @@ fn build_redactor_and_tracer(
             redactor.register(secret);
         }
     }
-    let tracer = WireTracer::new(
-        enabled,
-        config.limits.max_trace_line_bytes,
-        redactor.clone(),
-    )?;
-    Ok((redactor, tracer))
+    let shared = SharedRedactor::new(redactor);
+    let tracer = WireTracer::new(enabled, config.limits.max_trace_line_bytes, shared.clone())?;
+    Ok((shared, tracer))
 }
 
 fn now_epoch_ms() -> i64 {
@@ -967,7 +964,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             let (config, _) = load_config(&paths.config_path)?;
             let store = AsyncSqliteStore::open(&paths.db_path).await?;
             let cred_resolver = BrokerCredentialResolver::default();
-            let mut redactor = SecretRedactor::new();
+            let redactor = SharedRedactor::default();
 
             let mut clients = Vec::new();
             for (name, server_cfg) in &config.mcp.servers {
@@ -979,7 +976,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                     server_cfg,
                     config.limits.max_message_bytes,
                     &cred_resolver,
-                    &mut redactor,
+                    &redactor,
                 )
                 .await?;
                 clients.push(client);

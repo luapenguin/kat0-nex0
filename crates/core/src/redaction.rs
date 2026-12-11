@@ -3,8 +3,9 @@
 //! Centralized secret redaction with longest-first masking, opaque `Debug`,
 //! and bounded protocol wire tracing (`--trace-wire`).
 
+use std::cmp::Reverse;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -25,29 +26,101 @@ impl SecretRedactor {
         }
     }
 
-    /// Registers a secret value for masking.
+    /// Registers a secret value for masking (along with its JSON-escaped form
+    /// when different, so secrets containing quotes or backslashes cannot leak
+    /// inside serialized JSON frames).
     ///
-    /// Secrets are sorted longest-first so shorter substrings never partially
-    /// corrupt longer tokens during replacement.
+    /// Secrets are deduplicated and sorted longest-first.
     pub fn register(&mut self, secret: SecretString) {
-        if secret.expose_secret().is_empty() {
+        let raw = secret.expose_secret();
+        if raw.is_empty() {
+            return;
+        }
+        let json_escaped = serde_json::to_string(raw)
+            .ok()
+            .and_then(|quoted| {
+                quoted
+                    .strip_prefix('"')?
+                    .strip_suffix('"')
+                    .map(str::to_owned)
+            })
+            .filter(|escaped| escaped != raw && !escaped.is_empty());
+
+        self.push_unique(secret);
+        if let Some(escaped) = json_escaped {
+            self.push_unique(SecretString::from(escaped));
+        }
+        self.secrets
+            .sort_by_key(|item| Reverse(item.expose_secret().len()));
+    }
+
+    fn push_unique(&mut self, secret: SecretString) {
+        let needle = secret.expose_secret();
+        if self
+            .secrets
+            .iter()
+            .any(|existing| existing.expose_secret() == needle)
+        {
             return;
         }
         self.secrets.push(secret);
-        self.secrets
-            .sort_by_key(|secret| std::cmp::Reverse(secret.expose_secret().len()));
     }
 
-    /// Replaces all registered secrets found in `input` with `[REDACTED]`.
+    /// Extends this redactor with all secrets registered in `other`.
+    pub fn merge_from(&mut self, other: &Self) {
+        for secret in &other.secrets {
+            self.push_unique(secret.clone());
+        }
+        self.secrets
+            .sort_by_key(|item| Reverse(item.expose_secret().len()));
+    }
+
+    /// Replaces all registered secrets found in `input` with `[REDACTED]` in a
+    /// single pass after merging overlapping match intervals (preventing partial
+    /// suffix leaks when two registered secrets overlap in `input`).
     #[must_use]
     pub fn redact(&self, input: &str) -> String {
-        let mut output = input.to_owned();
+        if self.secrets.is_empty() || input.is_empty() {
+            return input.to_owned();
+        }
+
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for secret in &self.secrets {
             let needle = secret.expose_secret();
-            if !needle.is_empty() && output.contains(needle) {
-                output = output.replace(needle, "[REDACTED]");
+            if needle.is_empty() || needle.len() > input.len() {
+                continue;
+            }
+            for (start, matched) in input.match_indices(needle) {
+                spans.push((start, start + matched.len()));
             }
         }
+        if spans.is_empty() {
+            return input.to_owned();
+        }
+
+        spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+            } else {
+                merged.push((start, end));
+            }
+        }
+
+        let mut output = String::with_capacity(input.len());
+        let mut cursor = 0_usize;
+        for (start, end) in merged {
+            output.push_str(&input[cursor..start]);
+            output.push_str("[REDACTED]");
+            cursor = end;
+        }
+        output.push_str(&input[cursor..]);
         output
     }
 
@@ -57,6 +130,84 @@ impl SecretRedactor {
         self.secrets
             .first()
             .map_or(0, |secret| secret.expose_secret().len())
+    }
+}
+
+/// Cheaply cloneable, live-updating handle to a shared [`SecretRedactor`].
+///
+/// Uses an atomic `Arc<SecretRedactor>` swap inside a synchronous `RwLock` so
+/// synchronous sinks (`WireTracer`, `TwoHopDebugLog`) and async components
+/// (`AcpServer`, `McpBrokerService`, `ElicitationBroker`, `ClientFsBridge`)
+/// always observe newly resolved MCP credentials and ephemeral broker tokens
+/// in $O(1)$ read time without cloning the secret vector.
+#[derive(Clone)]
+pub struct SharedRedactor {
+    inner: Arc<RwLock<Arc<SecretRedactor>>>,
+}
+
+impl Default for SharedRedactor {
+    fn default() -> Self {
+        Self::new(SecretRedactor::new())
+    }
+}
+
+impl From<SecretRedactor> for SharedRedactor {
+    fn from(redactor: SecretRedactor) -> Self {
+        Self::new(redactor)
+    }
+}
+
+impl fmt::Debug for SharedRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snap = self.snapshot();
+        f.debug_struct("SharedRedactor")
+            .field("registered_count", &snap.secrets.len())
+            .finish()
+    }
+}
+
+impl SharedRedactor {
+    /// Creates a new [`SharedRedactor`] initialized with `initial`.
+    #[must_use]
+    pub fn new(initial: SecretRedactor) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Arc::new(initial))),
+        }
+    }
+
+    /// Registers a new secret into the shared redactor so all holders observe it immediately.
+    pub fn register(&self, secret: SecretString) {
+        if secret.expose_secret().is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut updated = (**guard).clone();
+        updated.register(secret);
+        *guard = Arc::new(updated);
+    }
+
+    /// Merges all secrets from `other` into the shared redactor.
+    pub fn merge_from(&self, other: &SecretRedactor) {
+        if other.secrets.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut updated = (**guard).clone();
+        updated.merge_from(other);
+        *guard = Arc::new(updated);
+    }
+
+    /// Returns a cheap `Arc` snapshot of the current [`SecretRedactor`].
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<SecretRedactor> {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard)
+    }
+
+    /// Redacts all registered secrets currently known to this shared handle.
+    #[must_use]
+    pub fn redact(&self, input: &str) -> String {
+        self.snapshot().redact(input)
     }
 }
 
@@ -171,7 +322,7 @@ pub trait WireTraceSink: Send + Sync {
 pub struct WireTracer {
     enabled: bool,
     max_line_bytes: usize,
-    redactor: SecretRedactor,
+    redactor: SharedRedactor,
     sink: Option<Arc<dyn WireTraceSink>>,
 }
 
@@ -191,7 +342,7 @@ impl WireTracer {
     pub fn new(
         enabled: bool,
         max_line_bytes: usize,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
     ) -> Result<Self, CoreError> {
         if max_line_bytes == 0 {
             return Err(CoreError::InvalidConfig(
@@ -201,9 +352,15 @@ impl WireTracer {
         Ok(Self {
             enabled,
             max_line_bytes,
-            redactor,
+            redactor: redactor.into(),
             sink: None,
         })
+    }
+
+    /// Returns a clone of the shared live [`SharedRedactor`] backing this tracer.
+    #[must_use]
+    pub fn shared_redactor(&self) -> SharedRedactor {
+        self.redactor.clone()
     }
 
     /// Attaches an optional [`WireTraceSink`] (used by opt-in `--debug-log`).
@@ -367,5 +524,38 @@ mod tests {
         // Debug representation must stay opaque.
         let dbg_str = format!("{:?}", StreamingRedactor::new(base));
         assert!(!dbg_str.contains(secret));
+    }
+
+    #[test]
+    fn stage2_overlapping_secrets_json_escaped_and_shared_redactor_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut r = SecretRedactor::new();
+        r.register(SecretString::from("abcd".to_owned()));
+        r.register(SecretString::from("cdef".to_owned()));
+        assert_eq!(r.redact("abcdef"), "[REDACTED]");
+        assert_eq!(r.redact("prefix abcdef suffix"), "prefix [REDACTED] suffix");
+
+        // JSON-escaped secrets (containing quotes/backslashes) are also redacted.
+        let tricky = "sec\"ret\\line";
+        r.register(SecretString::from(tricky.to_owned()));
+        let json_payload = serde_json::json!({ "token": tricky }).to_string();
+        let redacted_json = r.redact(&json_payload);
+        assert!(!redacted_json.contains("sec"));
+        assert!(redacted_json.contains("[REDACTED]"));
+
+        // SharedRedactor propagates newly registered secrets to WireTracer immediately.
+        let shared = SharedRedactor::new(r);
+        let tracer = WireTracer::new(true, 256, shared.clone())?;
+        shared.register(SecretString::from("late-resolved-token-9999".to_owned()));
+        let frame = tracer
+            .format_frame(
+                "mcp",
+                WireDirection::Outbound,
+                "Bearer late-resolved-token-9999",
+            )
+            .ok_or("expected enabled frame")?;
+        assert!(!frame.contains("late-resolved-token-9999"));
+        assert!(frame.contains("[REDACTED]"));
+        Ok(())
     }
 }

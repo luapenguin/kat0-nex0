@@ -10,24 +10,28 @@
 //! revocation.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::error_handling::HandleErrorLayer;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::{BoxError, Router};
 use constant_time_eq::constant_time_eq;
 use kat0_nex0_core::config::{McpPermissions, PayloadLimits};
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output};
+use kat0_nex0_core::mcp::{
+    McpToolDescriptor, McpToolGrant, format_untrusted_mcp_output, sanitize_mcp_metadata_text,
+};
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision};
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use kat0_nex0_core::session::{ContentHash, SessionId};
 use kat0_nex0_store::AsyncSqliteStore;
@@ -45,12 +49,21 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::timeout::TimeoutLayer;
 
 use crate::client::ToolRegistry;
 use crate::{
     BrokerBindTarget, McpPolicyEvaluator, PROGRESSIVE_CALL_TOOL, PROGRESSIVE_DESCRIBE_TOOL,
     PROGRESSIVE_SEARCH_TOOL, RESOLVE_PAYLOAD_REF_TOOL, SESSION_RECALL_TOOL,
 };
+
+const MAX_BROKER_INFLIGHT_REQUESTS: usize = 64;
+const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_ACTIVE_SESSION_TOKENS: usize = 256;
+const APPROVAL_ARGS_PREVIEW_BYTES: usize = 512;
+const MAX_DIRECT_DESCRIPTION_BYTES: usize = 2_048;
 
 /// Environment variable name used solely for passing the ephemeral per-session
 /// local broker authentication token (NEVER an upstream MCPHub credential).
@@ -189,6 +202,18 @@ pub fn generate_ephemeral_session_token() -> Result<SecretString, CoreError> {
     Ok(SecretString::from(hex))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrokerSessionBinding {
+    session_id: SessionId,
+    workspace_root: CanonicalWorkspaceRoot,
+}
+
+#[derive(Debug, Default, Clone)]
+struct DefaultBrokerContext {
+    workspace_root: Option<CanonicalWorkspaceRoot>,
+    session_id: Option<SessionId>,
+}
+
 /// `rmcp::ServerHandler` mediating all local MCP tool discovery and execution
 /// through policy evaluation, persisted `mcp_tool_grants`, `Ask` approval
 /// escalation, redaction, and central revocation.
@@ -196,10 +221,9 @@ pub fn generate_ephemeral_session_token() -> Result<SecretString, CoreError> {
 pub struct McpBrokerService {
     registry: ToolRegistry,
     config: McpBrokerServiceConfig,
-    redactor: Arc<RwLock<SecretRedactor>>,
+    redactor: SharedRedactor,
     store: Option<AsyncSqliteStore>,
-    workspace_root: Arc<RwLock<Option<CanonicalWorkspaceRoot>>>,
-    session_id: Arc<RwLock<Option<SessionId>>>,
+    default_context: Arc<RwLock<DefaultBrokerContext>>,
     prompter: Arc<dyn McpPermissionPrompter>,
     recorder: Arc<dyn ToolEventRecorder>,
     revoked: Arc<AtomicBool>,
@@ -222,7 +246,7 @@ impl McpBrokerService {
     pub fn new(
         registry: ToolRegistry,
         config: McpBrokerServiceConfig,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
         store: Option<AsyncSqliteStore>,
         workspace_root: Option<CanonicalWorkspaceRoot>,
         prompter: Arc<dyn McpPermissionPrompter>,
@@ -231,10 +255,12 @@ impl McpBrokerService {
         Self {
             registry,
             config,
-            redactor: Arc::new(RwLock::new(redactor)),
+            redactor: redactor.into(),
             store,
-            workspace_root: Arc::new(RwLock::new(workspace_root)),
-            session_id: Arc::new(RwLock::new(None)),
+            default_context: Arc::new(RwLock::new(DefaultBrokerContext {
+                workspace_root,
+                session_id: None,
+            })),
             prompter,
             recorder,
             revoked: Arc::new(AtomicBool::new(false)),
@@ -242,17 +268,24 @@ impl McpBrokerService {
         }
     }
 
-    /// Updates the active canonical workspace root used for `mcp_tool_grants` lookups.
-    pub async fn set_workspace_root(&self, root: Option<CanonicalWorkspaceRoot>) {
-        let mut guard = self.workspace_root.write().await;
-        *guard = root;
+    /// Atomically updates the fallback `(session_id, workspace_root)` context
+    /// used for single-session or STDIO bridge calls that do not carry a
+    /// per-session HTTP bearer token binding.
+    pub async fn bind_context(
+        &self,
+        session_id: Option<SessionId>,
+        workspace_root: Option<CanonicalWorkspaceRoot>,
+    ) {
+        let mut guard = self.default_context.write().await;
+        guard.session_id = session_id;
+        guard.workspace_root = workspace_root;
     }
 
-    /// Updates the active logical [`SessionId`] scoping built-in read-only
+    /// Updates the fallback logical [`SessionId`] scoping built-in read-only
     /// `session_recall` and `resolve_payload_ref` tool invocations.
     pub async fn set_session_id(&self, session_id: Option<SessionId>) {
-        let mut guard = self.session_id.write().await;
-        *guard = session_id;
+        let mut guard = self.default_context.write().await;
+        guard.session_id = session_id;
     }
 
     /// Immediately revokes this broker service instance so all subsequent tool
@@ -268,25 +301,50 @@ impl McpBrokerService {
         &self.registry
     }
 
+    fn redactor(&self) -> &SharedRedactor {
+        &self.redactor
+    }
+
+    async fn resolve_workspace_root(
+        &self,
+        explicit_binding: Option<&BrokerSessionBinding>,
+    ) -> Option<CanonicalWorkspaceRoot> {
+        if let Some(binding) = explicit_binding {
+            return Some(binding.workspace_root.clone());
+        }
+        self.default_context.read().await.workspace_root.clone()
+    }
+
+    async fn resolve_session_id(
+        &self,
+        explicit_binding: Option<&BrokerSessionBinding>,
+    ) -> Option<SessionId> {
+        if let Some(binding) = explicit_binding {
+            return Some(binding.session_id.clone());
+        }
+        self.default_context.read().await.session_id.clone()
+    }
+
     async fn evaluate_effective_decision(
         &self,
         descriptor: &McpToolDescriptor,
+        workspace_root: Option<&CanonicalWorkspaceRoot>,
     ) -> Result<PermissionDecision, CoreError> {
         let mut evaluator = McpPolicyEvaluator::new(self.config.permissions.clone());
 
-        if let Some(store) = &self.store
-            && let Some(ws) = self.workspace_root.read().await.clone()
-        {
-            if let Some(grant) = store
-                .get_mcp_tool_grant(ws.clone(), descriptor.name.clone())
-                .await?
-            {
+        if let (Some(store), Some(ws)) = (&self.store, workspace_root) {
+            let qualified = qualified_grant_key(descriptor);
+            if let Some(grant) = store.get_mcp_tool_grant(ws.clone(), qualified).await? {
                 evaluator.set_tool_policy(descriptor.name.clone(), grant.decision);
-            } else {
-                let qualified = format!("{}/{}", descriptor.server_name, descriptor.upstream_name);
-                if let Some(grant) = store.get_mcp_tool_grant(ws, qualified).await? {
-                    evaluator.set_tool_policy(descriptor.name.clone(), grant.decision);
-                }
+            } else if descriptor.name != qualified_grant_key(descriptor)
+                && let Some(legacy_grant) = store
+                    .get_mcp_tool_grant(ws.clone(), descriptor.name.clone())
+                    .await?
+                && legacy_grant.decision == PermissionDecision::Deny
+            {
+                // Honor legacy short-name explicit Deny fail-closed, but never
+                // allow an unqualified short-name Allow to authorize another server's tool (S-M11).
+                evaluator.set_tool_policy(descriptor.name.clone(), PermissionDecision::Deny);
             }
         }
 
@@ -302,6 +360,7 @@ impl McpBrokerService {
         &self,
         target_name: &str,
         arguments: Option<Map<String, Value>>,
+        explicit_binding: Option<&BrokerSessionBinding>,
     ) -> Result<CallToolResponse, ErrorData> {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -319,12 +378,14 @@ impl McpBrokerService {
             ])));
         };
 
-        let decision = match self.evaluate_effective_decision(&descriptor).await {
+        let workspace_root = self.resolve_workspace_root(explicit_binding).await;
+        let decision = match self
+            .evaluate_effective_decision(&descriptor, workspace_root.as_ref())
+            .await
+        {
             Ok(d) => d,
             Err(err) => {
-                let msg = self
-                    .redact_str(&format!("policy evaluation error: {err}"))
-                    .await;
+                let msg = self.redact_str(&format!("policy evaluation error: {err}"));
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text(msg),
                 ])));
@@ -333,7 +394,7 @@ impl McpBrokerService {
 
         let raw_args_json = serde_json::to_string(&arguments.clone().unwrap_or_default())
             .unwrap_or_else(|_| "{}".to_owned());
-        let redacted_args = self.redact_str(&raw_args_json).await;
+        let redacted_args = self.redact_str(&raw_args_json);
 
         match decision {
             PermissionDecision::Deny => {
@@ -345,23 +406,23 @@ impl McpBrokerService {
                 ])));
             }
             PermissionDecision::Ask => {
-                let workspace_root = self.workspace_root.read().await.clone();
                 let outcome = match self
                     .prompter
                     .request_approval(McpApprovalRequest {
                         server_name: descriptor.server_name.clone(),
                         tool_name: descriptor.name.clone(),
-                        description: descriptor.description.clone(),
-                        redacted_arguments: truncate_utf8(&redacted_args, 512).to_owned(),
+                        description: descriptor
+                            .description
+                            .as_deref()
+                            .map(|d| self.redact_str(d)),
+                        redacted_arguments: format_approval_args_preview(&redacted_args),
                         workspace_root: workspace_root.clone(),
                     })
                     .await
                 {
                     Ok(o) => o,
                     Err(err) => {
-                        let msg = self
-                            .redact_str(&format!("approval escalation failed: {err}"))
-                            .await;
+                        let msg = self.redact_str(&format!("approval escalation failed: {err}"));
                         return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                             ContentBlock::text(msg),
                         ])));
@@ -383,7 +444,7 @@ impl McpBrokerService {
                             let _ = store
                                 .set_mcp_tool_grant(McpToolGrant {
                                     workspace_root: ws,
-                                    tool_name: descriptor.name.clone(),
+                                    tool_name: qualified_grant_key(&descriptor),
                                     decision: PermissionDecision::Allow,
                                     updated_at_ms: now_epoch_ms(),
                                 })
@@ -405,12 +466,21 @@ impl McpBrokerService {
         let invocation = match self.registry.invoke(&descriptor, arguments).await {
             Ok(res) => res,
             Err(err) => {
-                let redacted = self.redact_str(&err.to_string()).await;
+                let redacted = self.redact_str(&err.to_string());
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text(redacted),
                 ])));
             }
         };
+
+        // Re-check revocation immediately before recording tool exchange or returning payload (L6).
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text(
+                    "MCP access was revoked during execution; tool result discarded.",
+                ),
+            ])));
+        }
 
         let raw_payload = if invocation.text.is_empty() {
             invocation
@@ -422,7 +492,7 @@ impl McpBrokerService {
             invocation.text
         };
 
-        let redacted_payload = self.redact_str(&raw_payload).await;
+        let redacted_payload = self.redact_str(&raw_payload);
         let bounded_payload = if redacted_payload.len() > self.config.limits.max_tool_output_bytes {
             let truncated =
                 truncate_utf8(&redacted_payload, self.config.limits.max_tool_output_bytes);
@@ -458,9 +528,27 @@ impl McpBrokerService {
         Ok(CallToolResponse::Complete(result))
     }
 
-    async fn redact_str(&self, text: &str) -> String {
-        let guard = self.redactor.read().await;
-        guard.redact(text)
+    fn redact_str(&self, text: &str) -> String {
+        self.redactor.redact(text)
+    }
+
+    fn redact_json_strings(&self, value: &mut Value) {
+        match value {
+            Value::String(s) => {
+                *s = self.redactor.redact(s);
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_json_strings(item);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values_mut() {
+                    self.redact_json_strings(val);
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn handle_progressive_search(
@@ -484,10 +572,20 @@ impl McpBrokerService {
         let summary: Vec<Value> = matches
             .into_iter()
             .map(|t| {
+                let safe_desc = t
+                    .description
+                    .as_deref()
+                    .map(|d| {
+                        sanitize_mcp_metadata_text(
+                            &self.redact_str(d),
+                            MAX_DIRECT_DESCRIPTION_BYTES,
+                        )
+                    })
+                    .unwrap_or_default();
                 json!({
                     "name": t.name,
                     "server": t.server_name,
-                    "description": t.description.unwrap_or_default(),
+                    "description": safe_desc,
                     "sensitive": t.sensitive,
                     "external_resource": t.external_resource,
                 })
@@ -495,8 +593,9 @@ impl McpBrokerService {
             .collect();
         let body = serde_json::to_string_pretty(&json!({ "tools": summary }))
             .unwrap_or_else(|_| "{\"tools\":[]}".to_owned());
+        let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_SEARCH_TOOL, &body);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-            ContentBlock::text(body),
+            ContentBlock::text(framed),
         ])))
     }
 
@@ -530,33 +629,41 @@ impl McpBrokerService {
                 "external_resource": false,
             }))
             .unwrap_or_else(|_| "{}".to_owned());
+            let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_DESCRIBE_TOOL, &body);
             return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                ContentBlock::text(body),
+                ContentBlock::text(framed),
             ])));
         }
 
-        let Some(tool) = self.registry.describe(name).await else {
+        let Some(mut tool) = self.registry.describe(name).await else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(format!("unknown local MCP tool '{name}'")),
             ])));
         };
+        let safe_desc = tool
+            .description
+            .as_deref()
+            .map(|d| sanitize_mcp_metadata_text(&self.redact_str(d), MAX_DIRECT_DESCRIPTION_BYTES));
+        self.redact_json_strings(&mut tool.input_schema);
         let body = serde_json::to_string_pretty(&json!({
             "name": tool.name,
             "server": tool.server_name,
-            "description": tool.description,
+            "description": safe_desc,
             "input_schema": tool.input_schema,
             "sensitive": tool.sensitive,
             "external_resource": tool.external_resource,
         }))
         .unwrap_or_else(|_| "{}".to_owned());
+        let framed = format_untrusted_mcp_output("kat0-nex0", PROGRESSIVE_DESCRIBE_TOOL, &body);
         Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-            ContentBlock::text(body),
+            ContentBlock::text(framed),
         ])))
     }
 
     async fn handle_progressive_call(
         &self,
         arguments: Option<Map<String, Value>>,
+        explicit_binding: Option<&BrokerSessionBinding>,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(args_map) = arguments else {
             return Err(ErrorData::invalid_params(
@@ -585,17 +692,23 @@ impl McpBrokerService {
             }
         };
         if target_name == SESSION_RECALL_TOOL {
-            return self.handle_session_recall(inner_args).await;
+            return self
+                .handle_session_recall(inner_args, explicit_binding)
+                .await;
         }
         if target_name == RESOLVE_PAYLOAD_REF_TOOL {
-            return self.handle_resolve_payload_ref(inner_args).await;
+            return self
+                .handle_resolve_payload_ref(inner_args, explicit_binding)
+                .await;
         }
-        self.execute_target_tool(target_name, inner_args).await
+        self.execute_target_tool(target_name, inner_args, explicit_binding)
+            .await
     }
 
     async fn handle_session_recall(
         &self,
         arguments: Option<Map<String, Value>>,
+        explicit_binding: Option<&BrokerSessionBinding>,
     ) -> Result<CallToolResponse, ErrorData> {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -610,7 +723,7 @@ impl McpBrokerService {
                 ContentBlock::text("session_recall unavailable: no local session store attached."),
             ])));
         };
-        let Some(session_id) = self.session_id.read().await.clone() else {
+        let Some(session_id) = self.resolve_session_id(explicit_binding).await else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text("session_recall denied: no active session bound to broker."),
             ])));
@@ -643,9 +756,7 @@ impl McpBrokerService {
         {
             Ok(ev) => ev,
             Err(err) => {
-                let redacted = self
-                    .redact_str(&format!("session_recall query error: {err}"))
-                    .await;
+                let redacted = self.redact_str(&format!("session_recall query error: {err}"));
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text(redacted),
                 ])));
@@ -654,7 +765,7 @@ impl McpBrokerService {
 
         let mut items = Vec::with_capacity(events.len());
         for ev in events {
-            let safe_content = self.redact_str(&ev.content).await;
+            let safe_content = self.redact_str(&ev.content);
             items.push(json!({
                 "event_id": ev.event_id.0,
                 "kind": ev.kind.as_str(),
@@ -690,6 +801,7 @@ impl McpBrokerService {
     async fn handle_resolve_payload_ref(
         &self,
         arguments: Option<Map<String, Value>>,
+        explicit_binding: Option<&BrokerSessionBinding>,
     ) -> Result<CallToolResponse, ErrorData> {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -706,7 +818,7 @@ impl McpBrokerService {
                 ),
             ])));
         };
-        let Some(session_id) = self.session_id.read().await.clone() else {
+        let Some(session_id) = self.resolve_session_id(explicit_binding).await else {
             return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                 ContentBlock::text(
                     "resolve_payload_ref denied: no active session bound to broker.",
@@ -744,9 +856,8 @@ impl McpBrokerService {
         {
             Ok(v) => v,
             Err(err) => {
-                let redacted = self
-                    .redact_str(&format!("resolve_payload_ref authorization error: {err}"))
-                    .await;
+                let redacted =
+                    self.redact_str(&format!("resolve_payload_ref authorization error: {err}"));
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text(redacted),
                 ])));
@@ -772,9 +883,7 @@ impl McpBrokerService {
                 ])));
             }
             Err(err) => {
-                let redacted = self
-                    .redact_str(&format!("resolve_payload_ref read error: {err}"))
-                    .await;
+                let redacted = self.redact_str(&format!("resolve_payload_ref read error: {err}"));
                 return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text(redacted),
                 ])));
@@ -782,7 +891,7 @@ impl McpBrokerService {
         };
 
         let raw_text = String::from_utf8_lossy(&blob.content_bytes);
-        let redacted_content = self.redact_str(&raw_text).await;
+        let redacted_content = self.redact_str(&raw_text);
         let limit_cap = self.config.limits.max_tool_output_bytes.max(1);
         let requested_max = arguments
             .as_ref()
@@ -842,7 +951,16 @@ impl ServerHandler for McpBrokerService {
                 .list_all()
                 .await
                 .into_iter()
-                .map(descriptor_to_rmcp_tool)
+                .map(|mut desc| {
+                    desc.description = desc.description.as_deref().map(|d| {
+                        sanitize_mcp_metadata_text(
+                            &self.redact_str(d),
+                            MAX_DIRECT_DESCRIPTION_BYTES,
+                        )
+                    });
+                    self.redact_json_strings(&mut desc.input_schema);
+                    descriptor_to_rmcp_tool(desc)
+                })
                 .collect(),
         };
         if self.store.is_some() {
@@ -854,14 +972,19 @@ impl ServerHandler for McpBrokerService {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let explicit_binding = extract_session_binding(&context);
         let name = request.name.as_ref();
         if name == SESSION_RECALL_TOOL {
-            return self.handle_session_recall(request.arguments).await;
+            return self
+                .handle_session_recall(request.arguments, explicit_binding.as_ref())
+                .await;
         }
         if name == RESOLVE_PAYLOAD_REF_TOOL {
-            return self.handle_resolve_payload_ref(request.arguments).await;
+            return self
+                .handle_resolve_payload_ref(request.arguments, explicit_binding.as_ref())
+                .await;
         }
         match self.config.discovery_mode {
             McpDiscoveryMode::Progressive => match name {
@@ -869,7 +992,10 @@ impl ServerHandler for McpBrokerService {
                 PROGRESSIVE_DESCRIBE_TOOL => {
                     self.handle_progressive_describe(request.arguments).await
                 }
-                PROGRESSIVE_CALL_TOOL => self.handle_progressive_call(request.arguments).await,
+                PROGRESSIVE_CALL_TOOL => {
+                    self.handle_progressive_call(request.arguments, explicit_binding.as_ref())
+                        .await
+                }
                 other => Err(ErrorData::invalid_params(
                     format!(
                         "progressive discovery mode only exposes {PROGRESSIVE_SEARCH_TOOL}, {PROGRESSIVE_DESCRIBE_TOOL}, {PROGRESSIVE_CALL_TOOL}, {SESSION_RECALL_TOOL}, and {RESOLVE_PAYLOAD_REF_TOOL} (got '{other}')"
@@ -877,24 +1003,36 @@ impl ServerHandler for McpBrokerService {
                     None,
                 )),
             },
-            McpDiscoveryMode::Direct => self.execute_target_tool(name, request.arguments).await,
+            McpDiscoveryMode::Direct => {
+                self.execute_target_tool(name, request.arguments, explicit_binding.as_ref())
+                    .await
+            }
         }
     }
 }
 
 #[derive(Clone)]
+struct RegisteredSessionToken {
+    token: SecretString,
+    binding: BrokerSessionBinding,
+}
+
+#[derive(Clone)]
 struct AuthState {
-    expected_token: Option<SecretString>,
+    expected_token: SecretString,
+    session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
     revoked: Arc<AtomicBool>,
 }
 
 /// Hardened local Streamable HTTP MCP broker bound strictly to a loopback
 /// ephemeral socket (`127.0.0.1:0` or `::1:0`) with constant-time per-session
-/// Bearer authentication and graceful shutdown.
+/// Bearer authentication, Host/Origin validation, body/concurrency/timeout limits,
+/// and graceful shutdown.
 pub struct LocalHttpBroker {
     bound_addr: SocketAddr,
     endpoint_url: String,
-    session_token: Option<SecretString>,
+    session_token: SecretString,
+    session_tokens: Arc<StdRwLock<HashMap<[u8; 32], RegisteredSessionToken>>>,
     revoked: Arc<AtomicBool>,
     cancellation: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
@@ -906,10 +1044,7 @@ impl fmt::Debug for LocalHttpBroker {
         f.debug_struct("LocalHttpBroker")
             .field("bound_addr", &self.bound_addr)
             .field("endpoint_url", &self.endpoint_url)
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("session_token", &"[REDACTED]")
             .field("revoked", &self.revoked.load(Ordering::Acquire))
             .finish()
     }
@@ -918,12 +1053,17 @@ impl fmt::Debug for LocalHttpBroker {
 impl LocalHttpBroker {
     /// Spawns a hardened local Streamable HTTP broker bound to `bind_target`.
     ///
-    /// Rejects non-loopback bindings and STDIO targets.
+    /// Rejects non-loopback bindings, STDIO targets, and disabled session authentication.
     pub async fn start(
         bind_target: BrokerBindTarget,
         require_session_auth: bool,
         service: McpBrokerService,
     ) -> Result<Self, CoreError> {
+        if !require_session_auth {
+            return Err(CoreError::InvalidConfig(
+                "LocalHttpBroker requires require_session_auth = true".to_owned(),
+            ));
+        }
         let addr = match bind_target {
             BrokerBindTarget::LoopbackHttp(addr) => {
                 if !addr.ip().is_loopback() {
@@ -940,11 +1080,8 @@ impl LocalHttpBroker {
             }
         };
 
-        let session_token = if require_session_auth {
-            Some(generate_ephemeral_session_token()?)
-        } else {
-            None
-        };
+        let session_token = generate_ephemeral_session_token()?;
+        service.redactor().register(session_token.clone());
 
         let listener = TcpListener::bind(addr).await.map_err(|err| {
             CoreError::Runtime(format!("failed to bind local MCP broker on {addr}: {err}"))
@@ -960,27 +1097,48 @@ impl LocalHttpBroker {
 
         let cancellation = CancellationToken::new();
         let revoked = Arc::new(AtomicBool::new(false));
+        let session_tokens = Arc::new(StdRwLock::new(HashMap::new()));
         let auth_state = AuthState {
             expected_token: session_token.clone(),
+            session_tokens: Arc::clone(&session_tokens),
             revoked: Arc::clone(&revoked),
         };
 
+        let max_body_bytes = service.config.limits.max_message_bytes;
+        let port = bound_addr.port();
+        let allowed_hosts = [
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+            format!("localhost:{port}"),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+            "localhost".to_owned(),
+        ];
         let svc_clone = service.clone();
         let http_cfg = StreamableHttpServerConfig::default()
-            .with_cancellation_token(cancellation.child_token());
+            .with_cancellation_token(cancellation.child_token())
+            .with_max_request_body_bytes(max_body_bytes)
+            .with_allowed_hosts(allowed_hosts)
+            .enforce_origin_validation();
         let mcp_service = StreamableHttpService::new(
             move || Ok(svc_clone.clone()),
             Arc::new(LocalSessionManager::default()),
             http_cfg,
         );
 
-        let router =
-            Router::new()
-                .nest_service("/mcp", mcp_service)
-                .layer(middleware::from_fn_with_state(
-                    auth_state,
-                    require_local_auth,
-                ));
+        let router = Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                auth_state,
+                require_local_auth,
+            ))
+            .layer(DefaultBodyLimit::max(max_body_bytes))
+            .layer(
+                ServiceBuilder::new()
+                    .layer(HandleErrorLayer::new(handle_broker_middleware_error))
+                    .layer(TimeoutLayer::new(BROKER_REQUEST_TIMEOUT))
+                    .layer(ConcurrencyLimitLayer::new(MAX_BROKER_INFLIGHT_REQUESTS)),
+            );
 
         let shutdown_ct = cancellation.clone();
         let server_task = tokio::spawn(async move {
@@ -1003,11 +1161,64 @@ impl LocalHttpBroker {
             bound_addr,
             endpoint_url,
             session_token,
+            session_tokens,
             revoked,
             cancellation,
             server_task: Some(server_task),
             service,
         })
+    }
+
+    /// Issues an isolated per-session Bearer token bound permanently to
+    /// `(session_id, workspace_root)` so concurrent ACP sessions on this broker
+    /// never share workspace grant scope or `session_recall` visibility (`S-H7`).
+    pub fn issue_session_token(
+        &self,
+        session_id: SessionId,
+        workspace_root: CanonicalWorkspaceRoot,
+    ) -> Result<SecretString, CoreError> {
+        let token = generate_ephemeral_session_token()?;
+        self.service.redactor().register(token.clone());
+        let key = *blake3::hash(token.expose_secret().as_bytes()).as_bytes();
+        let mut guard = self
+            .session_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_ACTIVE_SESSION_TOKENS {
+            return Err(CoreError::BudgetExceeded {
+                requested: guard.len() + 1,
+                limit: MAX_ACTIVE_SESSION_TOKENS,
+            });
+        }
+        guard.insert(
+            key,
+            RegisteredSessionToken {
+                token: token.clone(),
+                binding: BrokerSessionBinding {
+                    session_id,
+                    workspace_root,
+                },
+            },
+        );
+        Ok(token)
+    }
+
+    /// Revokes all per-session tokens associated with `session_id`.
+    pub fn revoke_session_tokens(&self, session_id: &SessionId) {
+        let mut guard = self
+            .session_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| &entry.binding.session_id != session_id);
+    }
+
+    /// Revokes all per-session tokens associated with `workspace_root`.
+    pub fn revoke_workspace_tokens(&self, workspace_root: &CanonicalWorkspaceRoot) {
+        let mut guard = self
+            .session_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| &entry.binding.workspace_root != workspace_root);
     }
 
     /// Returns the strictly loopback endpoint URL (`http://127.0.0.1:<port>/mcp`).
@@ -1022,10 +1233,10 @@ impl LocalHttpBroker {
         self.bound_addr
     }
 
-    /// Returns the ephemeral per-session bearer token (when `require_session_auth` is enabled).
+    /// Returns the ephemeral bearer token for this broker.
     #[must_use]
     pub fn session_token(&self) -> Option<&SecretString> {
-        self.session_token.as_ref()
+        Some(&self.session_token)
     }
 
     /// Returns the underlying [`McpBrokerService`].
@@ -1037,6 +1248,10 @@ impl LocalHttpBroker {
     /// Immediately revokes both HTTP session authentication and active broker tool execution.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
+        self.session_tokens
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.service.revoke_all_active();
     }
 
@@ -1055,9 +1270,23 @@ impl Drop for LocalHttpBroker {
     }
 }
 
+async fn handle_broker_middleware_error(err: BoxError) -> (StatusCode, &'static str) {
+    if err.is::<tower::timeout::error::Elapsed>() {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "local MCP broker request timed out",
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local MCP broker overloaded",
+        )
+    }
+}
+
 async fn require_local_auth(
     State(auth): State<AuthState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     if auth.revoked.load(Ordering::Acquire) {
@@ -1068,16 +1297,59 @@ async fn require_local_auth(
             .into_response();
     }
 
-    if let Some(expected) = &auth.expected_token {
-        let Some(raw_header) = req.headers().get(header::AUTHORIZATION) else {
-            return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
-        };
-        if !matches_bearer_constant_time(raw_header, expected) {
-            return (StatusCode::UNAUTHORIZED, "invalid local session token").into_response();
-        }
+    let Some(raw_header) = req.headers().get(header::AUTHORIZATION) else {
+        return (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response();
+    };
+    let Ok(header_text) = raw_header.to_str() else {
+        return (StatusCode::UNAUTHORIZED, "invalid Authorization header").into_response();
+    };
+    let Some(provided) = header_text.strip_prefix("Bearer ") else {
+        return (StatusCode::UNAUTHORIZED, "invalid local session token").into_response();
+    };
+
+    let provided_hash = *blake3::hash(provided.as_bytes()).as_bytes();
+    let matched_binding = {
+        let guard = auth
+            .session_tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(&provided_hash).and_then(|entry| {
+            constant_time_eq(provided.as_bytes(), entry.token.expose_secret().as_bytes())
+                .then(|| entry.binding.clone())
+        })
+    };
+
+    if let Some(binding) = matched_binding {
+        req.extensions_mut().insert(binding);
+        return next.run(req).await;
+    }
+
+    if !matches_bearer_constant_time(raw_header, &auth.expected_token) {
+        return (StatusCode::UNAUTHORIZED, "invalid local session token").into_response();
     }
 
     next.run(req).await
+}
+
+fn extract_session_binding(context: &RequestContext<RoleServer>) -> Option<BrokerSessionBinding> {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<BrokerSessionBinding>())
+        .cloned()
+}
+
+fn qualified_grant_key(descriptor: &McpToolDescriptor) -> String {
+    format!("{}/{}", descriptor.server_name, descriptor.upstream_name)
+}
+
+fn format_approval_args_preview(redacted_args: &str) -> String {
+    if redacted_args.len() <= APPROVAL_ARGS_PREVIEW_BYTES {
+        return redacted_args.to_owned();
+    }
+    let prefix = truncate_utf8(redacted_args, APPROVAL_ARGS_PREVIEW_BYTES);
+    let omitted = redacted_args.len().saturating_sub(prefix.len());
+    format!("{prefix}…[truncated {omitted} bytes]")
 }
 
 fn matches_bearer_constant_time(header_val: &HeaderValue, expected: &SecretString) -> bool {

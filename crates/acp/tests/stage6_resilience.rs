@@ -218,7 +218,7 @@ while IFS= read -r line; do
     *'"method":"notifications/initialized"'*)
       ;;
     *'"method":"tools/list"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"local_ping","description":"Local ping tool","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"local_ping","description":"Local ping tool","inputSchema":{{"type":"object","properties":{{}}}},"annotations":{{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}}}]}}}}\n' "$id"
       ;;
     *'"method":"tools/call"'*)
       {call_branch}

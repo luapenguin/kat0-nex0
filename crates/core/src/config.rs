@@ -210,6 +210,12 @@ impl Nex0Config {
                 self.mcp.broker.transport
             )));
         }
+        if !self.mcp.broker.require_session_auth {
+            return Err(CoreError::InvalidConfig(
+                "mcp.broker.require_session_auth must remain true to protect the local loopback broker"
+                    .to_owned(),
+            ));
+        }
         for (name, server) in &self.mcp.servers {
             server.validate(name)?;
         }
@@ -1666,5 +1672,13 @@ url = "http://127.0.0.1:3000/mcp"
 token_command = ["sh", "-c", "echo secret"]
 "#;
         assert!(Nex0Config::from_toml_str(shell_token_cmd).is_err());
+
+        // Stage 2 (L7): broker require_session_auth = false is rejected fail-closed.
+        let disabled_broker_auth = r#"
+schema_version = 2
+[mcp.broker]
+require_session_auth = false
+"#;
+        assert!(Nex0Config::from_toml_str(disabled_broker_auth).is_err());
     }
 }

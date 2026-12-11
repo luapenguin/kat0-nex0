@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kat0_nex0_core::capabilities::NegotiatedClientCapabilities;
-use kat0_nex0_core::elicitation::{ElicitationMode, validate_elicitation_request};
+use kat0_nex0_core::elicitation::{
+    ElicitationMode, redact_elicitation_params, validate_elicitation_request,
+};
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::session::SessionId;
 use kat0_nex0_runtimes::jsonrpc::build_notification;
 use serde_json::{Value, json};
@@ -42,7 +44,7 @@ pub(crate) struct ElicitationBroker {
     rpc: Arc<OutboundClientRpc>,
     out_tx: mpsc::Sender<Value>,
     client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
-    redactor: Arc<RwLock<SecretRedactor>>,
+    redactor: SharedRedactor,
     active: Mutex<HashMap<SessionId, Vec<PendingElicitation>>>,
     next_tracking_id: AtomicU64,
 }
@@ -60,7 +62,7 @@ impl ElicitationBroker {
         rpc: Arc<OutboundClientRpc>,
         out_tx: mpsc::Sender<Value>,
         client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
-        redactor: Arc<RwLock<SecretRedactor>>,
+        redactor: SharedRedactor,
     ) -> Self {
         Self {
             rpc,
@@ -96,15 +98,16 @@ impl ElicitationBroker {
             _ => {}
         }
 
-        // Redact user-facing message and stamp authoritative logical sessionId.
-        let safe_message = self.redactor.read().await.redact(&validated.message);
+        // Redact user-facing message, requestedSchema fields, and URL query/fragment
+        // values (L10), then stamp authoritative logical sessionId.
         if let Some(obj) = params.as_object_mut() {
             obj.insert(
                 "sessionId".to_owned(),
                 Value::String(session_id.as_str().to_owned()),
             );
-            obj.insert("message".to_owned(), Value::String(safe_message));
+            obj.insert("message".to_owned(), Value::String(validated.message));
         }
+        redact_elicitation_params(&mut params, &self.redactor);
 
         let tracking_id = self.next_tracking_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();

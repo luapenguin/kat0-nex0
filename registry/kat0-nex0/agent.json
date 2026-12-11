@@ -38,8 +38,7 @@
         "cmd": "./kat0-nex0",
         "args": [
           "acp"
-        ],
-        "sha256": "1615fcdd15e66ef84320c40fd21c21f2e18d3e8c106a693e7d36ba8efab469c2"
+        ]
       },
       "windows-x86_64": {
         "archive": "https://github.com/luapenguin/kat0-nex0/releases/download/v0.1.0/kat0-nex0-v0.1.0-x86_64-pc-windows-msvc.zip",

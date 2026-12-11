@@ -6,14 +6,17 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kat0_nex0_core::error::CoreError;
-use kat0_nex0_core::mcp::{McpToolDescriptor, validate_local_http_url};
+use kat0_nex0_core::mcp::{
+    McpToolDescriptor, sanitize_mcp_metadata_text, validate_local_http_url, validate_mcp_identifier,
+};
 use kat0_nex0_core::permissions::filter_allowlisted_env;
-use kat0_nex0_core::redaction::SecretRedactor;
+use kat0_nex0_core::redaction::SharedRedactor;
 use kat0_nex0_core::runtime::BoxFuture;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ContentBlock, Implementation, Tool,
@@ -24,12 +27,16 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
+use zeroize::Zeroizing;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_MCP_DESCRIPTION_BYTES: usize = 2_048;
+const MAX_MCP_SCHEMA_BYTES: usize = 16 * 1024;
+const MAX_MCP_SCHEMA_STRING_BYTES: usize = 1_024;
 
 /// Result of executing a single upstream local MCP tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +82,7 @@ pub struct StreamableHttpMcpClient {
     url: String,
     bearer_token: Option<SecretString>,
     http_client: reqwest::Client,
-    redactor: SecretRedactor,
+    redactor: SharedRedactor,
 }
 
 impl fmt::Debug for StreamableHttpMcpClient {
@@ -97,23 +104,42 @@ impl StreamableHttpMcpClient {
         server_name: impl Into<String>,
         url: impl Into<String>,
         bearer_token: Option<SecretString>,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
     ) -> Result<Self, CoreError> {
+        let server_name = validate_mcp_identifier("McpServerName", &server_name.into())?;
         let url_str = url.into();
         let validated = validate_local_http_url(&url_str)?;
 
-        let http_client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .timeout(UPSTREAM_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+
+        // Pin `localhost` strictly to loopback addresses to prevent `/etc/hosts`
+        // or DNS rebinding escapes (L11).
+        if validated
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+        {
+            let port = validated.port_or_known_default().unwrap_or(80);
+            let addrs = [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ];
+            builder = builder.resolve_to_addrs("localhost", &addrs);
+        }
+
+        let http_client = builder
             .build()
             .map_err(|err| CoreError::Runtime(format!("failed to build HTTP client: {err}")))?;
 
         Ok(Self {
-            server_name: server_name.into(),
+            server_name,
             url: validated.to_string(),
             bearer_token,
             http_client,
-            redactor,
+            redactor: redactor.into(),
         })
     }
 
@@ -121,7 +147,8 @@ impl StreamableHttpMcpClient {
         let mut cfg = StreamableHttpClientTransportConfig::with_uri(self.url.clone());
         cfg.allow_stateless = true;
         if let Some(secret) = &self.bearer_token {
-            cfg.auth_header = Some(secret.expose_secret().to_owned());
+            let token_buf = Zeroizing::new(secret.expose_secret().to_owned());
+            cfg.auth_header = Some((*token_buf).clone());
         }
         StreamableHttpClientTransport::with_client(self.http_client.clone(), cfg)
     }
@@ -174,7 +201,16 @@ impl McpUpstreamClient for StreamableHttpMcpClient {
 
             Ok(tools
                 .into_iter()
-                .map(|tool| convert_rmcp_tool(&self.server_name, tool))
+                .filter_map(|tool| match convert_rmcp_tool(&self.server_name, tool) {
+                    Ok(desc) => Some(desc),
+                    Err(err) => {
+                        tracing::warn!(
+                            "rejected invalid MCP tool descriptor from '{}': {err}",
+                            self.server_name
+                        );
+                        None
+                    }
+                })
                 .collect())
         })
     }
@@ -245,7 +281,7 @@ pub struct StdioMcpClient {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     max_line_bytes: usize,
-    redactor: SecretRedactor,
+    redactor: SharedRedactor,
     session: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
 }
 
@@ -269,8 +305,9 @@ impl StdioMcpClient {
         args: Vec<String>,
         env: BTreeMap<String, String>,
         max_line_bytes: usize,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
     ) -> Result<Self, CoreError> {
+        let server_name = validate_mcp_identifier("McpServerName", &server_name.into())?;
         let command = command.into();
         if command.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -283,12 +320,12 @@ impl StdioMcpClient {
             ));
         }
         Ok(Self {
-            server_name: server_name.into(),
+            server_name,
             command,
             args,
             env,
             max_line_bytes,
-            redactor,
+            redactor: redactor.into(),
             session: Mutex::new(None),
         })
     }
@@ -364,7 +401,16 @@ impl McpUpstreamClient for StdioMcpClient {
             match result {
                 Ok(Ok(tools)) => Ok(tools
                     .into_iter()
-                    .map(|tool| convert_rmcp_tool(&self.server_name, tool))
+                    .filter_map(|tool| match convert_rmcp_tool(&self.server_name, tool) {
+                        Ok(desc) => Some(desc),
+                        Err(err) => {
+                            tracing::warn!(
+                                "rejected invalid MCP tool descriptor from '{}': {err}",
+                                self.server_name
+                            );
+                            None
+                        }
+                    })
                     .collect()),
                 Ok(Err(err)) => {
                     if let Some(old) = guard.take() {
@@ -492,7 +538,29 @@ impl ToolRegistry {
 
         for client in self.clients.iter() {
             match client.list_tools().await {
-                Ok(mut tools) => raw_tools.append(&mut tools),
+                Ok(tools) => {
+                    for mut tool in tools {
+                        if let Err(err) =
+                            validate_mcp_identifier("McpServerName", &tool.server_name).and_then(
+                                |_| validate_mcp_identifier("McpToolName", &tool.upstream_name),
+                            )
+                        {
+                            warnings.push(McpDiscoveryWarning {
+                                server_name: client.server_name().to_owned(),
+                                reason: format!(
+                                    "rejected tool '{}' due to invalid identifier: {err}",
+                                    sanitize_mcp_metadata_text(&tool.upstream_name, 64)
+                                ),
+                            });
+                            continue;
+                        }
+                        tool.description = tool
+                            .description
+                            .map(|d| sanitize_mcp_metadata_text(&d, MAX_MCP_DESCRIPTION_BYTES));
+                        tool.input_schema = sanitize_and_bound_schema(tool.input_schema);
+                        raw_tools.push(tool);
+                    }
+                }
                 Err(err) => {
                     warnings.push(McpDiscoveryWarning {
                         server_name: client.server_name().to_owned(),
@@ -597,29 +665,68 @@ fn build_client_info() -> ClientConfig {
     )
 }
 
-fn convert_rmcp_tool(server_name: &str, tool: Tool) -> McpToolDescriptor {
-    let upstream_name = tool.name.to_string();
-    let description = tool.description.map(|d| d.to_string());
-    let input_schema = Value::Object((*tool.input_schema).clone());
+fn convert_rmcp_tool(server_name: &str, tool: Tool) -> Result<McpToolDescriptor, CoreError> {
+    let valid_server = validate_mcp_identifier("McpServerName", server_name)?;
+    let upstream_name = validate_mcp_identifier("McpToolName", tool.name.as_ref())?;
+    let description = tool
+        .description
+        .map(|d| sanitize_mcp_metadata_text(d.as_ref(), MAX_MCP_DESCRIPTION_BYTES));
+    let input_schema = sanitize_and_bound_schema(Value::Object((*tool.input_schema).clone()));
 
+    // Fail closed when upstream tool annotations are absent (S-M2): assume
+    // sensitive and external_resource until explicitly annotated read-only & closed-world.
     let (sensitive, external_resource) = match &tool.annotations {
         Some(ann) => {
             let is_read_only = ann.read_only_hint.unwrap_or(false);
             let is_destructive = ann.destructive_hint.unwrap_or(false);
-            let is_open_world = ann.open_world_hint.unwrap_or(false);
+            let is_open_world = ann.open_world_hint.unwrap_or(true);
             (is_destructive || !is_read_only, is_open_world)
         }
-        None => (false, false),
+        None => (true, true),
     };
 
-    McpToolDescriptor {
-        server_name: server_name.to_owned(),
+    Ok(McpToolDescriptor {
+        server_name: valid_server,
         name: upstream_name.clone(),
         upstream_name,
         description,
         input_schema,
         sensitive,
         external_resource,
+    })
+}
+
+fn sanitize_and_bound_schema(mut schema: Value) -> Value {
+    sanitize_schema_strings(&mut schema);
+    let encoded_len = serde_json::to_string(&schema)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len > MAX_MCP_SCHEMA_BYTES {
+        json!({
+            "type": "object",
+            "description": "[input_schema omitted: exceeds 16 KiB safety limit]"
+        })
+    } else {
+        schema
+    }
+}
+
+fn sanitize_schema_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            *s = sanitize_mcp_metadata_text(s, MAX_MCP_SCHEMA_STRING_BYTES);
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_schema_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                sanitize_schema_strings(val);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -645,5 +752,53 @@ fn convert_call_result(result: CallToolResult) -> McpToolInvocationResult {
         is_error,
         text,
         structured: result.structured_content,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use rmcp::model::ToolAnnotations;
+
+    use super::*;
+
+    #[test]
+    fn stage2_unannotated_tools_fail_closed_and_invalid_names_are_rejected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = Arc::new(serde_json::Map::new());
+        let unannotated = Tool::new(
+            Cow::Borrowed("run_query"),
+            Cow::Borrowed("Run query"),
+            Arc::clone(&schema),
+        );
+        let desc = convert_rmcp_tool("local_hub", unannotated)?;
+        assert!(
+            desc.sensitive,
+            "unannotated tool must default to sensitive=true (S-M2)"
+        );
+        assert!(
+            desc.external_resource,
+            "unannotated tool must default to external_resource=true (S-M2)"
+        );
+
+        let mut safe_tool = Tool::new(
+            Cow::Borrowed("read_status"),
+            Cow::Borrowed("Read"),
+            Arc::clone(&schema),
+        );
+        safe_tool.annotations = Some(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .open_world(false),
+        );
+        let safe_desc = convert_rmcp_tool("local_hub", safe_tool)?;
+        assert!(!safe_desc.sensitive);
+        assert!(!safe_desc.external_resource);
+
+        let bad_tool = Tool::new(Cow::Borrowed("evil/tool\">"), Cow::Borrowed("Bad"), schema);
+        assert!(convert_rmcp_tool("local_hub", bad_tool).is_err());
+        Ok(())
     }
 }

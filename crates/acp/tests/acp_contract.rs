@@ -1666,7 +1666,7 @@ while IFS= read -r line; do
       ;;
     *'"method":"tools/list"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"local_status","description":"Return local workspace status","inputSchema":{"type":"object"}}]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"local_status","description":"Return local workspace status","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}]}}\n' "$id"
       ;;
     *'"method":"tools/call"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')

@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTraceSink};
+use kat0_nex0_core::redaction::{SecretRedactor, SharedRedactor, WireDirection, WireTraceSink};
 use kat0_nex0_core::session::ContentHash;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ pub struct TwoHopDebugLog {
     traces_dir: PathBuf,
     max_file_bytes: u64,
     max_ring_entries: usize,
-    redactor: SecretRedactor,
+    redactor: SharedRedactor,
     inner: Mutex<DebugLogInner>,
 }
 
@@ -92,7 +92,10 @@ impl std::fmt::Debug for TwoHopDebugLog {
 impl TwoHopDebugLog {
     /// Opens or creates the restrictive `0700` traces directory and initializes
     /// a bounded rotating `0600` JSONL inspector.
-    pub fn open(traces_dir: PathBuf, redactor: SecretRedactor) -> Result<Self, CoreError> {
+    pub fn open(
+        traces_dir: PathBuf,
+        redactor: impl Into<SharedRedactor>,
+    ) -> Result<Self, CoreError> {
         Self::open_with_limits(
             traces_dir,
             DEFAULT_MAX_TRACE_FILE_BYTES,
@@ -107,7 +110,7 @@ impl TwoHopDebugLog {
         traces_dir: PathBuf,
         max_file_bytes: u64,
         max_ring_entries: usize,
-        redactor: SecretRedactor,
+        redactor: impl Into<SharedRedactor>,
     ) -> Result<Self, CoreError> {
         if max_file_bytes == 0 || max_ring_entries == 0 {
             return Err(CoreError::InvalidConfig(
@@ -122,7 +125,7 @@ impl TwoHopDebugLog {
             traces_dir,
             max_file_bytes,
             max_ring_entries,
-            redactor,
+            redactor: redactor.into(),
             inner: Mutex::new(DebugLogInner {
                 ring: VecDeque::with_capacity(max_ring_entries.min(512)),
                 active_file_bytes,
@@ -167,7 +170,8 @@ impl TwoHopDebugLog {
 
 impl WireTraceSink for TwoHopDebugLog {
     fn record_frame(&self, channel: &str, direction: WireDirection, payload: &str) {
-        let record = build_sanitized_record(channel, direction, payload, &self.redactor);
+        let redactor_snap = self.redactor.snapshot();
+        let record = build_sanitized_record(channel, direction, payload, &redactor_snap);
         let Ok(mut line) = serde_json::to_string(&record) else {
             return;
         };
