@@ -14,9 +14,9 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
     Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
     NewSessionResponse, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
-    PromptRequest, PromptResponse, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    PromptRequest, PromptResponse, SessionConfigOption, SessionId as AcpSessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionResponse, StopReason, TextContent,
+    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use kat0_nex0_context::{
     HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
@@ -50,7 +50,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use crate::config_options::{SessionSelection, build_config_options};
+use crate::config_options::{CONFIG_ID_MODE, SessionSelection, build_config_options};
 use crate::mcp_bridge::{
     AcpMcpEventRecorder, AcpMcpPrompter, ActiveTurnAttribution, OutboundClientRpc,
 };
@@ -65,12 +65,20 @@ struct ActiveTurn {
     native_session: NativeSessionHandle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnnouncedSessionState {
+    runtime_id: RuntimeId,
+    model_id: String,
+    reasoning: Option<String>,
+    mode: Option<String>,
+}
+
 #[derive(Debug)]
 struct LogicalSessionState {
     cwd: CanonicalWorkspaceRoot,
     selection: SessionSelection,
     native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
-    last_announced_model: Option<(RuntimeId, String, Option<String>)>,
+    last_announced_model: Option<AnnouncedSessionState>,
     turn_in_progress: bool,
     cancel_requested: bool,
     active_turn: Option<ActiveTurn>,
@@ -343,6 +351,7 @@ impl AcpServer {
             "session/new" => self.handle_session_new(params).await,
             "session/load" => self.handle_session_load(out_tx, params).await,
             "session/set_config_option" => self.handle_set_config_option(out_tx, params).await,
+            "session/set_mode" => self.handle_set_mode(out_tx, params).await,
             other => Err(JsonRpcError::new(
                 ERR_METHOD_NOT_FOUND,
                 format!("unsupported ACP method '{other}'"),
@@ -577,6 +586,45 @@ impl AcpServer {
             ));
         };
 
+        let updated_options = self
+            .apply_config_option_mutation(out_tx, raw_session_id, config_id, value)
+            .await?;
+        let resp = SetSessionConfigOptionResponse::new(updated_options);
+        serde_json::to_value(&resp)
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+    }
+
+    async fn handle_set_mode(
+        &self,
+        out_tx: &mpsc::Sender<Value>,
+        params: Value,
+    ) -> Result<Value, JsonRpcError> {
+        let Some(raw_session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "missing string 'sessionId'",
+            ));
+        };
+        let Some(mode_id) = params.get("modeId").and_then(Value::as_str) else {
+            return Err(JsonRpcError::new(
+                ERR_INVALID_PARAMS,
+                "missing string 'modeId'",
+            ));
+        };
+
+        let _ = self
+            .apply_config_option_mutation(out_tx, raw_session_id, CONFIG_ID_MODE, mode_id)
+            .await?;
+        Ok(serde_json::json!({}))
+    }
+
+    async fn apply_config_option_mutation(
+        &self,
+        out_tx: &mpsc::Sender<Value>,
+        raw_session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<SessionConfigOption>, JsonRpcError> {
         let session_id = SessionId::new(raw_session_id)
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let catalog = self.ensure_catalog().await;
@@ -594,7 +642,7 @@ impl AcpServer {
             if session.turn_in_progress || session.active_turn.is_some() {
                 return Err(JsonRpcError::new(
                     ERR_INVALID_PARAMS,
-                    "cannot switch model or runtime while a turn is active; cancel first",
+                    "cannot switch model, mode, or runtime while a turn is active; cancel first",
                 ));
             }
             let mut candidate = session.selection.clone();
@@ -614,7 +662,7 @@ impl AcpServer {
         //    `session/load` across restarts or runtime auto-update), mark it
         //    `"lost"` and evict it so the next turn transparently reconstructs
         //    context on a fresh native session. Any other rejection fails closed
-        //    so the editor selector never diverges from the real active model.
+        //    so the editor selector never diverges from the real active state.
         let mut lost_native: Option<NativeSessionHandle> = None;
         if let (Some(target_model), Some(native_handle)) =
             (candidate_selection.model.as_ref(), existing_native.as_ref())
@@ -626,15 +674,17 @@ impl AcpServer {
                     SessionConfigRequest {
                         model_id: &target_model.model_id,
                         reasoning_effort: candidate_selection.reasoning.as_deref(),
-                        mode_id: None,
+                        mode_id: candidate_selection.mode.as_deref(),
                     },
                 )
                 .await
             {
                 Ok(confirmed) => {
-                    // Adopt runtime-clamped reasoning effort (e.g., xhigh -> high) when applicable.
+                    // Adopt runtime-clamped reasoning effort (e.g., xhigh -> high) and
+                    // confirmed mode when the runtime explicitly echoed them.
                     if confirmed.verified_by_runtime {
                         candidate_selection.reasoning = confirmed.reasoning_effort;
+                        candidate_selection.mode = confirmed.confirmed_mode_id;
                     }
                 }
                 Err(CoreError::NativeSessionLost(reason)) => {
@@ -660,7 +710,7 @@ impl AcpServer {
                 Err(err) => {
                     return Err(JsonRpcError::new(
                         ERR_INTERNAL,
-                        format!("runtime rejected model/reasoning switch: {err}"),
+                        format!("runtime rejected model/reasoning/mode switch: {err}"),
                     ));
                 }
             }
@@ -678,7 +728,7 @@ impl AcpServer {
             if session.turn_in_progress || session.active_turn.is_some() {
                 return Err(JsonRpcError::new(
                     ERR_INVALID_PARAMS,
-                    "cannot switch model or runtime while a turn is active; cancel first",
+                    "cannot switch model, mode, or runtime while a turn is active; cancel first",
                 ));
             }
             if let Some(ref lost) = lost_native
@@ -690,6 +740,13 @@ impl AcpServer {
                 session.native_sessions.remove(&lost.runtime_id);
                 session.last_announced_model = None;
             }
+            tracing::info!(
+                session_id = %session_id,
+                config_id = %config_id,
+                mode = ?candidate_selection.mode,
+                model = ?candidate_selection.model.as_ref().map(|m| m.qualified_id()),
+                "applied ACP session config option"
+            );
             session.selection = candidate_selection;
             build_config_options(&catalog, &session.selection)
         };
@@ -705,9 +762,7 @@ impl AcpServer {
                 .await;
         }
 
-        let resp = SetSessionConfigOptionResponse::new(updated_options);
-        serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+        Ok(updated_options)
     }
 
     async fn handle_session_cancel(&self, params: Value) {
@@ -833,7 +888,7 @@ async fn execute_session_prompt(
         .check_message_bytes(total_prompt_bytes)
         .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
 
-    let (cwd, model, reasoning, existing_native) = {
+    let (cwd, model, reasoning, mode, existing_native) = {
         let mut sessions = state.sessions.lock().await;
         let Some(session) = sessions.get_mut(&session_id) else {
             return Err(JsonRpcError::new(
@@ -860,6 +915,7 @@ async fn execute_session_prompt(
             session.cwd.clone(),
             model,
             session.selection.reasoning.clone(),
+            session.selection.mode.clone(),
             existing,
         )
     };
@@ -871,6 +927,7 @@ async fn execute_session_prompt(
         cwd,
         model,
         reasoning,
+        mode,
         existing_native,
         prompt_text,
         prompt_images,
@@ -898,6 +955,7 @@ async fn execute_reserved_prompt(
     cwd: CanonicalWorkspaceRoot,
     model: kat0_nex0_core::runtime::ModelDescriptor,
     reasoning: Option<String>,
+    mode: Option<String>,
     existing_native: Option<NativeSessionHandle>,
     prompt_text: String,
     prompt_images: Vec<PromptImage>,
@@ -1014,141 +1072,165 @@ async fn execute_reserved_prompt(
         });
     }
 
-    // 4. Obtain or start the native runtime session and confirm active model/reasoning.
-    let (mut native_session, verified_by_runtime, effective_reasoning) = match existing_native {
-        Some(handle) => {
-            match adapter
-                .configure_session(
-                    &handle,
-                    SessionConfigRequest {
-                        model_id: &model.model_id,
-                        reasoning_effort: reasoning.as_deref(),
-                        mode_id: None,
-                    },
-                )
-                .await
-            {
-                Ok(confirmed) => {
-                    let eff_reasoning = if confirmed.verified_by_runtime {
-                        confirmed.reasoning_effort
-                    } else {
-                        reasoning.clone()
-                    };
-                    (handle, confirmed.verified_by_runtime, eff_reasoning)
-                }
-                Err(CoreError::NativeSessionLost(reason)) => {
-                    let safe_reason = state.redactor.read().await.redact(&reason);
-                    tracing::warn!(
-                        "native session '{}' lost before turn for runtime '{}': {}; reconstructing conservatively",
-                        handle.native_session_id,
-                        model.runtime_id,
-                        safe_reason
-                    );
-                    state
-                        .store
-                        .upsert_runtime_session(
-                            session_id.clone(),
-                            handle.clone(),
-                            "lost",
-                            now_epoch_ms(),
-                        )
-                        .await
-                        .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
-
-                    let started = start_and_register_native_session(
-                        state,
-                        adapter.as_ref(),
-                        &session_id,
-                        &cwd,
-                        &model.model_id,
-                        reasoning.as_deref(),
+    // 4. Obtain or start the native runtime session and confirm active model/reasoning/mode.
+    let (mut native_session, verified_by_runtime, effective_reasoning, effective_mode) =
+        match existing_native {
+            Some(handle) => {
+                match adapter
+                    .configure_session(
+                        &handle,
+                        SessionConfigRequest {
+                            model_id: &model.model_id,
+                            reasoning_effort: reasoning.as_deref(),
+                            mode_id: mode.as_deref(),
+                        },
                     )
-                    .await?;
-                    let confirmed = adapter
-                        .configure_session(
-                            &started,
-                            SessionConfigRequest {
-                                model_id: &model.model_id,
-                                reasoning_effort: reasoning.as_deref(),
-                                mode_id: None,
-                            },
+                    .await
+                {
+                    Ok(confirmed) => {
+                        let eff_reasoning = if confirmed.verified_by_runtime {
+                            confirmed.reasoning_effort
+                        } else {
+                            reasoning.clone()
+                        };
+                        let eff_mode = if confirmed.verified_by_runtime {
+                            confirmed.confirmed_mode_id
+                        } else {
+                            mode.clone()
+                        };
+                        (
+                            handle,
+                            confirmed.verified_by_runtime,
+                            eff_reasoning,
+                            eff_mode,
                         )
-                        .await
-                        .ok();
-                    let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
-                    let eff_reasoning = confirmed
-                        .filter(|c| c.verified_by_runtime)
-                        .map(|c| c.reasoning_effort)
-                        .unwrap_or_else(|| reasoning.clone());
-
-                    let reconstructed = build_handoff_if_needed(
-                        state,
-                        &session_id,
-                        &model.runtime_id,
-                        &prompt_text,
-                        active_workspace.as_ref(),
-                        true,
-                        true,
-                        Some(user_prompt_event.event_id),
-                    )
-                    .await?;
-                    if let Some((pkg, _backend)) = &reconstructed {
-                        let redacted_handoff = state.redactor.read().await.redact(&pkg.rendered);
+                    }
+                    Err(CoreError::NativeSessionLost(reason)) => {
+                        let safe_reason = state.redactor.read().await.redact(&reason);
+                        tracing::warn!(
+                            "native session '{}' lost before turn for runtime '{}': {}; reconstructing conservatively",
+                            handle.native_session_id,
+                            model.runtime_id,
+                            safe_reason
+                        );
                         state
                             .store
-                            .append_event(NewSessionEvent {
-                                session_id: session_id.clone(),
-                                turn_id: turn_id.clone(),
-                                runtime_id: model.runtime_id.clone(),
-                                model_id: Some(model.model_id.clone()),
-                                kind: EventKind::Handoff,
-                                criticality: Criticality::Critical,
-                                content: redacted_handoff,
-                                created_at_ms: now_epoch_ms(),
-                            })
+                            .upsert_runtime_session(
+                                session_id.clone(),
+                                handle.clone(),
+                                "lost",
+                                now_epoch_ms(),
+                            )
                             .await
                             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+                        let started = start_and_register_native_session(
+                            state,
+                            adapter.as_ref(),
+                            &session_id,
+                            &cwd,
+                            &model.model_id,
+                            reasoning.as_deref(),
+                        )
+                        .await?;
+                        let confirmed = adapter
+                            .configure_session(
+                                &started,
+                                SessionConfigRequest {
+                                    model_id: &model.model_id,
+                                    reasoning_effort: reasoning.as_deref(),
+                                    mode_id: mode.as_deref(),
+                                },
+                            )
+                            .await
+                            .ok();
+                        let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+                        let eff_reasoning = confirmed
+                            .as_ref()
+                            .filter(|c| c.verified_by_runtime)
+                            .map(|c| c.reasoning_effort.clone())
+                            .unwrap_or_else(|| reasoning.clone());
+                        let eff_mode = confirmed
+                            .as_ref()
+                            .filter(|c| c.verified_by_runtime)
+                            .map(|c| c.confirmed_mode_id.clone())
+                            .unwrap_or_else(|| mode.clone());
+
+                        let reconstructed = build_handoff_if_needed(
+                            state,
+                            &session_id,
+                            &model.runtime_id,
+                            &prompt_text,
+                            active_workspace.as_ref(),
+                            true,
+                            true,
+                            Some(user_prompt_event.event_id),
+                        )
+                        .await?;
+                        if let Some((pkg, _backend)) = &reconstructed {
+                            let redacted_handoff =
+                                state.redactor.read().await.redact(&pkg.rendered);
+                            state
+                                .store
+                                .append_event(NewSessionEvent {
+                                    session_id: session_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    runtime_id: model.runtime_id.clone(),
+                                    model_id: Some(model.model_id.clone()),
+                                    kind: EventKind::Handoff,
+                                    criticality: Criticality::Critical,
+                                    content: redacted_handoff,
+                                    created_at_ms: now_epoch_ms(),
+                                })
+                                .await
+                                .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+                        }
+                        active_handoff = reconstructed;
+                        (started, verified, eff_reasoning, eff_mode)
                     }
-                    active_handoff = reconstructed;
-                    (started, verified, eff_reasoning)
-                }
-                Err(err) => {
-                    return Err(JsonRpcError::new(
-                        ERR_INTERNAL,
-                        format!("failed to confirm active model on runtime: {err}"),
-                    ));
+                    Err(err) => {
+                        return Err(JsonRpcError::new(
+                            ERR_INTERNAL,
+                            format!("failed to confirm active model/mode on runtime: {err}"),
+                        ));
+                    }
                 }
             }
-        }
-        None => {
-            let started = start_and_register_native_session(
-                state,
-                adapter.as_ref(),
-                &session_id,
-                &cwd,
-                &model.model_id,
-                reasoning.as_deref(),
-            )
-            .await?;
-            let confirmed = adapter
-                .configure_session(
-                    &started,
-                    SessionConfigRequest {
-                        model_id: &model.model_id,
-                        reasoning_effort: reasoning.as_deref(),
-                        mode_id: None,
-                    },
+            None => {
+                let started = start_and_register_native_session(
+                    state,
+                    adapter.as_ref(),
+                    &session_id,
+                    &cwd,
+                    &model.model_id,
+                    reasoning.as_deref(),
                 )
-                .await
-                .ok();
-            let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
-            let eff_reasoning = confirmed
-                .filter(|c| c.verified_by_runtime)
-                .map(|c| c.reasoning_effort)
-                .unwrap_or_else(|| reasoning.clone());
-            (started, verified, eff_reasoning)
-        }
-    };
+                .await?;
+                let confirmed = adapter
+                    .configure_session(
+                        &started,
+                        SessionConfigRequest {
+                            model_id: &model.model_id,
+                            reasoning_effort: reasoning.as_deref(),
+                            mode_id: mode.as_deref(),
+                        },
+                    )
+                    .await
+                    .ok();
+                let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
+                let eff_reasoning = confirmed
+                    .as_ref()
+                    .filter(|c| c.verified_by_runtime)
+                    .map(|c| c.reasoning_effort.clone())
+                    .unwrap_or_else(|| reasoning.clone());
+                let eff_mode = confirmed
+                    .as_ref()
+                    .filter(|c| c.verified_by_runtime)
+                    .map(|c| c.confirmed_mode_id.clone())
+                    .unwrap_or_else(|| mode.clone());
+                (started, verified, eff_reasoning, eff_mode)
+            }
+        };
 
     let cancelled_early =
         set_active_turn(state, &session_id, &model.runtime_id, &native_session).await;
@@ -1162,14 +1244,15 @@ async fn execute_reserved_prompt(
     let turn_redactor = state.redactor.read().await.clone();
 
     // Emit a concise, runtime-confirmed active-model banner directly to Zed
-    // when starting or switching (runtime, model, reasoning). Never persisted
-    // to `session_events` so handoffs and FTS5 remain unpolluted.
+    // when starting or switching (runtime, model, reasoning, mode). Never
+    // persisted to `session_events` so handoffs and FTS5 remain unpolluted.
     if state.config.session.announce_active_model {
-        let next_key = (
-            model.runtime_id.clone(),
-            model.model_id.clone(),
-            effective_reasoning.clone(),
-        );
+        let next_key = AnnouncedSessionState {
+            runtime_id: model.runtime_id.clone(),
+            model_id: model.model_id.clone(),
+            reasoning: effective_reasoning.clone(),
+            mode: effective_mode.clone(),
+        };
         let prev_announced = {
             let mut sessions = state.sessions.lock().await;
             sessions.get_mut(&session_id).and_then(|s| {
@@ -1186,6 +1269,7 @@ async fn execute_reserved_prompt(
                 &model.runtime_id,
                 &model.model_id,
                 effective_reasoning.as_deref(),
+                effective_mode.as_deref(),
                 active_handoff.as_ref().map(|(pkg, _)| pkg.reconstructed),
                 verified_by_runtime,
             );
@@ -1216,7 +1300,7 @@ async fn execute_reserved_prompt(
         native_session: native_session.clone(),
         model_id: model.model_id.clone(),
         reasoning_effort: reasoning.clone(),
-        mode_id: None,
+        mode_id: effective_mode.clone(),
         handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
         prompt: prompt_text.clone(),
         images: prompt_images.clone(),
@@ -1310,7 +1394,7 @@ async fn execute_reserved_prompt(
                 native_session,
                 model_id: model.model_id.clone(),
                 reasoning_effort: reasoning,
-                mode_id: None,
+                mode_id: effective_mode,
                 handoff_context: retry_handoff_context,
                 prompt: prompt_text,
                 images: prompt_images,
@@ -1819,10 +1903,11 @@ fn make_turn_sink(
 }
 
 fn format_active_model_banner(
-    previous: Option<&(RuntimeId, String, Option<String>)>,
+    previous: Option<&AnnouncedSessionState>,
     runtime_id: &RuntimeId,
     model_id: &str,
     reasoning: Option<&str>,
+    mode: Option<&str>,
     handoff_reconstructed: Option<bool>,
     verified_by_runtime: bool,
 ) -> String {
@@ -1835,21 +1920,28 @@ fn format_active_model_banner(
         .filter(|r| !r.is_empty())
         .map(|r| format!(", reasoning: {r}"))
         .unwrap_or_default();
+    let mode_suffix = mode
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(", mode: {m}"))
+        .unwrap_or_default();
 
-    if let (Some((prev_rt, prev_model, _)), Some(reconstructed)) = (previous, handoff_reconstructed)
-        && prev_rt != runtime_id
+    if let (Some(prev), Some(reconstructed)) = (previous, handoff_reconstructed)
+        && &prev.runtime_id != runtime_id
     {
-        let mode = if reconstructed {
+        let handoff_mode = if reconstructed {
             "reconstructed"
         } else {
             "incremental"
         };
         return format!(
-            "[kat0-nex0] handoff: {prev_rt}/{prev_model} → {runtime_id}/{model_id} ({mode}{reasoning_suffix}, {status})\n"
+            "[kat0-nex0] handoff: {}/{} → {runtime_id}/{model_id} ({handoff_mode}{reasoning_suffix}{mode_suffix}, {status})\n",
+            prev.runtime_id, prev.model_id
         );
     }
 
-    format!("[kat0-nex0] active: {runtime_id} · {model_id} ({status}{reasoning_suffix})\n")
+    format!(
+        "[kat0-nex0] active: {runtime_id} · {model_id} ({status}{reasoning_suffix}{mode_suffix})\n"
+    )
 }
 
 async fn capture_and_record_workspace_drift(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Translation between `kat0-nex0`'s [`UnifiedCatalog`] and official ACP v1
-//! `SessionConfigOption` selectors (`model` and `reasoning`).
+//! `SessionConfigOption` selectors (`model`, `reasoning`, and `mode`).
 
 use std::collections::BTreeMap;
 
@@ -10,21 +10,26 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
     SessionConfigValueId,
 };
-use kat0_nex0_core::runtime::ModelDescriptor;
+use kat0_nex0_core::runtime::{ModeOption, ModelDescriptor, RuntimeCatalog};
+use kat0_nex0_core::session::RuntimeId;
 use kat0_nex0_runtimes::UnifiedCatalog;
 
 /// Config option ID used for unified multi-runtime model selection.
 pub(crate) const CONFIG_ID_MODEL: &str = "model";
 /// Config option ID used for reasoning / thinking effort selection.
 pub(crate) const CONFIG_ID_REASONING: &str = "reasoning";
+/// Config option ID used for native execution/collaboration mode selection.
+pub(crate) const CONFIG_ID_MODE: &str = "mode";
 
-/// Selected runtime/model/reasoning state for a single logical ACP session.
+/// Selected runtime/model/reasoning/mode state for a single logical ACP session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSelection {
     /// Selected model descriptor (if at least one model was discovered).
     pub(crate) model: Option<ModelDescriptor>,
     /// Selected reasoning option identifier for the current model.
     pub(crate) reasoning: Option<String>,
+    /// Selected native mode identifier for the current runtime, if supported.
+    pub(crate) mode: Option<String>,
 }
 
 impl SessionSelection {
@@ -39,14 +44,19 @@ impl SessionSelection {
             .or_else(|| models.first())
             .cloned();
         let reasoning = preferred.as_ref().and_then(default_reasoning_for);
+        let mode = preferred
+            .as_ref()
+            .and_then(|m| default_mode_for(catalog, &m.runtime_id));
         Self {
             model: preferred,
             reasoning,
+            mode,
         }
     }
 
-    /// Applies a validated `session/set_config_option` mutation, returning an
-    /// error message when `config_id` or `value` is unknown/disallowed.
+    /// Applies a validated `session/set_config_option` (or `session/set_mode`)
+    /// mutation, returning an error message when `config_id` or `value` is
+    /// unknown or unsupported by the active runtime/model.
     pub(crate) fn apply(
         &mut self,
         catalog: &UnifiedCatalog,
@@ -65,8 +75,18 @@ impl SessionSelection {
                     .filter(|curr| found.reasoning_options.iter().any(|opt| opt.id == *curr))
                     .map(str::to_owned)
                     .or_else(|| default_reasoning_for(&found));
+                // Preserve compatible native mode across runtimes if supported; otherwise
+                // reset to the target runtime's default mode (or `None` if none advertised).
+                let target_modes = runtime_modes_for(catalog, &found.runtime_id);
+                let next_mode = self
+                    .mode
+                    .as_deref()
+                    .filter(|curr| target_modes.iter().any(|opt| opt.id == *curr))
+                    .map(str::to_owned)
+                    .or_else(|| default_mode_for(catalog, &found.runtime_id));
                 self.model = Some(found);
                 self.reasoning = next_reasoning;
+                self.mode = next_mode;
                 Ok(())
             }
             CONFIG_ID_REASONING => {
@@ -82,6 +102,20 @@ impl SessionSelection {
                 self.reasoning = Some(value.to_owned());
                 Ok(())
             }
+            CONFIG_ID_MODE => {
+                let Some(model) = &self.model else {
+                    return Err("no active model selected for mode option".to_owned());
+                };
+                let modes = runtime_modes_for(catalog, &model.runtime_id);
+                if !modes.iter().any(|opt| opt.id == value) {
+                    return Err(format!(
+                        "mode '{value}' is not supported by runtime '{}'",
+                        model.runtime_id
+                    ));
+                }
+                self.mode = Some(value.to_owned());
+                Ok(())
+            }
             other => Err(format!("unknown configId '{other}'")),
         }
     }
@@ -92,6 +126,36 @@ fn default_reasoning_for(model: &ModelDescriptor) -> Option<String> {
         .default_reasoning
         .clone()
         .or_else(|| model.reasoning_options.first().map(|o| o.id.clone()))
+}
+
+fn runtime_catalog_for<'a>(
+    catalog: &'a UnifiedCatalog,
+    runtime_id: &RuntimeId,
+) -> Option<&'a RuntimeCatalog> {
+    catalog
+        .runtimes
+        .iter()
+        .find(|entry| &entry.catalog.runtime_id == runtime_id)
+        .map(|entry| &entry.catalog)
+}
+
+fn runtime_modes_for<'a>(catalog: &'a UnifiedCatalog, runtime_id: &RuntimeId) -> &'a [ModeOption] {
+    runtime_catalog_for(catalog, runtime_id)
+        .map(|rt| rt.modes.as_slice())
+        .unwrap_or(&[])
+}
+
+fn default_mode_for(catalog: &UnifiedCatalog, runtime_id: &RuntimeId) -> Option<String> {
+    let rt = runtime_catalog_for(catalog, runtime_id)?;
+    if rt.modes.is_empty() {
+        return None;
+    }
+    if let Some(default_id) = &rt.default_mode
+        && rt.modes.iter().any(|opt| &opt.id == default_id)
+    {
+        return Some(default_id.clone());
+    }
+    rt.modes.first().map(|opt| opt.id.clone())
 }
 
 /// Builds official ACP v1 `configOptions` advertising all discovered models
@@ -169,6 +233,35 @@ pub(crate) fn build_config_options(
             .category(SessionConfigOptionCategory::ThoughtLevel);
             options.push(reasoning_opt);
         }
+
+        let runtime_modes = runtime_modes_for(catalog, &current_model.runtime_id);
+        if !runtime_modes.is_empty()
+            && let Some(current_mode) = &selection.mode
+        {
+            let mode_items: Vec<SessionConfigSelectOption> = runtime_modes
+                .iter()
+                .map(|opt| {
+                    let mut item = SessionConfigSelectOption::new(
+                        SessionConfigValueId::new(opt.id.clone()),
+                        opt.label.clone(),
+                    );
+                    if let Some(desc) = &opt.description {
+                        item = item.description(desc.clone());
+                    }
+                    item
+                })
+                .collect();
+
+            let mode_opt = SessionConfigOption::select(
+                SessionConfigId::new(CONFIG_ID_MODE),
+                "Mode",
+                SessionConfigValueId::new(current_mode.clone()),
+                SessionConfigSelectOptions::Ungrouped(mode_items),
+            )
+            .description("Native execution or collaboration mode for the active runtime")
+            .category(SessionConfigOptionCategory::Mode);
+            options.push(mode_opt);
+        }
     }
 
     options
@@ -179,5 +272,163 @@ fn capitalize_runtime(raw: &str) -> String {
     match chars.next() {
         None => String::new(),
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kat0_nex0_core::runtime::RuntimeCapabilities;
+    use kat0_nex0_runtimes::RuntimeCatalogEntry;
+
+    fn sample_catalog() -> Result<UnifiedCatalog, Box<dyn std::error::Error>> {
+        let agy_rt = RuntimeId::new("antigravity")?;
+        let codex_rt = RuntimeId::new("codex")?;
+        let minimal_rt = RuntimeId::new("minimal")?;
+
+        Ok(UnifiedCatalog {
+            runtimes: vec![
+                RuntimeCatalogEntry {
+                    catalog: RuntimeCatalog {
+                        runtime_id: agy_rt.clone(),
+                        binary_version: "1.5.28".to_owned(),
+                        capabilities: RuntimeCapabilities::default(),
+                        models: vec![ModelDescriptor {
+                            runtime_id: agy_rt,
+                            provider: "Google".to_owned(),
+                            model_id: "gemini-4-neon".to_owned(),
+                            display_name: "Gemini 4 Neon".to_owned(),
+                            reasoning_options: Vec::new(),
+                            default_reasoning: None,
+                        }],
+                        modes: vec![
+                            ModeOption {
+                                id: "default".to_owned(),
+                                label: "Default".to_owned(),
+                                description: Some("Ask before edits.".to_owned()),
+                            },
+                            ModeOption {
+                                id: "accept-edits".to_owned(),
+                                label: "Accept edits".to_owned(),
+                                description: Some("Auto-approve workspace edits.".to_owned()),
+                            },
+                            ModeOption {
+                                id: "plan".to_owned(),
+                                label: "Plan".to_owned(),
+                                description: Some("Plan first.".to_owned()),
+                            },
+                        ],
+                        default_mode: Some("default".to_owned()),
+                        discovered_at_ms: 1_750_000_000_000,
+                    },
+                    from_cache: false,
+                },
+                RuntimeCatalogEntry {
+                    catalog: RuntimeCatalog {
+                        runtime_id: codex_rt.clone(),
+                        binary_version: "0.175.0".to_owned(),
+                        capabilities: RuntimeCapabilities::default(),
+                        models: vec![ModelDescriptor {
+                            runtime_id: codex_rt,
+                            provider: "OpenAI".to_owned(),
+                            model_id: "gpt-5.3-codex".to_owned(),
+                            display_name: "GPT-5.3 Codex".to_owned(),
+                            reasoning_options: Vec::new(),
+                            default_reasoning: None,
+                        }],
+                        modes: vec![
+                            ModeOption {
+                                id: "plan".to_owned(),
+                                label: "Plan".to_owned(),
+                                description: None,
+                            },
+                            ModeOption {
+                                id: "default".to_owned(),
+                                label: "Default".to_owned(),
+                                description: None,
+                            },
+                        ],
+                        default_mode: Some("default".to_owned()),
+                        discovered_at_ms: 1_750_000_000_000,
+                    },
+                    from_cache: false,
+                },
+                RuntimeCatalogEntry {
+                    catalog: RuntimeCatalog {
+                        runtime_id: minimal_rt.clone(),
+                        binary_version: "0.1.0".to_owned(),
+                        capabilities: RuntimeCapabilities::default(),
+                        models: vec![ModelDescriptor {
+                            runtime_id: minimal_rt,
+                            provider: "Local".to_owned(),
+                            model_id: "plain-1".to_owned(),
+                            display_name: "Plain 1".to_owned(),
+                            reasoning_options: Vec::new(),
+                            default_reasoning: None,
+                        }],
+                        modes: Vec::new(),
+                        default_mode: None,
+                        discovered_at_ms: 1_750_000_000_000,
+                    },
+                    from_cache: false,
+                },
+            ],
+            failures: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn selection_tracks_modes_recalculates_across_runtimes_and_rejects_foreign_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog = sample_catalog()?;
+        let mut sel = SessionSelection::initial(&catalog, "antigravity");
+        assert_eq!(sel.mode.as_deref(), Some("default"));
+
+        // Valid mode switch on Antigravity.
+        sel.apply(&catalog, CONFIG_ID_MODE, "accept-edits")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode.as_deref(), Some("accept-edits"));
+
+        // Switching to Codex resets incompatible `accept-edits` to Codex's `default`.
+        sel.apply(&catalog, CONFIG_ID_MODEL, "codex:gpt-5.3-codex")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode.as_deref(), Some("default"));
+
+        // Attempting Antigravity-only `accept-edits` while Codex is active must fail.
+        let foreign_err = sel.apply(&catalog, CONFIG_ID_MODE, "accept-edits");
+        assert!(foreign_err.is_err());
+        assert_eq!(sel.mode.as_deref(), Some("default"));
+
+        // Switching to shared `plan` on Codex and moving back to Antigravity preserves `plan`.
+        sel.apply(&catalog, CONFIG_ID_MODE, "plan")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode.as_deref(), Some("plan"));
+        sel.apply(&catalog, CONFIG_ID_MODEL, "antigravity:gemini-4-neon")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode.as_deref(), Some("plan"));
+
+        // Moving to a runtime exposing no modes clears mode and omits the `mode` configOption.
+        sel.apply(&catalog, CONFIG_ID_MODEL, "minimal:plain-1")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode, None);
+        let minimal_opts = build_config_options(&catalog, &sel);
+        assert!(
+            !minimal_opts
+                .iter()
+                .any(|o| o.id.0.as_ref() == CONFIG_ID_MODE)
+        );
+        assert!(sel.apply(&catalog, CONFIG_ID_MODE, "default").is_err());
+
+        // Returning to Antigravity restores `default` and emits `category: Mode`.
+        sel.apply(&catalog, CONFIG_ID_MODEL, "antigravity:gemini-4-neon")
+            .map_err(|e| format!("unexpected error: {e}"))?;
+        assert_eq!(sel.mode.as_deref(), Some("default"));
+        let agy_opts = build_config_options(&catalog, &sel);
+        let mode_opt = agy_opts
+            .iter()
+            .find(|o| o.id.0.as_ref() == CONFIG_ID_MODE)
+            .ok_or("expected mode config option")?;
+        assert_eq!(mode_opt.category, Some(SessionConfigOptionCategory::Mode));
+        Ok(())
     }
 }
