@@ -103,6 +103,22 @@ impl PermissionDecision {
 }
 
 /// Validated canonical workspace root string (normalized by the caller).
+///
+/// # Examples
+///
+/// ```
+/// use kat0_nex0_core::permissions::CanonicalWorkspaceRoot;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let root = CanonicalWorkspaceRoot::new("/workspace/project/")?;
+/// assert_eq!(root.as_str(), "/workspace/project");
+/// assert!(root.strictly_contains_lexical("/workspace/project/src/lib.rs"));
+/// assert!(!root.strictly_contains_lexical("/workspace/project2/src/lib.rs"));
+/// assert!(!root.strictly_contains_lexical("/workspace/project/../secret"));
+/// assert!(CanonicalWorkspaceRoot::new("relative/path").is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CanonicalWorkspaceRoot(String);
 

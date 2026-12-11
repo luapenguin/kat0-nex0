@@ -29,19 +29,14 @@ mod llmlingua;
 mod reference;
 mod retrieval_bench;
 
-pub use benchmark::{
-    ContextBenchmarkReport, StrategyBenchmarkResult, read_peak_rss_kb, run_context_benchmark,
-};
+pub use benchmark::{ContextBenchmarkReport, read_peak_rss_kb, run_context_benchmark};
 pub use llmlingua::{
     LLMLINGUA2_MULTILINGUAL_SPEC, LexicalTokenClassifier, Llmlingua2Compressor, ModelArtifactSpec,
     TokenClassifier,
 };
 #[cfg(feature = "llmlingua-reference")]
 pub use reference::{ReferenceProcessCompressor, ReferenceProcessConfig};
-pub use retrieval_bench::{
-    EndToEndRetrievalStrategy, RetrievalBenchmarkReport, RetrievalCaseResult,
-    run_retrieval_benchmark,
-};
+pub use retrieval_bench::{RetrievalBenchmarkReport, run_retrieval_benchmark};
 
 /// Baseline no-op compressor that returns text unchanged.
 #[derive(Debug, Clone, Copy, Default)]

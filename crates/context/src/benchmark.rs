@@ -22,32 +22,32 @@ use kat0_nex0_core::session::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::llmlingua::Llmlingua2Compressor;
+use crate::llmlingua::{LLMLINGUA2_MULTILINGUAL_SPEC, Llmlingua2Compressor};
 use crate::{HandoffBuilder, HandoffInput, NoopCompressor, count_tokens};
 
 /// Aggregate benchmark result for one optimization strategy across the corpus.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StrategyBenchmarkResult {
+pub(crate) struct StrategyBenchmarkResult {
     /// Human-readable strategy name.
-    pub strategy_name: String,
+    pub(crate) strategy_name: String,
     /// Total baseline tokens across all benchmark cases (naive replay).
-    pub baseline_tokens: usize,
+    pub(crate) baseline_tokens: usize,
     /// Total final delivered tokens across all benchmark cases.
-    pub final_tokens: usize,
+    pub(crate) final_tokens: usize,
     /// Net token reduction percentage relative to naive baseline (`0.0..=100.0`).
-    pub net_savings_pct: f64,
+    pub(crate) net_savings_pct: f64,
     /// Disaggregated, non-double-counted savings breakdown across the corpus.
-    pub savings: TokenSavingsBreakdown,
+    pub(crate) savings: TokenSavingsBreakdown,
     /// 95th-percentile latency in milliseconds per handoff across iterations.
-    pub p95_latency_ms: f64,
+    pub(crate) p95_latency_ms: f64,
     /// Mean latency in milliseconds per handoff across iterations.
-    pub avg_latency_ms: f64,
+    pub(crate) avg_latency_ms: f64,
     /// Observed process peak resident memory (RSS) in KiB, when available.
-    pub peak_rss_kb: Option<u64>,
+    pub(crate) peak_rss_kb: Option<u64>,
     /// Percentage of critical invariants preserved verbatim (`100.0` required).
-    pub critical_preservation_pct: f64,
+    pub(crate) critical_preservation_pct: f64,
     /// Number of compression fallbacks triggered during the benchmark.
-    pub fallback_count: usize,
+    pub(crate) fallback_count: usize,
 }
 
 /// Complete reproducible benchmark report comparing all three Stage 5 strategies.
@@ -58,7 +58,54 @@ pub struct ContextBenchmarkReport {
     /// Number of timed iterations executed per strategy.
     pub iterations: usize,
     /// Ordered strategy comparison results (Baseline, Structural, Local LLMLingua-2).
-    pub strategies: Vec<StrategyBenchmarkResult>,
+    pub(crate) strategies: Vec<StrategyBenchmarkResult>,
+}
+
+impl ContextBenchmarkReport {
+    /// Formats a human-readable summary table for `kat0-nex0 context bench`.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "kat0-nex0 context bench ({} corpus cases x {} iterations)\n",
+            self.corpus_cases, self.iterations
+        ));
+        out.push_str(&format!(
+            "Reference model spec: {} (license={}, window={} tok, est_disk={} MiB, est_ram={} MiB)\n",
+            LLMLINGUA2_MULTILINGUAL_SPEC.model_id,
+            LLMLINGUA2_MULTILINGUAL_SPEC.spdx_license,
+            LLMLINGUA2_MULTILINGUAL_SPEC.max_sequence_tokens,
+            LLMLINGUA2_MULTILINGUAL_SPEC.disk_footprint_mb,
+            LLMLINGUA2_MULTILINGUAL_SPEC.peak_ram_mb,
+        ));
+        out.push_str(
+            "--------------------------------------------------------------------------------\n",
+        );
+        for s in &self.strategies {
+            let rss = s.peak_rss_kb.map_or_else(
+                || "n/a".to_owned(),
+                |kb| format!("{:.1} MiB", kb as f64 / 1024.0),
+            );
+            out.push_str(&format!(
+                "- {}\n  tokens: {} -> {} (net savings: {:.1}%)\n  breakdown (disjoint): checkpoint={}, dedup={}, fts5/ref={}, mcp_prog={}, compression={}\n  latency: avg={:.2}ms, p95={:.2}ms | peak_rss={} | critical_preserved={:.1}% | fallbacks={}\n",
+                s.strategy_name,
+                s.baseline_tokens,
+                s.final_tokens,
+                s.net_savings_pct,
+                s.savings.checkpoint_saved_tokens,
+                s.savings.dedup_saved_tokens,
+                s.savings.fts5_and_ref_saved_tokens,
+                s.savings.mcp_progressive_saved_tokens,
+                s.savings.compression_saved_tokens,
+                s.avg_latency_ms,
+                s.p95_latency_ms,
+                rss,
+                s.critical_preservation_pct,
+                s.fallback_count,
+            ));
+        }
+        out
+    }
 }
 
 struct CorpusScenario {

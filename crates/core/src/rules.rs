@@ -208,6 +208,43 @@ pub struct RuleMatch {
 /// `kat0-nex0.toml`.
 ///
 /// Precedence is strictly **`deny > confirm > allow`** regardless of declaration order.
+///
+/// # Examples
+///
+/// ```
+/// use kat0_nex0_core::permissions::{
+///     CanonicalWorkspaceRoot, OperationKind, PermissionDecision,
+/// };
+/// use kat0_nex0_core::rules::{PermissionRule, PermissionRuleSet};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let root = CanonicalWorkspaceRoot::new("/workspace/repo")?;
+/// let rules = PermissionRuleSet {
+///     deny: vec![PermissionRule::FsRead {
+///         id: Some("block-env".to_owned()),
+///         glob: "**/.env*".to_owned(),
+///     }],
+///     confirm: Vec::new(),
+///     allow: vec![PermissionRule::FsRead {
+///         id: Some("allow-all".to_owned()),
+///         glob: "**/*".to_owned(),
+///     }],
+/// };
+/// rules.validate()?;
+///
+/// let matched = rules.evaluate(
+///     &root,
+///     &OperationKind::FilesystemRead {
+///         path: "/workspace/repo/.env.local".to_owned(),
+///     },
+/// );
+/// assert_eq!(
+///     matched.map(|m| (m.decision, m.rule_id)),
+///     Some((PermissionDecision::Deny, "block-env".to_owned()))
+/// );
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionRuleSet {
