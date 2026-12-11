@@ -2,4 +2,4 @@
 
 //! Shared test-only support modules for ACP integration and contract tests.
 
-pub mod fake_zed_client;
+pub mod fake_acp_client;
