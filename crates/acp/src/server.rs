@@ -28,7 +28,8 @@ use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
     MAX_PROMPT_IMAGES, NativeSessionHandle, PlanStep, PlanStepPriority, PromptImage, PromptInput,
-    RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent, TurnEventSink,
+    RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
+    TurnEventSink,
 };
 use kat0_nex0_core::session::{
     Checkpoint, ContentHash, Criticality, EventId, EventKind, HandoffPackage, PayloadBlob,
@@ -622,8 +623,11 @@ impl AcpServer {
             match adapter
                 .configure_session(
                     native_handle,
-                    &target_model.model_id,
-                    candidate_selection.reasoning.as_deref(),
+                    SessionConfigRequest {
+                        model_id: &target_model.model_id,
+                        reasoning_effort: candidate_selection.reasoning.as_deref(),
+                        mode_id: None,
+                    },
                 )
                 .await
             {
@@ -1014,7 +1018,14 @@ async fn execute_reserved_prompt(
     let (mut native_session, verified_by_runtime, effective_reasoning) = match existing_native {
         Some(handle) => {
             match adapter
-                .configure_session(&handle, &model.model_id, reasoning.as_deref())
+                .configure_session(
+                    &handle,
+                    SessionConfigRequest {
+                        model_id: &model.model_id,
+                        reasoning_effort: reasoning.as_deref(),
+                        mode_id: None,
+                    },
+                )
                 .await
             {
                 Ok(confirmed) => {
@@ -1054,7 +1065,14 @@ async fn execute_reserved_prompt(
                     )
                     .await?;
                     let confirmed = adapter
-                        .configure_session(&started, &model.model_id, reasoning.as_deref())
+                        .configure_session(
+                            &started,
+                            SessionConfigRequest {
+                                model_id: &model.model_id,
+                                reasoning_effort: reasoning.as_deref(),
+                                mode_id: None,
+                            },
+                        )
                         .await
                         .ok();
                     let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
@@ -1113,7 +1131,14 @@ async fn execute_reserved_prompt(
             )
             .await?;
             let confirmed = adapter
-                .configure_session(&started, &model.model_id, reasoning.as_deref())
+                .configure_session(
+                    &started,
+                    SessionConfigRequest {
+                        model_id: &model.model_id,
+                        reasoning_effort: reasoning.as_deref(),
+                        mode_id: None,
+                    },
+                )
                 .await
                 .ok();
             let verified = confirmed.as_ref().is_some_and(|c| c.verified_by_runtime);
@@ -1191,6 +1216,7 @@ async fn execute_reserved_prompt(
         native_session: native_session.clone(),
         model_id: model.model_id.clone(),
         reasoning_effort: reasoning.clone(),
+        mode_id: None,
         handoff_context: active_handoff.as_ref().map(|(pkg, _)| pkg.rendered.clone()),
         prompt: prompt_text.clone(),
         images: prompt_images.clone(),
@@ -1284,6 +1310,7 @@ async fn execute_reserved_prompt(
                 native_session,
                 model_id: model.model_id.clone(),
                 reasoning_effort: reasoning,
+                mode_id: None,
                 handoff_context: retry_handoff_context,
                 prompt: prompt_text,
                 images: prompt_images,

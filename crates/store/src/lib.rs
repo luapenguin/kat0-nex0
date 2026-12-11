@@ -297,8 +297,8 @@ mod tests {
 
         let record = CachedCatalogRecord {
             runtime_id: codex.clone(),
-            binary_version: "0.42.0".to_owned(),
-            models_json: "{\"models\":[]}".to_owned(),
+            binary_version: "0.175.0".to_owned(),
+            models_json: r#"{"runtime_id":"codex","binary_version":"0.175.0","capabilities":{"load_session":true,"resume_session":true,"reasoning_options":true,"mcp_injection":true},"models":[],"modes":[{"id":"default","label":"Default","description":null},{"id":"plan","label":"Plan","description":"Plan before executing."}],"default_mode":"default","discovered_at_ms":5000}"#.to_owned(),
             cached_at_ms: 5000,
             ttl_secs: 300,
         };

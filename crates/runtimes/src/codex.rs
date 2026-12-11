@@ -19,8 +19,8 @@ use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, ModelDescriptor, NativeSessionHandle, PlanStep,
     PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
-    RuntimeCatalog, RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
-    TurnEventSink, TurnOutcome,
+    RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
+    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -189,6 +189,8 @@ impl RuntimeAdapter for CodexAppServerAdapter {
                     mcp_injection: true,
                 },
                 models,
+                modes: Vec::new(),
+                default_mode: None,
                 discovered_at_ms: now_epoch_ms(),
             })
         })
@@ -251,17 +253,18 @@ impl RuntimeAdapter for CodexAppServerAdapter {
     fn configure_session(
         &self,
         _native_session: &NativeSessionHandle,
-        model_id: &str,
-        reasoning_effort: Option<&str>,
+        config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
-        // Codex app-server applies `model` and `effort` per `turn/start` request,
-        // so switching models within an existing thread requires no extra RPC.
-        let model_id = model_id.to_owned();
-        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        // Codex app-server applies `model`, `effort`, and `collaborationMode` per
+        // `turn/start` request, so updating configuration on an open thread needs no RPC.
+        let model_id = config.model_id.to_owned();
+        let reasoning_effort = config.reasoning_effort.map(str::to_owned);
+        let confirmed_mode_id = config.mode_id.map(str::to_owned);
         Box::pin(async move {
             Ok(ConfirmedSessionConfig {
                 model_id,
                 reasoning_effort,
+                confirmed_mode_id,
                 verified_by_runtime: false,
             })
         })

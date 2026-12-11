@@ -48,6 +48,20 @@ pub struct ReasoningOption {
     pub description: Option<String>,
 }
 
+/// Selectable native execution or collaboration mode advertised by a runtime
+/// (for example Antigravity's `"default"`, `"accept-edits"`, `"auto"`, `"plan"`
+/// or Codex's `"default"`, `"plan"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeOption {
+    /// Wire identifier expected by the runtime (for example `"default"`, `"plan"`).
+    pub id: String,
+    /// Human-readable label presented in the client's mode selector.
+    pub label: String,
+    /// Optional short description explaining the mode's behavior.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// Single discovered model tied explicitly to its owning runtime and provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
@@ -105,6 +119,15 @@ pub struct RuntimeCatalog {
     pub capabilities: RuntimeCapabilities,
     /// Discovered models available on this runtime.
     pub models: Vec<ModelDescriptor>,
+    /// Native execution or collaboration modes advertised by this runtime, if any.
+    ///
+    /// Remains empty when the runtime exposes no native modes so callers omit
+    /// the ACP `mode` selector rather than fabricating synthetic options.
+    #[serde(default)]
+    pub modes: Vec<ModeOption>,
+    /// Default native mode identifier advertised by this runtime, when supported.
+    #[serde(default)]
+    pub default_mode: Option<String>,
     /// Discovery timestamp in Unix epoch milliseconds.
     pub discovered_at_ms: i64,
 }
@@ -340,6 +363,8 @@ pub struct PromptInput {
     pub model_id: String,
     /// Optional reasoning effort identifier selected for this turn.
     pub reasoning_effort: Option<String>,
+    /// Optional native mode identifier selected for this turn (for example `"plan"` or `"default"`).
+    pub mode_id: Option<String>,
     /// Optional internal handoff envelope prepended only on the wire to the target
     /// runtime (never echoed as a user prompt in Zed or recorded as `UserPrompt`).
     pub handoff_context: Option<String>,
@@ -361,6 +386,7 @@ impl std::fmt::Debug for PromptInput {
             .field("native_session", &self.native_session)
             .field("model_id", &self.model_id)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("mode_id", &self.mode_id)
             .field("has_handoff", &self.handoff_context.is_some())
             .field("image_count", &self.images.len())
             .field("has_host_mediator", &self.host_mediator.is_some())
@@ -482,8 +508,23 @@ pub enum TurnEvent {
     PlanUpdated(Vec<PlanStep>),
 }
 
+/// Desired runtime session configuration synchronized via
+/// [`RuntimeAdapter::configure_session`].
+///
+/// Using named fields prevents accidentally swapping adjacent optional string
+/// options (`reasoning_effort` vs. `mode_id`) at call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfigRequest<'a> {
+    /// Target native model identifier.
+    pub model_id: &'a str,
+    /// Target reasoning / thinking effort identifier, if any.
+    pub reasoning_effort: Option<&'a str>,
+    /// Target native mode identifier, if any.
+    pub mode_id: Option<&'a str>,
+}
+
 /// Configuration state confirmed for a native runtime session after applying
-/// a model and/or reasoning update.
+/// a model, reasoning, and/or mode update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedSessionConfig {
     /// Effective model identifier active on the native runtime session.
@@ -493,7 +534,9 @@ pub struct ConfirmedSessionConfig {
     /// Runtimes may clamp or clear reasoning effort when switching to a model
     /// that supports a narrower set of levels (for example `xhigh` -> `high`).
     pub reasoning_effort: Option<String>,
-    /// `true` when the runtime explicitly echoed/confirmed the applied model
+    /// Effective native mode identifier active on the native runtime session, if any.
+    pub confirmed_mode_id: Option<String>,
+    /// `true` when the runtime explicitly echoed/confirmed the applied configuration
     /// (for example via ACP `session/set_config_option` `configOptions`).
     pub verified_by_runtime: bool,
 }
@@ -538,25 +581,26 @@ pub trait RuntimeAdapter: Send + Sync {
         sandbox: &NativeSandboxPolicy,
     ) -> BoxFuture<'_, Result<NativeSessionHandle, CoreError>>;
 
-    /// Synchronizes the selected `model_id` and `reasoning_effort` onto an
+    /// Synchronizes the selected model, reasoning effort, and native mode onto an
     /// already open native runtime session before executing subsequent turns.
     ///
-    /// Runtimes that apply model selection per-turn (such as `codex app-server`)
+    /// Runtimes that apply selection per-turn (such as `codex app-server`)
     /// may confirm without an extra RPC round-trip, whereas stateful ACP
     /// runtimes (`agy acp`, `opencode acp`) push the update immediately via
-    /// `session/set_config_option` and verify confirmation.
+    /// `session/set_config_option` (or legacy `session/set_mode`) and verify confirmation.
     fn configure_session(
         &self,
         _native_session: &NativeSessionHandle,
-        model_id: &str,
-        reasoning_effort: Option<&str>,
+        config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
-        let model_id = model_id.to_owned();
-        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        let model_id = config.model_id.to_owned();
+        let reasoning_effort = config.reasoning_effort.map(str::to_owned);
+        let confirmed_mode_id = config.mode_id.map(str::to_owned);
         Box::pin(async move {
             Ok(ConfirmedSessionConfig {
                 model_id,
                 reasoning_effort,
+                confirmed_mode_id,
                 verified_by_runtime: false,
             })
         })
@@ -647,14 +691,73 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_session_config_preserves_verification_and_clamped_reasoning() {
+    fn confirmed_session_config_preserves_verification_clamped_reasoning_and_mode() {
+        let req = SessionConfigRequest {
+            model_id: "gemini-4-carbon",
+            reasoning_effort: Some("xhigh"),
+            mode_id: Some("plan"),
+        };
+        assert_eq!(req.mode_id, Some("plan"));
+
         let cfg = ConfirmedSessionConfig {
-            model_id: "gemini-4-carbon".to_owned(),
+            model_id: req.model_id.to_owned(),
             reasoning_effort: Some("high".to_owned()),
+            confirmed_mode_id: Some("plan".to_owned()),
             verified_by_runtime: true,
         };
         assert_eq!(cfg.model_id, "gemini-4-carbon");
         assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(cfg.confirmed_mode_id.as_deref(), Some("plan"));
         assert!(cfg.verified_by_runtime);
+    }
+
+    #[test]
+    fn runtime_catalog_modes_roundtrip_and_deserialize_legacy_model_cache_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy_json = r#"{
+            "runtime_id": "antigravity",
+            "binary_version": "1.5.27",
+            "capabilities": {
+                "load_session": true,
+                "resume_session": false,
+                "reasoning_options": true,
+                "mcp_injection": true
+            },
+            "models": [],
+            "discovered_at_ms": 1750000000000
+        }"#;
+        let legacy: RuntimeCatalog = serde_json::from_str(legacy_json)?;
+        assert!(legacy.modes.is_empty());
+        assert_eq!(legacy.default_mode, None);
+
+        let modern = RuntimeCatalog {
+            runtime_id: RuntimeId::new("antigravity")?,
+            binary_version: "1.5.28".to_owned(),
+            capabilities: RuntimeCapabilities {
+                load_session: true,
+                resume_session: false,
+                reasoning_options: true,
+                mcp_injection: true,
+            },
+            models: Vec::new(),
+            modes: vec![
+                ModeOption {
+                    id: "default".to_owned(),
+                    label: "Default".to_owned(),
+                    description: Some("Ask before edits and commands.".to_owned()),
+                },
+                ModeOption {
+                    id: "plan".to_owned(),
+                    label: "Plan".to_owned(),
+                    description: None,
+                },
+            ],
+            default_mode: Some("default".to_owned()),
+            discovered_at_ms: 1_750_000_000_000,
+        };
+        let encoded = serde_json::to_string(&modern)?;
+        let decoded: RuntimeCatalog = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, modern);
+        Ok(())
     }
 }

@@ -34,8 +34,8 @@ use kat0_nex0_core::redaction::WireTracer;
 use kat0_nex0_core::runtime::{
     BoxFuture, ConfirmedSessionConfig, MediatedCommandOutput, ModelDescriptor, NativeSessionHandle,
     PlanStep, PlanStepPriority, PromptInput, ReasoningOption, RuntimeAdapter, RuntimeCapabilities,
-    RuntimeCatalog, RuntimeHostMediator, ToolCallEventKind, ToolCallEventStatus, TurnEvent,
-    TurnEventSink, TurnOutcome,
+    RuntimeCatalog, RuntimeHostMediator, SessionConfigRequest, ToolCallEventKind,
+    ToolCallEventStatus, TurnEvent, TurnEventSink, TurnOutcome,
 };
 use kat0_nex0_core::session::{RuntimeId, SessionId, TaskStatus, TurnState};
 use secrecy::ExposeSecret;
@@ -239,6 +239,8 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
                 binary_version: version,
                 capabilities: caps,
                 models,
+                modes: Vec::new(),
+                default_mode: None,
                 discovered_at_ms: now_epoch_ms(),
             })
         })
@@ -337,12 +339,11 @@ impl RuntimeAdapter for AntigravityAcpAdapter {
     fn configure_session(
         &self,
         native_session: &NativeSessionHandle,
-        model_id: &str,
-        reasoning_effort: Option<&str>,
+        config: SessionConfigRequest<'_>,
     ) -> BoxFuture<'_, Result<ConfirmedSessionConfig, CoreError>> {
         let native_session_id = native_session.native_session_id.clone();
-        let model_id = model_id.to_owned();
-        let reasoning_effort = reasoning_effort.map(str::to_owned);
+        let model_id = config.model_id.to_owned();
+        let reasoning_effort = config.reasoning_effort.map(str::to_owned);
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             let active = self.ensure_state(&mut guard).await?;
@@ -632,6 +633,7 @@ async fn apply_acp_session_config(
             return Ok(ConfirmedSessionConfig {
                 model_id: applied.model_id.clone(),
                 reasoning_effort: applied.reasoning_effort.clone(),
+                confirmed_mode_id: None,
                 verified_by_runtime: applied.verified_by_runtime,
             });
         }
@@ -813,6 +815,7 @@ async fn apply_acp_session_config(
     Ok(ConfirmedSessionConfig {
         model_id: effective_model,
         reasoning_effort: effective_reasoning,
+        confirmed_mode_id: None,
         verified_by_runtime,
     })
 }
