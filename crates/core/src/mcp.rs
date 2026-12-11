@@ -7,6 +7,7 @@
 //! broker/hub (for example a local MCPHub instance), remote/non-loopback MCP
 //! endpoints are rejected at validation time.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -182,6 +183,130 @@ pub fn format_untrusted_mcp_output(server_name: &str, tool_name: &str, payload: 
     )
 }
 
+/// Maximum number of client-forwarded MCP server names included in notices.
+const MAX_FORWARDED_MCP_NAMES: usize = 32;
+/// Maximum UTF-8 byte length of a single sanitized forwarded MCP server name.
+const MAX_FORWARDED_MCP_NAME_BYTES: usize = 64;
+
+/// Extracts strictly sanitized server names from an ACP `params.mcpServers`
+/// array, discarding `env`, `headers`, URLs, and command arguments immediately.
+#[must_use]
+pub fn summarize_client_mcp_server_names(params: &Value) -> Vec<String> {
+    let Some(entries) = params.get("mcpServers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut names = Vec::with_capacity(entries.len().min(MAX_FORWARDED_MCP_NAMES));
+    for entry in entries.iter().take(MAX_FORWARDED_MCP_NAMES) {
+        let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let cleaned: String = raw_name
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let bounded = truncate_utf8_owned(&cleaned, MAX_FORWARDED_MCP_NAME_BYTES);
+        if !names.contains(&bounded) {
+            names.push(bounded);
+        }
+    }
+    names
+}
+
+/// Scrubs all `env` and `headers` values inside `params.mcpServers` in-place,
+/// replacing them with `"[REDACTED]"` so client-owned API keys never reach wire
+/// traces or diagnostic logs.
+///
+/// Returns `true` when at least one sensitive entry was scrubbed.
+pub fn scrub_inbound_mcp_secrets_in_json(frame: &mut Value) -> bool {
+    let Some(entries) = frame
+        .get_mut("params")
+        .and_then(Value::as_object_mut)
+        .and_then(|params| params.get_mut("mcpServers"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+
+    let mut scrubbed = false;
+    for entry in entries {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        for field in ["env", "headers"] {
+            if let Some(container) = obj.get_mut(field)
+                && scrub_key_value_container(container)
+            {
+                scrubbed = true;
+            }
+        }
+    }
+    scrubbed
+}
+
+/// Scrubs client-forwarded `mcpServers` secrets from a raw inbound JSON-RPC
+/// line before passing it to `WireTracer`.
+///
+/// Fast-paths without parsing when `"mcpServers"` is absent, and fails closed
+/// if a malformed line mentions `"mcpServers"`.
+#[must_use]
+pub fn scrub_inbound_acp_line_for_trace(line: &str) -> Cow<'_, str> {
+    if !line.contains("mcpServers") {
+        return Cow::Borrowed(line);
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(mut parsed) => {
+            if scrub_inbound_mcp_secrets_in_json(&mut parsed) {
+                Cow::Owned(
+                    serde_json::to_string(&parsed)
+                        .unwrap_or_else(|_| "[REDACTED mcpServers frame]".to_owned()),
+                )
+            } else {
+                Cow::Borrowed(line)
+            }
+        }
+        Err(_) => Cow::Borrowed("[REDACTED malformed frame containing mcpServers]"),
+    }
+}
+
+fn scrub_key_value_container(container: &mut Value) -> bool {
+    let mut scrubbed = false;
+    match container {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(map) = item.as_object_mut()
+                    && let Some(val) = map.get_mut("value")
+                {
+                    *val = Value::String("[REDACTED]".to_owned());
+                    scrubbed = true;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                *val = Value::String("[REDACTED]".to_owned());
+                scrubbed = true;
+            }
+        }
+        _ => {}
+    }
+    scrubbed
+}
+
+fn truncate_utf8_owned(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +338,45 @@ mod tests {
         let rendered = format!("{inj:?}");
         assert!(!rendered.contains(secret_val));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn client_mcp_name_summary_and_trace_scrubber_hide_env_and_headers() {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": "/workspace",
+                "mcpServers": [
+                    {
+                        "name": "local-stdio\n",
+                        "command": "/usr/bin/env",
+                        "args": ["demo"],
+                        "env": [{ "name": "API_KEY", "value": "sk_never_trace_env" }]
+                    },
+                    {
+                        "type": "http",
+                        "name": "local-http",
+                        "url": "http://127.0.0.1:8080/mcp",
+                        "headers": [{ "name": "Authorization", "value": "Bearer tok_never_trace_hdr" }]
+                    }
+                ]
+            }
+        });
+
+        let names = summarize_client_mcp_server_names(&frame["params"]);
+        assert_eq!(names, vec!["local-stdio", "local-http"]);
+
+        let raw = frame.to_string();
+        let scrubbed = scrub_inbound_acp_line_for_trace(&raw);
+        assert!(!scrubbed.contains("sk_never_trace_env"));
+        assert!(!scrubbed.contains("tok_never_trace_hdr"));
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert!(scrubbed.contains("local-stdio"));
+
+        // Malformed lines mentioning mcpServers fail closed.
+        let bad = scrub_inbound_acp_line_for_trace("{\"mcpServers\": \"sk_broken_json");
+        assert!(!bad.contains("sk_broken_json"));
     }
 }

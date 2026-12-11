@@ -408,6 +408,36 @@ impl McpServerRole {
     }
 }
 
+/// Policy governing how `kat0-nex0` handles `mcpServers` forwarded by an ACP
+/// client during `session/new` or `session/load`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientForwardedMcpPolicy {
+    /// Silently ignore client-forwarded `mcpServers` without starting or
+    /// persisting them.
+    Ignore,
+    /// Ignore client-forwarded `mcpServers` and emit a redacted notice listing
+    /// only their server names and how to configure them in `kat0-nex0.toml`.
+    #[default]
+    Notify,
+    /// Stage eligible local STDIO servers for explicit user consent before
+    /// importing them under `kat0-nex0`'s local MCP manager (never persists
+    /// client `env`/`headers` and never edits editor configuration files).
+    ImportWithConsent,
+}
+
+impl ClientForwardedMcpPolicy {
+    /// Stable configuration and diagnostic tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Notify => "notify",
+            Self::ImportWithConsent => "import-with-consent",
+        }
+    }
+}
+
 /// Centralized local MCP manager configuration.
 ///
 /// MCP servers are completely optional: leaving `servers` empty or setting
@@ -434,6 +464,9 @@ pub struct McpConfig {
     /// Must remain `false` to avoid editing or relying on manual per-agent global configs.
     #[serde(default)]
     pub allow_manual_runtime_config: bool,
+    /// Policy for `mcpServers` forwarded by ACP clients in `session/new` / `session/load`.
+    #[serde(default)]
+    pub client_forwarded: ClientForwardedMcpPolicy,
     /// Local broker listener settings (used when `access_mode = "local-broker"` or
     /// when proxying credentialed local servers).
     #[serde(default)]
@@ -453,6 +486,7 @@ impl Default for McpConfig {
             tool_discovery: default_tool_discovery(),
             access_mode: McpAccessMode::LocalBroker,
             allow_manual_runtime_config: false,
+            client_forwarded: ClientForwardedMcpPolicy::Notify,
             broker: McpBrokerConfig::default(),
             servers: BTreeMap::new(),
         }
@@ -1326,6 +1360,40 @@ announce_unknown_flag = true
 "#,
         );
         assert!(unknown.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_client_forwarded_policy_defaults_to_notify_and_validates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let default_cfg = Nex0Config::default();
+        assert_eq!(
+            default_cfg.mcp.client_forwarded,
+            ClientForwardedMcpPolicy::Notify
+        );
+        assert_eq!(default_cfg.mcp.client_forwarded.as_str(), "notify");
+
+        for (raw, expected) in [
+            ("ignore", ClientForwardedMcpPolicy::Ignore),
+            ("notify", ClientForwardedMcpPolicy::Notify),
+            (
+                "import-with-consent",
+                ClientForwardedMcpPolicy::ImportWithConsent,
+            ),
+        ] {
+            let parsed = Nex0Config::from_toml_str(&format!(
+                "schema_version = 1\n\n[mcp]\nclient_forwarded = \"{raw}\"\n"
+            ))?;
+            assert_eq!(parsed.mcp.client_forwarded, expected);
+            assert_eq!(parsed.mcp.client_forwarded.as_str(), raw);
+        }
+
+        assert!(
+            Nex0Config::from_toml_str(
+                "schema_version = 1\n\n[mcp]\nclient_forwarded = \"auto-import\"\n"
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

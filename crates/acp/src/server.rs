@@ -5,25 +5,28 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
-    Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
-    PromptRequest, PromptResponse, SessionConfigOption, SessionId as AcpSessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionResponse, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    CurrentModeUpdate, Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    PromptCapabilities, PromptRequest, PromptResponse, SessionConfigOption,
+    SessionId as AcpSessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use kat0_nex0_context::{
     HandoffBuilder, HandoffInput, Llmlingua2Compressor, NoopCompressor, count_tokens,
     read_peak_rss_kb,
 };
-use kat0_nex0_core::config::Nex0Config;
+use kat0_nex0_core::capabilities::{ClientIdentity, NegotiatedClientCapabilities, TraceParent};
+use kat0_nex0_core::config::{ClientForwardedMcpPolicy, Nex0Config};
 use kat0_nex0_core::error::CoreError;
+use kat0_nex0_core::mcp::{scrub_inbound_acp_line_for_trace, summarize_client_mcp_server_names};
 use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, NativeSandboxPolicy};
 use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
 use kat0_nex0_core::runtime::{
@@ -95,6 +98,10 @@ struct ServerState {
     mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
     permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
     active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
+    client_capabilities: RwLock<NegotiatedClientCapabilities>,
+    client_identity: RwLock<Option<ClientIdentity>>,
+    initialized: AtomicBool,
+    pending_forwarded_mcp_consent: Mutex<HashMap<SessionId, Vec<String>>>,
     config_path: Option<PathBuf>,
     db_path: Option<PathBuf>,
     next_session_seq: AtomicU64,
@@ -146,6 +153,10 @@ impl AcpServer {
                 mcp_manager: RwLock::new(None),
                 permission_manager: RwLock::new(None),
                 active_turn_attribution: Arc::new(RwLock::new(None)),
+                client_capabilities: RwLock::new(NegotiatedClientCapabilities::default()),
+                client_identity: RwLock::new(None),
+                initialized: AtomicBool::new(false),
+                pending_forwarded_mcp_consent: Mutex::new(HashMap::new()),
                 config_path,
                 db_path,
                 next_session_seq: AtomicU64::new(1),
@@ -279,11 +290,14 @@ impl AcpServer {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Some(trace_line) = self
-                .tracer
-                .format_frame("acp", WireDirection::Inbound, &line)
-            {
-                eprintln!("{trace_line}");
+            if self.tracer.is_enabled() {
+                let scrubbed_line = scrub_inbound_acp_line_for_trace(&line);
+                if let Some(trace_line) =
+                    self.tracer
+                        .format_frame("acp", WireDirection::Inbound, &scrubbed_line)
+                {
+                    eprintln!("{trace_line}");
+                }
             }
 
             let frame = match parse_frame(&line) {
@@ -303,8 +317,14 @@ impl AcpServer {
                             handle_session_prompt(state, tx, id, params).await;
                         });
                     } else {
-                        let response = self.handle_sync_request(&out_tx, id, &method, params).await;
+                        let (response, post_notification) =
+                            self.handle_sync_request(&out_tx, id, &method, params).await;
                         if out_tx.send(response).await.is_err() {
+                            break;
+                        }
+                        if let Some(notif) = post_notification
+                            && out_tx.send(notif).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -312,7 +332,12 @@ impl AcpServer {
                 InboundFrame::Notification { method, params } => {
                     if method == "session/cancel" {
                         self.handle_session_cancel(params).await;
+                    } else if method == "_nex0/workspace/revoke" {
+                        self.handle_workspace_revoke_notification(params).await;
                     } else if method == "nex0/workspace/revoke" {
+                        tracing::warn!(
+                            "deprecated ACP extension notification 'nex0/workspace/revoke' received; use '_nex0/workspace/revoke'"
+                        );
                         self.handle_workspace_revoke_notification(params).await;
                     }
                 }
@@ -345,11 +370,24 @@ impl AcpServer {
         id: Value,
         method: &str,
         params: Value,
-    ) -> Value {
+    ) -> (Value, Option<Value>) {
+        let mut post_notification = None;
         let outcome = match method {
-            "initialize" => self.handle_initialize(),
-            "session/new" => self.handle_session_new(params).await,
-            "session/load" => self.handle_session_load(out_tx, params).await,
+            "initialize" => self.handle_initialize(&params).await,
+            "session/new" => match self.handle_session_new(params).await {
+                Ok((val, post)) => {
+                    post_notification = post;
+                    Ok(val)
+                }
+                Err(err) => Err(err),
+            },
+            "session/load" => match self.handle_session_load(out_tx, params).await {
+                Ok((val, post)) => {
+                    post_notification = post;
+                    Ok(val)
+                }
+                Err(err) => Err(err),
+            },
             "session/set_config_option" => self.handle_set_config_option(out_tx, params).await,
             "session/set_mode" => self.handle_set_mode(out_tx, params).await,
             other => Err(JsonRpcError::new(
@@ -358,16 +396,43 @@ impl AcpServer {
             )),
         };
 
-        match outcome {
+        let response = match outcome {
             Ok(result) => build_response_ok(id, result),
             Err(err) => build_response_err(id, &err),
-        }
+        };
+        (response, post_notification)
     }
 
-    fn handle_initialize(&self) -> Result<Value, JsonRpcError> {
+    async fn handle_initialize(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        let negotiated = NegotiatedClientCapabilities::from_initialize_params(params);
+        let identity = ClientIdentity::from_initialize_params(params);
+        if !self.state.initialized.swap(true, Ordering::SeqCst) {
+            *self.state.client_capabilities.write().await = negotiated;
+            *self.state.client_identity.write().await = identity.clone();
+            tracing::info!(
+                client_name = identity
+                    .as_ref()
+                    .map(|i| i.name.as_str())
+                    .unwrap_or("unknown"),
+                client_version = identity.as_ref().map(|i| i.version.as_str()).unwrap_or(""),
+                fs_read = negotiated.fs_read_text_file,
+                fs_write = negotiated.fs_write_text_file,
+                notices = negotiated.session_notices,
+                compaction = negotiated.session_compaction,
+                auth_terminal = negotiated.auth_terminal,
+                "negotiated ACP client capabilities"
+            );
+        }
+
+        let mut agent_meta = serde_json::Map::new();
+        agent_meta.insert(
+            "nex0".to_owned(),
+            serde_json::json!({ "workspaceRevoke": 1 }),
+        );
         let caps = AgentCapabilities::new()
             .load_session(true)
-            .prompt_capabilities(PromptCapabilities::new().image(true));
+            .prompt_capabilities(PromptCapabilities::new().image(true))
+            .meta(agent_meta);
         let resp = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(Implementation::new("kat0-nex0", env!("CARGO_PKG_VERSION")))
             .agent_capabilities(caps);
@@ -386,8 +451,36 @@ impl AcpServer {
         discovered
     }
 
-    async fn handle_session_new(&self, params: Value) -> Result<Value, JsonRpcError> {
-        let req: NewSessionRequest = serde_json::from_value(params.clone()).map_err(|err| {
+    async fn handle_session_new(
+        &self,
+        params: Value,
+    ) -> Result<(Value, Option<Value>), JsonRpcError> {
+        let traceparent = TraceParent::from_meta_params(&params);
+        let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
+        let initial_opts: Vec<(String, String)> = match params.get("configOptions") {
+            Some(Value::Array(arr)) => {
+                let mut parsed = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let Some(config_id) = entry.get("configId").and_then(Value::as_str) else {
+                        return Err(JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            "configOptions entry missing string 'configId'",
+                        ));
+                    };
+                    let Some(value) = entry.get("value").and_then(Value::as_str) else {
+                        return Err(JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            "configOptions entry missing string 'value'",
+                        ));
+                    };
+                    parsed.push((config_id.to_owned(), value.to_owned()));
+                }
+                parsed
+            }
+            _ => Vec::new(),
+        };
+
+        let req: NewSessionRequest = serde_json::from_value(params).map_err(|err| {
             JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/new: {err}"))
         })?;
 
@@ -397,23 +490,9 @@ impl AcpServer {
             SessionSelection::initial(&catalog, &self.state.config.orchestrator.default_agent);
 
         // Apply optional initial configOptions entries if provided.
-        if let Some(initial_opts) = params.get("configOptions").and_then(Value::as_array) {
-            for entry in initial_opts {
-                let Some(config_id) = entry.get("configId").and_then(Value::as_str) else {
-                    return Err(JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        "configOptions entry missing string 'configId'",
-                    ));
-                };
-                let Some(value) = entry.get("value").and_then(Value::as_str) else {
-                    return Err(JsonRpcError::new(
-                        ERR_INVALID_PARAMS,
-                        "configOptions entry missing string 'value'",
-                    ));
-                };
-                // Per ACP session-options spec: well-formed unknown values are ignored on setup.
-                let _ = selection.apply(&catalog, config_id, value);
-            }
+        for (config_id, value) in &initial_opts {
+            // Per ACP session-options spec: well-formed unknown values are ignored on setup.
+            let _ = selection.apply(&catalog, config_id, value);
         }
 
         let seq = self.state.next_session_seq.fetch_add(1, Ordering::Relaxed);
@@ -421,6 +500,14 @@ impl AcpServer {
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
         let session_id = SessionId::new(format!("nex0-s{seq}-{}-{nonce}", now_epoch_ms()))
             .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+
+        if let Some(ref tp) = traceparent {
+            tracing::debug!(
+                session_id = %session_id,
+                traceparent = %tp,
+                "created ACP session with propagated W3C traceparent"
+            );
+        }
 
         self.state
             .store
@@ -451,19 +538,26 @@ impl AcpServer {
             );
         }
 
+        let post_notif = self
+            .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
+            .await;
+
         let mut resp = NewSessionResponse::new(AcpSessionId::new(session_id.as_str()));
         if !config_options.is_empty() {
             resp = resp.config_options(config_options);
         }
-        serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+        let body = serde_json::to_value(&resp)
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
+        Ok((body, post_notif))
     }
 
     async fn handle_session_load(
         &self,
         out_tx: &mpsc::Sender<Value>,
         params: Value,
-    ) -> Result<Value, JsonRpcError> {
+    ) -> Result<(Value, Option<Value>), JsonRpcError> {
+        let traceparent = TraceParent::from_meta_params(&params);
+        let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
         let req: LoadSessionRequest = serde_json::from_value(params).map_err(|err| {
             JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/load: {err}"))
         })?;
@@ -471,6 +565,13 @@ impl AcpServer {
         let session_id = SessionId::new(req.session_id.0.as_ref())
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let cwd = canonicalize_cwd(&req.cwd)?;
+        if let Some(ref tp) = traceparent {
+            tracing::debug!(
+                session_id = %session_id,
+                traceparent = %tp,
+                "loading ACP session with propagated W3C traceparent"
+            );
+        }
 
         let known_sessions = self
             .state
@@ -554,12 +655,97 @@ impl AcpServer {
             build_config_options(&catalog, &entry.selection)
         };
 
+        let post_notif = self
+            .process_client_forwarded_mcp(&session_id, &forwarded_mcp_names)
+            .await;
+
         let mut resp = LoadSessionResponse::new();
         if !config_options.is_empty() {
             resp = resp.config_options(config_options);
         }
-        serde_json::to_value(&resp)
-            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))
+        let body = serde_json::to_value(&resp)
+            .map_err(|err| JsonRpcError::new(ERR_INTERNAL, format!("serialize error: {err}")))?;
+        Ok((body, post_notif))
+    }
+
+    async fn process_client_forwarded_mcp(
+        &self,
+        session_id: &SessionId,
+        forwarded_names: &[String],
+    ) -> Option<Value> {
+        if forwarded_names.is_empty() {
+            return None;
+        }
+
+        let policy = self.state.config.mcp.client_forwarded;
+        let names_joined = forwarded_names.join(", ");
+        let safe_names = self.state.redactor.read().await.redact(&names_joined);
+
+        match policy {
+            ClientForwardedMcpPolicy::Ignore => None,
+            ClientForwardedMcpPolicy::Notify => {
+                let title = "Client-forwarded MCP servers ignored";
+                let description = format!(
+                    "Ignored client-forwarded MCP server(s): {safe_names}. Configure local MCP servers in ~/.config/kat0-nex0/kat0-nex0.toml under [mcp.servers.*] (or set mcp.client_forwarded = \"import-with-consent\")."
+                );
+                Some(
+                    self.build_ephemeral_notice(session_id, title, &description)
+                        .await,
+                )
+            }
+            ClientForwardedMcpPolicy::ImportWithConsent => {
+                self.state
+                    .pending_forwarded_mcp_consent
+                    .lock()
+                    .await
+                    .insert(session_id.clone(), forwarded_names.to_vec());
+                let title = "Client-forwarded MCP servers require explicit consent";
+                let description = format!(
+                    "Staged client-forwarded MCP server(s) awaiting explicit consent before local import: {safe_names}. Client env/headers are never persisted or logged."
+                );
+                Some(
+                    self.build_ephemeral_notice(session_id, title, &description)
+                        .await,
+                )
+            }
+        }
+    }
+
+    async fn build_ephemeral_notice(
+        &self,
+        session_id: &SessionId,
+        title: &str,
+        description: &str,
+    ) -> Value {
+        let caps = *self.state.client_capabilities.read().await;
+        let safe_title = self.state.redactor.read().await.redact(title);
+        let safe_desc = self.state.redactor.read().await.redact(description);
+
+        if caps.session_notices {
+            build_notification(
+                "session/update",
+                serde_json::json!({
+                    "sessionId": session_id.as_str(),
+                    "update": {
+                        "sessionUpdate": "notice",
+                        "severity": "info",
+                        "title": safe_title,
+                        "description": safe_desc,
+                    }
+                }),
+            )
+        } else {
+            let notif = SessionNotification::new(
+                AcpSessionId::new(session_id.as_str()),
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("[kat0-nex0] {safe_title}: {safe_desc}\n")),
+                ))),
+            );
+            build_notification(
+                "session/update",
+                serde_json::to_value(&notif).unwrap_or_else(|_| serde_json::json!({})),
+            )
+        }
     }
 
     async fn handle_set_config_option(
@@ -717,7 +903,7 @@ impl AcpServer {
         }
 
         // 3. Commit the validated (and runtime-confirmed) selection.
-        let updated_options = {
+        let (updated_options, previous_mode, active_mode) = {
             let mut sessions = self.state.sessions.lock().await;
             let Some(session) = sessions.get_mut(&session_id) else {
                 return Err(JsonRpcError::new(
@@ -740,6 +926,8 @@ impl AcpServer {
                 session.native_sessions.remove(&lost.runtime_id);
                 session.last_announced_model = None;
             }
+            let prev_mode = session.selection.mode.clone();
+            let next_mode = candidate_selection.mode.clone();
             tracing::info!(
                 session_id = %session_id,
                 config_id = %config_id,
@@ -748,7 +936,11 @@ impl AcpServer {
                 "applied ACP session config option"
             );
             session.selection = candidate_selection;
-            build_config_options(&catalog, &session.selection)
+            (
+                build_config_options(&catalog, &session.selection),
+                prev_mode,
+                next_mode,
+            )
         };
 
         // Publish config_option_update notification to keep editor state synchronized.
@@ -760,6 +952,22 @@ impl AcpServer {
             let _ = out_tx
                 .send(build_notification("session/update", notif_val))
                 .await;
+        }
+
+        // Also emit `current_mode_update` when native mode changed (or was explicitly set)
+        // for broad ACP v1 client compatibility.
+        if (config_id == CONFIG_ID_MODE || active_mode != previous_mode)
+            && let Some(mode_id) = active_mode
+        {
+            let mode_notif = SessionNotification::new(
+                AcpSessionId::new(session_id.as_str()),
+                SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode_id)),
+            );
+            if let Ok(mode_val) = serde_json::to_value(&mode_notif) {
+                let _ = out_tx
+                    .send(build_notification("session/update", mode_val))
+                    .await;
+            }
         }
 
         Ok(updated_options)
@@ -865,6 +1073,7 @@ async fn execute_session_prompt(
     out_tx: &mpsc::Sender<Value>,
     params: Value,
 ) -> Result<Value, JsonRpcError> {
+    let traceparent = TraceParent::from_meta_params(&params);
     let req: PromptRequest = serde_json::from_value(params).map_err(|err| {
         JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/prompt: {err}"))
     })?;
@@ -931,6 +1140,7 @@ async fn execute_session_prompt(
         existing_native,
         prompt_text,
         prompt_images,
+        traceparent,
     )
     .await;
 
@@ -959,6 +1169,7 @@ async fn execute_reserved_prompt(
     existing_native: Option<NativeSessionHandle>,
     prompt_text: String,
     prompt_images: Vec<PromptImage>,
+    traceparent: Option<TraceParent>,
 ) -> Result<Value, JsonRpcError> {
     let Some(adapter) = state.registry.adapter(&model.runtime_id) else {
         return Err(JsonRpcError::new(
@@ -970,6 +1181,15 @@ async fn execute_reserved_prompt(
     let turn_seq = state.next_turn_seq.fetch_add(1, Ordering::Relaxed);
     let turn_id = TurnId::new(format!("turn-{turn_seq}"))
         .map_err(|err| JsonRpcError::new(ERR_INTERNAL, err.to_string()))?;
+    if let Some(ref tp) = traceparent {
+        tracing::debug!(
+            session_id = %session_id,
+            turn_id = turn_id.as_str(),
+            runtime = %model.runtime_id,
+            traceparent = %tp,
+            "starting ACP turn with propagated W3C traceparent"
+        );
+    }
 
     // 1. Capture workspace drift snapshot at turn boundary and record WorkspaceDiff on change.
     let active_workspace = capture_and_record_workspace_drift(
@@ -1305,6 +1525,7 @@ async fn execute_reserved_prompt(
         prompt: prompt_text.clone(),
         images: prompt_images.clone(),
         host_mediator: host_mediator.clone(),
+        traceparent: traceparent.clone(),
     };
 
     // 5. Execute turn; only NativeSessionLost triggers conservative single reconstruction.
@@ -1399,6 +1620,7 @@ async fn execute_reserved_prompt(
                 prompt: prompt_text,
                 images: prompt_images,
                 host_mediator,
+                traceparent,
             };
 
             activity = TurnActivityTracker::default();

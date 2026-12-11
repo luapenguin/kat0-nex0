@@ -648,6 +648,7 @@ done
                     prompt: "ping".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(move |ev| {
                     if let TurnEvent::TextDelta(t) = ev {
@@ -709,6 +710,7 @@ done
                     prompt: "ping".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1154,6 +1156,7 @@ done
                     prompt: "run tests".to_owned(),
                     images: Vec::new(),
                     host_mediator: Some(Arc::clone(&mediator)),
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1201,6 +1204,7 @@ done
                     prompt: "edit notes".to_owned(),
                     images: Vec::new(),
                     host_mediator: Some(mediator),
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1332,6 +1336,7 @@ done
                     prompt: "Describe screenshot".to_owned(),
                     images: vec![img.clone()],
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1379,6 +1384,7 @@ done
                     prompt: String::new(),
                     images: vec![img],
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1511,6 +1517,7 @@ done
                     prompt: "active".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(move |ev| {
                     if let Ok(mut g) = seen_clone.lock() {
@@ -1560,6 +1567,7 @@ done
                     prompt: "hang".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1598,6 +1606,7 @@ done
                     prompt: "after-recycle".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1746,6 +1755,7 @@ done
                     prompt: "who are you".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1769,6 +1779,7 @@ done
                     prompt: "now who are you".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1807,6 +1818,7 @@ done
                     prompt: "confirm clamped".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1947,6 +1959,7 @@ done
                     prompt: "first".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -1982,6 +1995,7 @@ done
                     prompt: "second".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -2171,6 +2185,7 @@ done
                     prompt: "check active mode".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -2272,6 +2287,7 @@ done
                     prompt: "check legacy mode".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )
@@ -2417,6 +2433,7 @@ done
                     prompt: "plan refactor".to_owned(),
                     images: Vec::new(),
                     host_mediator: None,
+                    traceparent: None,
                 },
                 Box::new(|_| {}),
             )

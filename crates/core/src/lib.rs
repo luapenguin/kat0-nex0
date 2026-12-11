@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capabilities;
 pub mod config;
 pub mod error;
 pub mod mcp;
@@ -16,3 +17,4 @@ pub mod redaction;
 pub mod runtime;
 pub mod session;
 pub mod traits;
+pub mod unicode;
