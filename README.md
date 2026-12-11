@@ -16,10 +16,10 @@ A session-centric, multi-provider agent orchestrator written in **Rust** (Editio
 
 | Pillar | Responsibility |
 |---|---|
-| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v6`, `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
+| **Shared Session Engine** | Maintains a shared logical session in SQLite WAL + FTS5 (`schema v7`, `porter unicode61`), *append-only* history with per-turn `(runtime_id, model_id)` attribution, session titles and native ACP thread lifecycle (`session/list`, `session/resume`, `session/set_title`, `session/close`, `session/fork`), bounded parent-child subagent tracking (`subagent_update` + `ToolCallContent::Session`), stable `messageId` streaming, conservative per-runtime checkpoints, Git drift snapshots, `payload_blobs` spilling, and delimited incremental handoffs mapped to each agent's native sessions. |
 | **Centralized Local MCP Manager** | Manages zero, one, or many strictly local MCP servers — either **individual local servers** (STDIO or loopback Streamable HTTP) or a **local centralized MCP broker** (such as a local MCPHub instance) — without making MCPHub mandatory, keeping credentials isolated inside `kat0-nex0`, enforcing progressive/direct discovery, and injecting ephemeral endpoints per runtime. |
 | **Context Optimization Engine** | Reduces handoff token overhead via incremental checkpoints, `blake3` deduplication, SQLite FTS5 selective retrieval, `payload_ref` spilling, progressive MCP discovery, and a local 512-token LLMLingua-2 token-classification pipeline with verbatim span shielding (`VerbatimShield`), automatic uncompressed fallback, and disaggregated `token_metrics` strictly separated from runtime-reported usage. |
-| **Workspace Permission Manager** | Authorizes the project directory once (per session or persistent/revocable grant) via ACP `session/request_permission`, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), enforces descriptor-based `cap-std` filesystem confinement and bidirectional Codex/Antigravity approval mediation, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. |
+| **Workspace Permission Manager** | Authorizes each project directory explicitly (including multi-root `additionalDirectories` up to 8 roots with zero implicit inheritance from `cwd` and selective per-root revocation), enforces `child_policy ⊆ parent_policy` for subagents, evaluates immutable declarative `[permissions.rules]` (`deny > confirm > allow` on tokenized `argv`, workspace-relative globs, and `mcp:<server>:<tool>`), enforces descriptor-based `cap-std` filesystem confinement and bidirectional Codex/Antigravity approval mediation, blocks `sudo`, `AF_UNIX` Unix domain sockets, symlink escapes, `..` traversal, and personal credentials by default, and always computes effective permissions as the intersection `kat0-nex0 ∩ runtime ∩ OS ∩ MCP`. |
 
 ## Target runtimes and protocols
 
@@ -47,15 +47,17 @@ The single native binary is produced at `target/release/kat0-nex0` (check releas
 kat0-nex0 doctor
 
 # Start the ACP v1 STDIO server (configured as an External Agent in Zed)
-kat0-nex0 acp
+# Pass --debug-log to opt into 0600 rotating two-hop JSONL traffic traces
+kat0-nex0 acp [--debug-log]
 
 # Inspect configured runtimes and dynamically discovered models
 kat0-nex0 agents status
 kat0-nex0 models list [--refresh]
 
-# Inspect logical sessions, checkpoints, workspace drift, and estimated vs real token metrics
+# Inspect logical sessions, checkpoints, workspace drift, token metrics, and two-hop traces
 kat0-nex0 session list
 kat0-nex0 session show <session_id>
+kat0-nex0 session trace <session_id>
 
 # Manage local MCP servers and workspace-scoped MCP tool grants
 kat0-nex0 mcp list
@@ -102,8 +104,9 @@ Rather than asking the LLM to self-report its identity, `kat0-nex0` verifies mod
 
 - **In the CLI:** `kat0-nex0 session show <session_id>` displays `@ <runtime>/<model>` for every persisted event and token-metric row (falling back to `@ <runtime>` on legacy pre-v5 rows).
 - **Local slash commands (`/nex0-*`, 0 LLM tokens):** `kat0-nex0` advertises `/nex0-status`, `/nex0-recall <query>`, `/nex0-handoff [fresh]`, `/nex0-mcp`, and `/nex0-trust` via ACP `available_commands_update`. These commands execute strictly locally without invoking any LLM, without mutating `session_events`, and without colliding with native runtime slash commands (such as `/plan` or `/compact`).
-- **Native ACP thread lifecycle, inline diffs, and opt-in editor buffer `fs/*`:** `kat0-nex0` advertises `sessionCapabilities.{list, resume, title, close, fork}` with strict workspace-root isolation and opaque cursor pagination (`session/list`), automatic redacted titling + live `session/set_title` updates (`session_info_update`), replay-free `session/resume`, in-memory session cleanup on `session/close` without deleting persisted history, atomic `session/fork` cloning events and `task_state` (sharing `payload_blobs` without cloning `runtime_sessions` or `checkpoints` so forked branches reconstruct clean conservative handoffs across runtimes), stable `messageId` streaming on `agent_message_chunk`, inline `ToolCallContent::Diff` + clickable `ToolCallLocation` updates (validated against the workspace root, secret-redacted, and bounded by `limits.max_tool_output_bytes`), and an opt-in `permissions.fs_backend = "client"` setting (default `"sandbox"`) that delegates authorized workspace reads/writes to the editor's live buffers and Action Log while preserving policy approval and `.git` metadata write protection.
-- **On the wire:** launch with `kat0-nex0 --trace-wire acp` to inspect secret-redacted JSON-RPC exchanges (`session/set_config_option`, `session/set_mode`, `turn/start`, `session/prompt`) directly.
+- **Native ACP thread lifecycle, multi-root workspaces, subagents, inline diffs, and opt-in editor buffer `fs/*`:** `kat0-nex0` advertises `sessionCapabilities.{list, resume, title, close, fork, additionalDirectories}` with strict workspace-root isolation and opaque cursor pagination (`session/list`), automatic redacted titling + live `session/set_title` updates (`session_info_update`), replay-free `session/resume`, in-memory session cleanup on `session/close` without deleting persisted history, atomic `session/fork` cloning events and `task_state` (sharing `payload_blobs` without cloning `runtime_sessions` or `checkpoints` so forked branches reconstruct clean conservative handoffs across runtimes), multi-root `additionalDirectories` (up to 8 roots, zero implicit inheritance from `cwd`, selective hot revocation), bounded subagents (`subagent_update` + `ToolCallContent::Session` when `clientCapabilities.subagents` and `orchestrator.max_parallel_agents > 1`, enforcing `child_policy ⊆ parent_policy` and cascading cancel/close), stable `messageId` streaming on `agent_message_chunk`, inline `ToolCallContent::Diff` + clickable `ToolCallLocation` updates (validated against the workspace root, secret-redacted, and bounded by `limits.max_tool_output_bytes`), and an opt-in `permissions.fs_backend = "client"` setting (default `"sandbox"`) that delegates authorized workspace reads/writes to the editor's live buffers and Action Log while preserving policy approval and `.git` metadata write protection.
+- **On the wire & two-hop debugging:** launch with `kat0-nex0 --trace-wire acp` for live stderr wire traces, or opt in to `kat0-nex0 acp --debug-log` to capture secret-redacted, blob-stripped two-hop traffic (`Client ↔ kat0-nex0 ↔ codex/agy` plus child `stderr`, correlated by `session_id` and W3C `traceparent`) in `0600` rotating JSONL files inspectable via `kat0-nex0 session trace <session_id>`.
+- **ACP Agent Registry distribution:** verifiable native binary registry manifests live under `registry/` ([registry/kat0-nex0/agent.json](registry/kat0-nex0/agent.json), [registry/kat0-nex0/icon.svg](registry/kat0-nex0/icon.svg), and [registry/registry.json](registry/registry.json)), using `distribution.binary` only (zero Node.js or Python) and synchronized with `SHA256SUMS.txt`. Note that the ACP Registry distributes `kat0-nex0` itself — external official CLIs (`codex`, `agy`) must still be installed and authenticated separately (`kat0-nex0 doctor` diagnoses missing prerequisites).
 
 ## Verification
 

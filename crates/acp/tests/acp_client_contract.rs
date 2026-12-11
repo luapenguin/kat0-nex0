@@ -18,14 +18,16 @@ use agent_client_protocol::v1::schema::{
     EmbeddedResourceResource, InitializeRequest, NewSessionRequest, ResourceLink, SessionUpdate,
     TextResourceContents, ToolCallContent, ToolCallLocation,
 };
-use kat0_nex0_acp::AcpServer;
+use kat0_nex0_acp::{AcpServer, TwoHopDebugLog, read_session_trace_records};
 use kat0_nex0_core::config::{
     AgentConfig, ClientForwardedMcpPolicy, FsBackend, Nex0Config, RuntimeType,
 };
 use kat0_nex0_core::error::CoreError;
 use kat0_nex0_core::mcp::scrub_inbound_acp_line_for_trace;
-use kat0_nex0_core::permissions::{CanonicalWorkspaceRoot, PermissionDecision, TrustScope};
-use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTracer};
+use kat0_nex0_core::permissions::{
+    CanonicalWorkspaceRoot, MAX_ADDITIONAL_ROOTS, PermissionDecision, TrustScope,
+};
+use kat0_nex0_core::redaction::{SecretRedactor, WireDirection, WireTraceSink, WireTracer};
 use kat0_nex0_core::runtime::{
     ModeOption, PromptResourceKind, ReasoningOption, RuntimeAdapter, ToolCallEventKind,
     ToolCallEventStatus, ToolDiff, ToolLocation, TurnEvent,
@@ -4270,5 +4272,785 @@ async fn stage5_unstable_v2_feature_negotiates_v2_emits_cursor_update_and_forks_
     );
 
     client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 6 Item 20A: multi-root `additionalDirectories` enforces
+/// `MAX_ADDITIONAL_ROOTS = 8`, forbids implicit trust inheritance from `cwd`,
+/// requires explicit per-root trust, and keeps root A operational when root B
+/// is hot-revoked via `_nex0/workspace/revoke`.
+#[tokio::test]
+async fn stage6_multi_root_additional_directories_isolation_cap_and_selective_revoke()
+-> TestResult<()> {
+    let root_a = TempDir::new()?;
+    let root_b = TempDir::new()?;
+    let canon_a = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(root_a.path())?
+            .to_str()
+            .ok_or("utf8 A")?,
+    )?;
+    let canon_b = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(root_b.path())?
+            .to_str()
+            .ok_or("utf8 B")?,
+    )?;
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    // Only root A is persistently trusted initially; root B is untrusted.
+    store
+        .set_workspace_trust(canon_a.clone(), TrustScope::Persistent, 1_000)
+        .await?;
+
+    let server = build_test_server(
+        Nex0Config::default(),
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    // Reject any lazy workspace trust escalation so untrusted root B fails closed.
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(|method, _params| match method {
+            "session/request_permission" => Ok(json!({
+                "outcome": { "outcome": "selected", "optionId": "reject_once" }
+            })),
+            other => Err((-32601, format!("unexpected request {other}"))),
+        }));
+
+    let init = client.initialize().await?;
+    assert!(
+        init["result"]["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"]
+            .is_object(),
+        "initialize must advertise sessionCapabilities.additionalDirectories"
+    );
+
+    // 1. Exceeding MAX_ADDITIONAL_ROOTS (9 unique directories) fails with ERR_INVALID_PARAMS.
+    let mut overflow_dirs = Vec::new();
+    let mut overflow_paths = Vec::new();
+    for _ in 0..=MAX_ADDITIONAL_ROOTS {
+        let dir = TempDir::new()?;
+        overflow_paths.push(dir.path().to_string_lossy().into_owned());
+        overflow_dirs.push(dir);
+    }
+    let bad_new_id = client
+        .send_request_raw(
+            "session/new",
+            json!({
+                "cwd": canon_a.as_str(),
+                "additionalDirectories": overflow_paths,
+                "mcpServers": []
+            }),
+        )
+        .await?;
+    let (bad_new_resp, _) = client
+        .read_until_response(bad_new_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(bad_new_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+    // 2. Create session with primary root A and additional root B.
+    let new_id = client
+        .send_request_raw(
+            "session/new",
+            json!({
+                "cwd": canon_a.as_str(),
+                "additionalDirectories": [canon_b.as_str()],
+                "mcpServers": []
+            }),
+        )
+        .await?;
+    let (new_resp, _) = client
+        .read_until_response(new_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?; // available_commands_update
+
+    // 3. Writing inside trusted root A succeeds.
+    let file_a = format!("{}/a.txt", canon_a.as_str());
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: file_a.clone(),
+        content: "from A\n".to_owned(),
+    }));
+    let p_a = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write root A"}]
+            }),
+        )
+        .await?;
+    let (r_a, _) = client.read_until_response(p_a, DEFAULT_IO_TIMEOUT).await?;
+    assert_eq!(r_a["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&file_a)?, "from A\n");
+
+    // 4. Writing inside untrusted additional root B fails closed (zero inheritance from A).
+    let file_b = format!("{}/b.txt", canon_b.as_str());
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: file_b.clone(),
+        content: "unauthorized B\n".to_owned(),
+    }));
+    let p_b_denied = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write untrusted root B"}]
+            }),
+        )
+        .await?;
+    let (r_b_denied, _) = client
+        .read_until_response(p_b_denied, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(
+        r_b_denied.get("error").is_some(),
+        "untrusted additional root B must fail closed even when primary A is trusted"
+    );
+    assert!(!std::path::Path::new(&file_b).exists());
+
+    // 5. Explicitly trusting root B independently enables writes in B.
+    store
+        .set_workspace_trust(canon_b.clone(), TrustScope::Persistent, 2_000)
+        .await?;
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: file_b.clone(),
+        content: "authorized B\n".to_owned(),
+    }));
+    let p_b_ok = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write trusted root B"}]
+            }),
+        )
+        .await?;
+    let (r_b_ok, _) = client
+        .read_until_response(p_b_ok, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(r_b_ok["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&file_b)?, "authorized B\n");
+
+    // 6. Hot-revoking root B blocks B immediately while keeping root A operational!
+    client
+        .send_notification(
+            "_nex0/workspace/revoke",
+            json!({ "workspaceRoot": canon_b.as_str() }),
+        )
+        .await?;
+
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: file_b.clone(),
+        content: "after revoke B\n".to_owned(),
+    }));
+    let p_b_revoked = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write revoked root B"}]
+            }),
+        )
+        .await?;
+    let (r_b_revoked, _) = client
+        .read_until_response(p_b_revoked, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(r_b_revoked.get("error").is_some());
+    assert_eq!(std::fs::read_to_string(&file_b)?, "authorized B\n");
+
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: file_a.clone(),
+        content: "still operational A\n".to_owned(),
+    }));
+    let p_a_still = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": "write root A after revoking B"}]
+            }),
+        )
+        .await?;
+    let (r_a_still, _) = client
+        .read_until_response(p_a_still, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(r_a_still["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&file_a)?, "still operational A\n");
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 6 Item 20B: subagents enforce `clientCapabilities.subagents` +
+/// `max_parallel_agents` semaphore cap, emit `subagent_update` +
+/// `ToolCallContent::Session`, intersect `child_policy ⊆ parent_policy`,
+/// persist `sessions.parent_session_id`, and cascade `session/cancel` and
+/// `session/close` from parent to children.
+#[tokio::test]
+async fn stage6_subagents_cap_privilege_intersection_and_cascading_cancel_close() -> TestResult<()>
+{
+    let root_a = TempDir::new()?;
+    let root_b = TempDir::new()?;
+    let root_outside = TempDir::new()?;
+    let canon_a = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(root_a.path())?
+            .to_str()
+            .ok_or("utf8 A")?,
+    )?;
+    let canon_b = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(root_b.path())?
+            .to_str()
+            .ok_or("utf8 B")?,
+    )?;
+    let canon_outside = CanonicalWorkspaceRoot::new(
+        std::fs::canonicalize(root_outside.path())?
+            .to_str()
+            .ok_or("utf8 outside")?,
+    )?;
+
+    // 1. Minimal client without `subagents` capability cannot spawn subagents.
+    {
+        let mut cfg = Nex0Config::default();
+        cfg.orchestrator.max_parallel_agents = 2;
+        let (codex, _agy) = build_multi_runtime_adapters()?;
+        let store = AsyncSqliteStore::open_in_memory().await?;
+        let server = build_test_server(
+            cfg,
+            store,
+            vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+            SecretRedactor::new(),
+            false,
+        )
+        .await?;
+        let mut min_client = FakeAcpClient::connect(server, ClientProfile::MinimalV1);
+        let _ = min_client.initialize().await?;
+        let new_resp = min_client.session_new(root_a.path(), json!([])).await?;
+        let pid = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("missing sid")?
+            .to_owned();
+        let spawn_id = min_client
+            .send_request_raw("_nex0/subagent/spawn", json!({ "parentSessionId": pid }))
+            .await?;
+        let (spawn_resp, _) = min_client
+            .read_until_response(spawn_id, DEFAULT_IO_TIMEOUT)
+            .await?;
+        assert_eq!(spawn_resp["error"]["code"], ERR_INVALID_PARAMS);
+        min_client.close_and_join().await?;
+    }
+
+    // 2. Full client with `max_parallel_agents = 2`.
+    let mut cfg = Nex0Config::default();
+    cfg.orchestrator.max_parallel_agents = 2;
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    // Parent trusts root A only; root B is untrusted!
+    store
+        .set_workspace_trust(canon_a.clone(), TrustScope::Persistent, 1_000)
+        .await?;
+
+    let server = build_test_server(
+        cfg,
+        store.clone(),
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        SecretRedactor::new(),
+        false,
+    )
+    .await?;
+
+    let perm_prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let perm_cb = Arc::clone(&perm_prompts);
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1)
+        .with_server_request_responder(Box::new(move |method, _params| match method {
+            "session/request_permission" => {
+                perm_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({
+                    "outcome": { "outcome": "selected", "optionId": "allow_once" }
+                }))
+            }
+            other => Err((-32601, format!("unexpected request {other}"))),
+        }));
+    let _init = client.initialize().await?;
+
+    let parent_new_id = client
+        .send_request_raw(
+            "session/new",
+            json!({
+                "cwd": canon_a.as_str(),
+                "additionalDirectories": [canon_b.as_str()],
+                "mcpServers": []
+            }),
+        )
+        .await?;
+    let (parent_new_resp, _) = client
+        .read_until_response(parent_new_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let parent_id = parent_new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing parentId")?
+        .to_owned();
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?; // available_commands_update
+
+    // Attempting to spawn a subagent outside parent's roots fails closed.
+    let escape_spawn_id = client
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({
+                "parentSessionId": parent_id,
+                "cwd": canon_outside.as_str()
+            }),
+        )
+        .await?;
+    let (escape_resp, _) = client
+        .read_until_response(escape_spawn_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(escape_resp["error"]["code"], ERR_INVALID_PARAMS);
+
+    // Spawn subagent #1 -> emits `subagent_update` + `ToolCallContent::Session`.
+    let sub1_req = client
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({
+                "parentSessionId": parent_id,
+                "title": "Test investigator",
+                "description": "Checks workspace invariants"
+            }),
+        )
+        .await?;
+    let (sub1_resp, sub1_notifs) = client
+        .read_until_response(sub1_req, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let sub1_id = sub1_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sub1_id")?
+        .to_owned();
+    assert!(
+        sub1_notifs.iter().any(|f| {
+            let upd = &f["params"]["update"];
+            f["params"]["sessionId"] == parent_id
+                && upd["sessionUpdate"] == "subagent_update"
+                && upd["sessionId"] == sub1_id
+                && upd["capabilities"]["cancel"].is_object()
+        }),
+        "expected subagent_update on parent before tool call link, got {sub1_notifs:?}"
+    );
+    assert!(
+        sub1_notifs.iter().any(|f| {
+            let upd = &f["params"]["update"];
+            f["params"]["sessionId"] == parent_id
+                && upd["sessionUpdate"] == "tool_call"
+                && upd["content"][0]["type"] == "session"
+                && upd["content"][0]["sessionId"] == sub1_id
+        }),
+        "expected ToolCallContent::Session on parent, got {sub1_notifs:?}"
+    );
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?; // child available_commands_update
+
+    // Verify SQLite v7 persisted parent -> child relationship.
+    let db_children = store
+        .list_child_sessions(SessionId::new(&parent_id)?)
+        .await?;
+    assert_eq!(db_children, vec![SessionId::new(&sub1_id)?]);
+
+    // Subagent privilege intersection: writing to parent-trusted root A succeeds.
+    let sub_file_a = format!("{}/sub_ok.txt", canon_a.as_str());
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: sub_file_a.clone(),
+        content: "subagent wrote A\n".to_owned(),
+    }));
+    let p_sub_a = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sub1_id,
+                "prompt": [{"type": "text", "text": "sub write A"}]
+            }),
+        )
+        .await?;
+    let (r_sub_a, _) = client
+        .read_until_response(p_sub_a, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(r_sub_a["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&sub_file_a)?, "subagent wrote A\n");
+
+    // Subagent attempting to write to parent-untrusted root B is HARD-DENIED with 0 prompts!
+    let sub_file_b = format!("{}/sub_escalate.txt", canon_b.as_str());
+    codex.set_mediated_fs_action(Some(MockFsAction::Write {
+        path: sub_file_b.clone(),
+        content: "escalated\n".to_owned(),
+    }));
+    let p_sub_b = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sub1_id,
+                "prompt": [{"type": "text", "text": "sub try write untrusted B"}]
+            }),
+        )
+        .await?;
+    let (r_sub_b, _) = client
+        .read_until_response(p_sub_b, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(
+        r_sub_b.get("error").is_some(),
+        "subagent must be denied on root untrusted by parent"
+    );
+    assert_eq!(
+        perm_prompts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "subagent must never escalate to prompt user beyond parent's permissions"
+    );
+    assert!(!std::path::Path::new(&sub_file_b).exists());
+
+    // Concurrency cap: spawn subagent #2 (OK), subagent #3 (rejected by Semaphore(2)).
+    let sub2_req = client
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({ "parentSessionId": parent_id, "title": "Worker 2" }),
+        )
+        .await?;
+    let (sub2_resp, _) = client
+        .read_until_response(sub2_req, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(sub2_resp["result"]["sessionId"].is_string());
+    let _ = client.read_next_frame(DEFAULT_IO_TIMEOUT).await?; // child 2 available_commands_update
+
+    let sub3_req = client
+        .send_request_raw(
+            "_nex0/subagent/spawn",
+            json!({ "parentSessionId": parent_id, "title": "Worker 3 overflow" }),
+        )
+        .await?;
+    let (sub3_resp, _) = client
+        .read_until_response(sub3_req, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(
+        sub3_resp["error"]["code"], ERR_INVALID_PARAMS,
+        "3rd concurrent subagent must be rejected when max_parallel_agents = 2"
+    );
+
+    // Cascading `session/cancel`: block turn on subagent #1, cancel PARENT -> subagent #1 cancels!
+    codex.set_mediated_fs_action(None);
+    codex.set_block_until_released(true);
+    let turn_started = codex.turn_started_notify();
+    let blocked_prompt_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": sub1_id,
+                "prompt": [{"type": "text", "text": "long running subagent turn"}]
+            }),
+        )
+        .await?;
+    tokio::time::timeout(DEFAULT_IO_TIMEOUT, turn_started.notified()).await?;
+
+    client
+        .send_notification("session/cancel", json!({ "sessionId": parent_id }))
+        .await?;
+    codex.release_cancelled_turn();
+    let (blocked_resp, _) = client
+        .read_until_response(blocked_prompt_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(blocked_resp["result"]["stopReason"], "cancelled");
+    assert!(codex.cancel_calls() >= 1);
+
+    // Cascading `session/close` on parent closes both subagents and frees semaphore slots.
+    let close_parent = client
+        .send_request_raw("session/close", json!({ "sessionId": parent_id }))
+        .await?;
+    let (close_resp, _) = client
+        .read_until_response(close_parent, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert!(close_resp.get("result").is_some());
+
+    // Open a probe session -> active_in_memory=1 proves parent + both children were closed.
+    let probe_resp = client.session_new(root_a.path(), json!([])).await?;
+    let probe_id = probe_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing probe")?
+        .to_owned();
+    let st_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": probe_id,
+                "prompt": [{"type": "text", "text": "/nex0-status"}]
+            }),
+        )
+        .await?;
+    let (_, st_notifs) = client
+        .read_until_response(st_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    let st_text: String = st_notifs
+        .iter()
+        .filter_map(|f| {
+            let u = &f["params"]["update"];
+            (u["sessionUpdate"] == "agent_message_chunk")
+                .then(|| u["content"]["text"].as_str())
+                .flatten()
+        })
+        .collect();
+    assert!(
+        st_text.contains("active_in_memory=1"),
+        "expected parent and both subagents evicted on cascading close, got: {st_text}"
+    );
+
+    client.close_and_join().await?;
+    Ok(())
+}
+
+/// Stage 6 Item 21A: opt-in `--debug-log` (`TwoHopDebugLog`) enforces 0700/0600
+/// Unix permissions, bounds the ring buffer under load, rotates JSONL files,
+/// correlates frames by `session_id` + `traceparent`, and leaks zero secrets or
+/// raw base64 image payloads.
+#[tokio::test]
+async fn stage6_two_hop_debug_log_permissions_ring_bound_correlation_and_zero_blob_or_secret_leak()
+-> TestResult<()> {
+    const SECRET_SENTINEL: &str = "sk_debug_log_secret_sentinel_99887766";
+    const MCP_ENV_SENTINEL: &str = "mcp_env_debug_sentinel_55443322";
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    let traces_tmp = TempDir::new()?;
+    let traces_dir = traces_tmp.path().join("traces");
+
+    let mut redactor = SecretRedactor::new();
+    redactor.register(SecretString::from(SECRET_SENTINEL.to_owned()));
+
+    let debug_log = Arc::new(TwoHopDebugLog::open_with_limits(
+        traces_dir.clone(),
+        2048,
+        16,
+        redactor.clone(),
+    )?);
+
+    // Attach sink while stderr `--trace-wire` remains disabled (`enabled = false`).
+    let tracer = WireTracer::new(false, 4096, redactor.clone())?
+        .with_sink(Arc::clone(&debug_log) as Arc<dyn WireTraceSink>);
+
+    let (codex, _agy) = build_multi_runtime_adapters()?;
+    let store = AsyncSqliteStore::open_in_memory().await?;
+    let registry = AgentRegistry::with_adapters(
+        vec![Arc::clone(&codex) as Arc<dyn RuntimeAdapter>],
+        300,
+        Some(store.clone()),
+    );
+    let server = AcpServer::new(Nex0Config::default(), store, registry, redactor, tracer);
+
+    let mut client = FakeAcpClient::connect(server, ClientProfile::FullV1);
+    let _init = client.initialize().await?;
+
+    let workspace = TempDir::new()?;
+    let new_resp = client
+        .session_new(
+            workspace.path(),
+            json!([{
+                "name": "local-secret-mcp",
+                "command": "echo",
+                "args": [],
+                "env": [{ "name": "TOKEN", "value": MCP_ENV_SENTINEL }]
+            }]),
+        )
+        .await?;
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing sessionId")?
+        .to_owned();
+
+    // Send a prompt with traceparent, secret sentinel, and base64 image block.
+    let prompt_id = client
+        .send_request_raw(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "_meta": { "traceparent": TRACEPARENT },
+                "prompt": [
+                    { "type": "text", "text": format!("diagnose auth {SECRET_SENTINEL}") },
+                    { "type": "image", "mimeType": "image/png", "data": PNG_B64 }
+                ]
+            }),
+        )
+        .await?;
+    let (prompt_resp, _) = client
+        .read_until_response(prompt_id, DEFAULT_IO_TIMEOUT)
+        .await?;
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+
+    // Simulate second-hop child frame + stderr carrying the same traceparent + secret.
+    debug_log.record_frame(
+        "acp-child",
+        WireDirection::Outbound,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "native-child-99",
+                "_meta": { "traceparent": TRACEPARENT },
+                "prompt": [{"type": "text", "text": format!("child hop {SECRET_SENTINEL}")}]
+            }
+        })
+        .to_string(),
+    );
+    for idx in 0..30 {
+        debug_log.record_frame(
+            "codex-stderr",
+            WireDirection::Inbound,
+            &format!("stderr noise line #{idx} with {SECRET_SENTINEL}"),
+        );
+    }
+
+    client.close_and_join().await?;
+
+    // 1. Ring buffer stays strictly bounded (`<= 16`).
+    assert!(
+        debug_log.ring_snapshot().len() <= 16,
+        "ring buffer exceeded configured bound"
+    );
+
+    // 2. Unix permissions must be 0700 on dir and 0600 on every trace file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&traces_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "traces dir must be 0700");
+        for entry in std::fs::read_dir(&traces_dir)? {
+            let entry = entry?;
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "every trace file must be 0600");
+        }
+    }
+
+    // 3. Correlated two-hop reader retrieves BOTH frontend ACP and child hop via traceparent.
+    let correlated = read_session_trace_records(&traces_dir, &session_id, 100)?;
+    assert!(
+        correlated
+            .iter()
+            .any(|r| r.channel == "acp" && r.traceparent.as_deref() == Some(TRACEPARENT)),
+        "expected frontend ACP hop correlated by session_id + traceparent"
+    );
+    assert!(
+        correlated
+            .iter()
+            .any(|r| r.channel == "acp-child" && r.traceparent.as_deref() == Some(TRACEPARENT)),
+        "expected second-hop child frame correlated by traceparent"
+    );
+
+    // 4. Zero secret sentinels and zero raw base64 PNG payloads anywhere on disk.
+    let mut all_disk_contents = String::new();
+    for entry in std::fs::read_dir(&traces_dir)? {
+        all_disk_contents.push_str(&std::fs::read_to_string(entry?.path())?);
+    }
+    assert!(
+        !all_disk_contents.contains(SECRET_SENTINEL),
+        "registered secret leaked to debug trace file"
+    );
+    assert!(
+        !all_disk_contents.contains(MCP_ENV_SENTINEL),
+        "client-forwarded MCP env secret leaked to debug trace file"
+    );
+    assert!(
+        !all_disk_contents.contains(PNG_B64),
+        "raw base64 image payload leaked to debug trace file"
+    );
+    assert!(
+        all_disk_contents.contains("\"omitted_payload\":true")
+            && all_disk_contents.contains("\"blake3\""),
+        "expected omitted_payload BLAKE3 marker in debug trace file"
+    );
+
+    Ok(())
+}
+
+/// Stage 6 Item 21B: validates the ACP Agent Registry manifests
+/// (`registry/kat0-nex0/agent.json`, `icon.svg`, `registry/registry.json`)
+/// against the ACP Registry schema and verifies `linux-x86_64` SHA-256
+/// coherence with `SHA256SUMS.txt`.
+#[test]
+fn stage6_acp_registry_manifest_validates_schema_icon_and_sha256_coherence() -> TestResult<()> {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("cannot resolve workspace root")?;
+
+    let agent_raw = std::fs::read_to_string(repo_root.join("registry/kat0-nex0/agent.json"))?;
+    let agent: Value = serde_json::from_str(&agent_raw)?;
+    assert_eq!(agent["id"], "kat0-nex0");
+    assert_eq!(agent["license"], "AGPL-3.0-only");
+    assert!(
+        agent["license_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/LICENSE"))
+    );
+
+    // Must use native binary distribution only (no npx/uvx) across darwin, linux, windows.
+    let dist = agent["distribution"]
+        .as_object()
+        .ok_or("missing distribution object")?;
+    assert!(!dist.contains_key("npx"), "must not depend on Node.js npx");
+    assert!(!dist.contains_key("uvx"), "must not depend on Python uvx");
+    let binary = dist["binary"]
+        .as_object()
+        .ok_or("missing distribution.binary")?;
+    for required_target in [
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "linux-aarch64",
+        "linux-x86_64",
+        "windows-x86_64",
+    ] {
+        let entry = binary
+            .get(required_target)
+            .ok_or(format!("missing binary target {required_target}"))?;
+        assert!(
+            entry["archive"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("https://"))
+        );
+        assert!(entry["cmd"].as_str().is_some_and(|c| !c.is_empty()));
+    }
+
+    // Icon must be a 16x16 monochrome SVG using currentColor.
+    let icon_svg = std::fs::read_to_string(repo_root.join("registry/kat0-nex0/icon.svg"))?;
+    assert!(icon_svg.contains("width=\"16\"") && icon_svg.contains("height=\"16\""));
+    assert!(icon_svg.contains("currentColor"));
+
+    // Aggregated registry.json must conform to version 1.0.0 and carry kat0-nex0.
+    let reg_raw = std::fs::read_to_string(repo_root.join("registry/registry.json"))?;
+    let reg: Value = serde_json::from_str(&reg_raw)?;
+    assert_eq!(reg["version"], "1.0.0");
+    let agents = reg["agents"].as_array().ok_or("missing agents array")?;
+    let reg_agent = agents
+        .iter()
+        .find(|a| a["id"] == "kat0-nex0")
+        .ok_or("kat0-nex0 missing from registry/registry.json")?;
+    assert_eq!(reg_agent["version"], agent["version"]);
+    assert_eq!(
+        reg_agent["distribution"]["binary"]["linux-x86_64"]["sha256"],
+        agent["distribution"]["binary"]["linux-x86_64"]["sha256"]
+    );
+
+    // Coherence with SHA256SUMS.txt.
+    let sums_raw = std::fs::read_to_string(repo_root.join("SHA256SUMS.txt"))?;
+    let expected_sha = sums_raw
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let path = parts.next()?;
+            path.ends_with("kat0-nex0").then_some(hash)
+        })
+        .ok_or("missing kat0-nex0 entry in SHA256SUMS.txt")?;
+    assert_eq!(
+        agent["distribution"]["binary"]["linux-x86_64"]["sha256"].as_str(),
+        Some(expected_sha),
+        "registry linux-x86_64 sha256 must match SHA256SUMS.txt"
+    );
+
     Ok(())
 }

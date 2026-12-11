@@ -419,6 +419,8 @@ impl ChildJsonRpcClient {
             .take_stdout()
             .ok_or_else(|| CoreError::Runtime("child process missing piped stdout".to_owned()))?;
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_tracer = tracer.clone();
+        let stderr_channel = format!("{channel}-stderr");
         let stderr_task = process.take_stderr().map(|mut stderr_pipe| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
@@ -427,6 +429,15 @@ impl ChildJsonRpcClient {
                     match stderr_pipe.read(&mut chunk).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            if stderr_tracer.has_sink() {
+                                let text = String::from_utf8_lossy(&chunk[..n]);
+                                for line in text.lines() {
+                                    let trimmed = line.trim();
+                                    if !trimmed.is_empty() {
+                                        stderr_tracer.record_stderr(&stderr_channel, trimmed);
+                                    }
+                                }
+                            }
                             let mut guard = tail.lock().await;
                             guard.extend_from_slice(&chunk[..n]);
                             if guard.len() > MAX_STDERR_TAIL_BYTES {

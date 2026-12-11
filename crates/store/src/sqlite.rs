@@ -609,6 +609,58 @@ impl SessionStore for SqliteStore {
         Ok(copied_events)
     }
 
+    fn set_session_parent(
+        &self,
+        child_session_id: &SessionId,
+        parent_session_id: &SessionId,
+    ) -> Result<(), CoreError> {
+        if child_session_id == parent_session_id {
+            return Err(CoreError::Storage(
+                "session cannot be its own parent".to_owned(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE sessions SET parent_session_id = ?1 WHERE session_id = ?2",
+                params![parent_session_id.as_str(), child_session_id.as_str()],
+            )
+            .map_err(|err| CoreError::Storage(format!("failed to set session parent: {err}")))?;
+        if updated == 0 {
+            return Err(CoreError::Storage(format!(
+                "child session '{}' does not exist",
+                child_session_id.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    fn list_child_sessions(
+        &self,
+        parent_session_id: &SessionId,
+    ) -> Result<Vec<SessionId>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id
+                 FROM sessions
+                 WHERE parent_session_id = ?1
+                 ORDER BY created_at_ms ASC, session_id ASC",
+            )
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let rows = stmt
+            .query_map(params![parent_session_id.as_str()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let sid = raw.map_err(|err| CoreError::Storage(err.to_string()))?;
+            out.push(SessionId::new(sid)?);
+        }
+        Ok(out)
+    }
+
     fn append_event(&self, event: &NewSessionEvent) -> Result<SessionEvent, CoreError> {
         let conn = self.lock_conn()?;
         let content_hash = ContentHash::from_bytes(event.content.as_bytes());

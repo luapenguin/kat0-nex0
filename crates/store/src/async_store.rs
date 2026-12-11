@@ -66,6 +66,15 @@ enum StoreCommand {
         created_at_ms: i64,
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
+    SetSessionParent {
+        child_session_id: SessionId,
+        parent_session_id: SessionId,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    ListChildSessions {
+        parent_session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<SessionId>, CoreError>>,
+    },
     AppendEvent {
         event: NewSessionEvent,
         reply: oneshot::Sender<Result<SessionEvent, CoreError>>,
@@ -731,6 +740,32 @@ impl AsyncSqliteStore {
         })
         .await
     }
+
+    /// Links `child_session_id` to `parent_session_id` via `sessions.parent_session_id`.
+    pub async fn set_session_parent(
+        &self,
+        child_session_id: SessionId,
+        parent_session_id: SessionId,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| StoreCommand::SetSessionParent {
+            child_session_id,
+            parent_session_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Lists all child subagent sessions registered under `parent_session_id`.
+    pub async fn list_child_sessions(
+        &self,
+        parent_session_id: SessionId,
+    ) -> Result<Vec<SessionId>, CoreError> {
+        self.request(|reply| StoreCommand::ListChildSessions {
+            parent_session_id,
+            reply,
+        })
+        .await
+    }
 }
 
 fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
@@ -749,6 +784,19 @@ fn dispatch_command(store: &SqliteStore, cmd: StoreCommand) {
                 workspace_root.as_ref(),
                 created_at_ms,
             ));
+        }
+        StoreCommand::SetSessionParent {
+            child_session_id,
+            parent_session_id,
+            reply,
+        } => {
+            let _ = reply.send(store.set_session_parent(&child_session_id, &parent_session_id));
+        }
+        StoreCommand::ListChildSessions {
+            parent_session_id,
+            reply,
+        } => {
+            let _ = reply.send(store.list_child_sessions(&parent_session_id));
         }
         StoreCommand::ListSessions { reply } => {
             let _ = reply.send(store.list_sessions());

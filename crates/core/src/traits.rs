@@ -276,6 +276,19 @@ pub trait SessionStore {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<TokenMetricRecord>, CoreError>;
+
+    /// Associates a child subagent session with its parent session in `sessions.parent_session_id`.
+    fn set_session_parent(
+        &self,
+        child_session_id: &SessionId,
+        parent_session_id: &SessionId,
+    ) -> Result<(), CoreError>;
+
+    /// Lists all child subagent sessions registered under `parent_session_id`.
+    fn list_child_sessions(
+        &self,
+        parent_session_id: &SessionId,
+    ) -> Result<Vec<SessionId>, CoreError>;
 }
 
 /// Local prompt compression boundary (for LLMLingua-2 or baseline no-op).

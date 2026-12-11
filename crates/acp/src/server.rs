@@ -74,6 +74,7 @@ use crate::session_lifecycle::{
     handle_session_close, handle_session_fork, handle_session_list, handle_session_resume,
     handle_session_set_title, maybe_auto_title_session,
 };
+use crate::subagents::{SubagentManager, handle_subagent_spawn};
 use crate::terminal_stream::AgentTerminalStreamer;
 use crate::updates::{
     build_ephemeral_notice, emit_compaction_completed, emit_compaction_failed,
@@ -137,6 +138,8 @@ impl TurnLifecycle {
 #[derive(Debug)]
 pub(crate) struct LogicalSessionState {
     pub(crate) cwd: CanonicalWorkspaceRoot,
+    pub(crate) additional_roots: Vec<CanonicalWorkspaceRoot>,
+    pub(crate) parent_session_id: Option<SessionId>,
     pub(crate) selection: SessionSelection,
     pub(crate) native_sessions: HashMap<RuntimeId, NativeSessionHandle>,
     pub(crate) last_announced_model: Option<AnnouncedSessionState>,
@@ -158,6 +161,8 @@ impl LogicalSessionState {
     ) -> Self {
         Self {
             cwd,
+            additional_roots: Vec::new(),
+            parent_session_id: None,
             selection,
             native_sessions: HashMap::new(),
             last_announced_model: None,
@@ -169,6 +174,15 @@ impl LogicalSessionState {
             #[cfg(feature = "acp-unstable-v2")]
             fork_cursors: HashMap::new(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn root_set(&self) -> kat0_nex0_core::permissions::WorkspaceRootSet {
+        kat0_nex0_core::permissions::WorkspaceRootSet::new(
+            self.cwd.clone(),
+            self.additional_roots.clone(),
+        )
+        .unwrap_or_else(|_| kat0_nex0_core::permissions::WorkspaceRootSet::single(self.cwd.clone()))
     }
 }
 
@@ -183,6 +197,7 @@ pub(crate) struct ServerState {
     pub(crate) mcp_manager: RwLock<Option<Arc<LocalMcpManager>>>,
     pub(crate) permission_manager: RwLock<Option<Arc<WorkspacePermissionManager>>>,
     pub(crate) elicitation_broker: RwLock<Option<Arc<ElicitationBroker>>>,
+    pub(crate) subagents: SubagentManager,
     pub(crate) active_turn_attribution: Arc<RwLock<Option<ActiveTurnAttribution>>>,
     pub(crate) client_capabilities: Arc<RwLock<NegotiatedClientCapabilities>>,
     pub(crate) client_identity: RwLock<Option<ClientIdentity>>,
@@ -229,6 +244,7 @@ impl AcpServer {
         config_path: Option<PathBuf>,
         db_path: Option<PathBuf>,
     ) -> Self {
+        let max_parallel_agents = config.orchestrator.max_parallel_agents;
         Self {
             state: Arc::new(ServerState {
                 config,
@@ -240,6 +256,7 @@ impl AcpServer {
                 mcp_manager: RwLock::new(None),
                 permission_manager: RwLock::new(None),
                 elicitation_broker: RwLock::new(None),
+                subagents: SubagentManager::new(max_parallel_agents),
                 active_turn_attribution: Arc::new(RwLock::new(None)),
                 client_capabilities: Arc::new(RwLock::new(NegotiatedClientCapabilities::default())),
                 client_identity: RwLock::new(None),
@@ -399,7 +416,7 @@ impl AcpServer {
             if line.trim().is_empty() {
                 continue;
             }
-            if self.tracer.is_enabled() {
+            if self.tracer.is_enabled() || self.tracer.has_sink() {
                 let scrubbed_line = scrub_inbound_acp_line_for_trace(&line);
                 if let Some(trace_line) =
                     self.tracer
@@ -529,6 +546,16 @@ impl AcpServer {
             "session/set_title" => handle_session_set_title(&self.state, out_tx, params).await,
             "session/set_config_option" => self.handle_set_config_option(out_tx, params).await,
             "session/set_mode" => self.handle_set_mode(out_tx, params).await,
+            "_nex0/subagent/spawn" => {
+                let catalog = self.ensure_catalog().await;
+                match handle_subagent_spawn(&self.state, out_tx, params, catalog).await {
+                    Ok((val, post)) => {
+                        post_notifications = post;
+                        Ok(val)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             other => Err(JsonRpcError::new(
                 ERR_METHOD_NOT_FOUND,
                 format!("unsupported ACP method '{other}'"),
@@ -593,6 +620,7 @@ impl AcpServer {
                     "title": {},
                     "close": {},
                     "fork": {},
+                    "additionalDirectories": {},
                 }),
             );
         }
@@ -725,11 +753,16 @@ impl AcpServer {
             _ => Vec::new(),
         };
 
+        let raw_additional_params = params.get("additionalDirectories").cloned();
         let req: NewSessionRequest = serde_json::from_value(params).map_err(|err| {
             JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/new: {err}"))
         })?;
 
         let cwd = canonicalize_cwd(&req.cwd)?;
+        let root_set = crate::session_lifecycle::parse_additional_directories(
+            &json!({ "additionalDirectories": raw_additional_params }),
+            &cwd,
+        )?;
         if let Some(worktree) = resolve_linked_git_worktree(&cwd) {
             tracing::debug!(
                 worktree = worktree.worktree_root.as_str(),
@@ -781,12 +814,17 @@ impl AcpServer {
             mcp_mgr.bind_session(Some(session_id.clone())).await;
         }
 
+        if let Some(perm_mgr) = self.state.permission_manager.read().await.clone() {
+            perm_mgr
+                .register_session_roots(session_id.clone(), root_set.clone())
+                .await;
+        }
+
         {
             let mut sessions = self.state.sessions.lock().await;
-            sessions.insert(
-                session_id.clone(),
-                LogicalSessionState::new(cwd, selection, false),
-            );
+            let mut session_state = LogicalSessionState::new(cwd, selection, false);
+            session_state.additional_roots = root_set.additional().to_vec();
+            sessions.insert(session_id.clone(), session_state);
         }
 
         let mut post_notifs = vec![build_available_commands_notification(&session_id)];
@@ -814,6 +852,7 @@ impl AcpServer {
     ) -> Result<(Value, Vec<Value>), JsonRpcError> {
         let traceparent = TraceParent::from_meta_params(&params);
         let forwarded_mcp_names = summarize_client_mcp_server_names(&params);
+        let raw_additional_params = params.get("additionalDirectories").cloned();
         let req: LoadSessionRequest = serde_json::from_value(params).map_err(|err| {
             JsonRpcError::new(ERR_INVALID_PARAMS, format!("invalid session/load: {err}"))
         })?;
@@ -821,6 +860,10 @@ impl AcpServer {
         let session_id = SessionId::new(req.session_id.0.as_ref())
             .map_err(|err| JsonRpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let cwd = canonicalize_cwd(&req.cwd)?;
+        let root_set = crate::session_lifecycle::parse_additional_directories(
+            &json!({ "additionalDirectories": raw_additional_params }),
+            &cwd,
+        )?;
         if let Some(worktree) = resolve_linked_git_worktree(&cwd) {
             tracing::debug!(
                 worktree = worktree.worktree_root.as_str(),
@@ -900,6 +943,12 @@ impl AcpServer {
             .and_then(|s| s.title.as_ref())
             .is_some();
 
+        if let Some(perm_mgr) = self.state.permission_manager.read().await.clone() {
+            perm_mgr
+                .register_session_roots(session_id.clone(), root_set.clone())
+                .await;
+        }
+
         let catalog = self.ensure_catalog().await;
         let negotiated_caps = *self.state.client_capabilities.read().await;
         let (config_options, active_model) = {
@@ -916,6 +965,7 @@ impl AcpServer {
                 )
             });
             entry.cwd = cwd;
+            entry.additional_roots = root_set.additional().to_vec();
             for (handle, status) in persisted_runtime_sessions {
                 if status == "active" {
                     entry
@@ -1212,24 +1262,34 @@ impl AcpServer {
             return;
         };
 
-        let active_handle = {
+        // Cascade cancellation to all active descendant subagents as well.
+        let mut target_ids = vec![session_id.clone()];
+        target_ids.extend(self.state.subagents.descendants_of(&session_id).await);
+
+        let active_handles: Vec<(RuntimeId, NativeSessionHandle)> = {
             let mut sessions = self.state.sessions.lock().await;
-            sessions.get_mut(&session_id).and_then(|s| {
-                s.lifecycle.mark_cancelling();
-                s.active_turn
-                    .as_ref()
-                    .map(|t| (t.runtime_id.clone(), t.native_session.clone()))
-            })
+            let mut handles = Vec::new();
+            for sid in &target_ids {
+                if let Some(s) = sessions.get_mut(sid) {
+                    s.lifecycle.mark_cancelling();
+                    if let Some(t) = s.active_turn.as_ref() {
+                        handles.push((t.runtime_id.clone(), t.native_session.clone()));
+                    }
+                }
+            }
+            handles
         };
 
         if let Some(broker) = self.state.elicitation_broker.read().await.clone() {
-            broker.cancel_session_elicitations(&session_id).await;
+            for sid in &target_ids {
+                broker.cancel_session_elicitations(sid).await;
+            }
         }
 
-        if let Some((runtime_id, native_session)) = active_handle
-            && let Some(adapter) = self.state.registry.adapter(&runtime_id)
-        {
-            let _ = adapter.cancel_turn(&native_session).await;
+        for (runtime_id, native_session) in active_handles {
+            if let Some(adapter) = self.state.registry.adapter(&runtime_id) {
+                let _ = adapter.cancel_turn(&native_session).await;
+            }
         }
     }
 
@@ -1272,7 +1332,7 @@ impl AcpServer {
             let mut sids = Vec::new();
             let mut handles = Vec::new();
             for (sid, s) in sessions.iter_mut() {
-                if &s.cwd == root {
+                if &s.cwd == root || s.additional_roots.contains(root) {
                     sids.push(sid.clone());
                     s.lifecycle.mark_cancelling();
                     if let Some(t) = s.active_turn.as_ref() {

@@ -12,15 +12,20 @@
 
 mod commands;
 mod config_options;
+mod debug_log;
 mod elicitation;
 mod fs_bridge;
 mod mcp_bridge;
 mod permissions;
 mod server;
 mod session_lifecycle;
+mod subagents;
 mod terminal_stream;
 #[cfg(feature = "acp-unstable-v2")]
 mod unstable_v2;
 mod updates;
 
+pub use debug_log::{
+    DebugTraceRecord, MAX_RING_BUFFER_ENTRIES, TwoHopDebugLog, read_session_trace_records,
+};
 pub use server::AcpServer;
