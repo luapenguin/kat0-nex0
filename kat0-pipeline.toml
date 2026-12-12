@@ -11,6 +11,17 @@ workers = 2
 fail_fast = true
 default_timeout_ms = 300000
 
+[ci.github.triggers]
+workflow_dispatch = true
+
+[ci.github.triggers.push]
+enabled = false
+
+[ci.github.triggers.pull_request]
+enabled = true
+branches = ["main"]
+types = ["opened", "synchronize", "reopened"]
+
 [jobs.fmt]
 title = "Format check"
 stage = "Quality"
