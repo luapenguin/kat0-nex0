@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  KAT0_VERSION: "0.17.0"
+  KAT0_VERSION: "0.17.2"
   KAT0_REPO: "luapenguin/kat0-pipeline"
   KAT0_WORKFLOW: "kat0-pipeline.toml"
 
