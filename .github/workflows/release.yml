@@ -49,6 +49,34 @@ jobs:
           fi
           printf 'tag=%s\nis_prerelease=%s\n' "${tag}" "${is_prerelease}" >> "${GITHUB_OUTPUT}"
 
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! awk -v heading="## [${TAG#v}]" '
+            /^## / {
+              active = ($0 == heading || index($0, heading " - ") == 1)
+              matches += active
+              next
+            }
+            active {
+              print
+              if (/[[:alnum:]]/) content = 1
+            }
+            END { if (matches != 1 || !content) exit 1 }
+          ' CHANGELOG.md > release-notes.md; then
+            echo "Expected one non-empty CHANGELOG.md section for ${TAG}" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: changelog-notes
+          path: release-notes.md
+          if-no-files-found: error
+
       - name: Install kat0-pipeline (SHA-256 verified)
         shell: bash
         env:
@@ -139,13 +167,10 @@ jobs:
           path: out/
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
+  package-release:
+    name: Verify and collect release assets
     needs: [verify, build]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -175,6 +200,30 @@ jobs:
           done
           sha256sum -- "${assets[@]}" > SHA256SUMS.txt
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, package-release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: changelog-notes
+          path: notes
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-assets
+          path: release-assets
+
       - name: Create GitHub Release
         working-directory: release-assets
         shell: bash
@@ -189,10 +238,11 @@ jobs:
           if [[ "${IS_PRERELEASE}" == true ]]; then
             prerelease_flag=(--prerelease)
           fi
+
+          sha256sum --check SHA256SUMS.txt
           mapfile -t assets < <(cut -c 67- SHA256SUMS.txt)
           gh release create "${TAG}" "${assets[@]}" SHA256SUMS.txt \
             --verify-tag \
             --title "kat0-nex0 ${TAG}" \
-            --generate-notes \
             "${prerelease_flag[@]}" \
-            --notes 'Licensed under `AGPL-3.0-only`. Verify downloaded archives with `sha256sum -c SHA256SUMS.txt --ignore-missing`.'
+            --notes-file ../notes/release-notes.md
