@@ -130,7 +130,7 @@ sed -i \
 git diff -- .github/workflows/kat0-pipeline.yml
 ```
 
-Release binaries and their checksums are uploaded separately through GitHub Releases.
+The [release workflow](.github/workflows/release.yml) publishes when a pushed tag matches the workspace version in `Cargo.toml` (for example, `v0.1.0`). A manual run verifies and packages the selected ref without publishing. The workflow runs `kat0-pipeline` before building locked binaries for Linux and macOS (x86-64 and ARM64) and Windows (x86-64). Every archive includes the binary, `LICENSE`, and `README.md`. Download the archives and `SHA256SUMS.txt` from the same release and run `sha256sum -c SHA256SUMS.txt --ignore-missing` to verify the archives you downloaded.
 
 Real-runtime end-to-end discovery tests (requiring installed and authenticated `codex` / `agy` binaries) are marked `#[ignore]`:
 
