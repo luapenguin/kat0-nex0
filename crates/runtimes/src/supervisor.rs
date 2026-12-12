@@ -73,6 +73,7 @@ pub(crate) enum ProcessRunError {
 #[derive(Debug)]
 pub(crate) struct ManagedProcess {
     child: Child,
+    #[cfg(unix)]
     pgid: Option<u32>,
     reaped: bool,
 }
@@ -160,16 +161,16 @@ impl ManagedProcess {
                 }
             }
         };
-        let pgid = child.id();
         Ok(Self {
+            #[cfg(unix)]
+            pgid: child.id(),
             child,
-            pgid,
             reaped: false,
         })
     }
 
-    /// Returns the OS process/group identifier captured at spawn time.
-    #[cfg(test)]
+    /// Returns the Unix process group identifier captured at spawn time.
+    #[cfg(all(test, unix))]
     #[must_use]
     pub(crate) const fn pgid(&self) -> Option<u32> {
         self.pgid
