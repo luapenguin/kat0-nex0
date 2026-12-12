@@ -394,9 +394,11 @@ mod tests {
     #[tokio::test]
     async fn graceful_shutdown_terminates_process_on_sigterm()
     -> Result<(), Box<dyn std::error::Error>> {
-        let args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        // Use a single process: a shell can leave a descendant awaiting reaping.
+        let args = vec!["30".to_owned()];
         let mut proc_handle =
-            ManagedProcess::spawn("sh", &args, Stdio::null(), Stdio::null(), Stdio::null()).await?;
+            ManagedProcess::spawn("sleep", &args, Stdio::null(), Stdio::null(), Stdio::null())
+                .await?;
         let pgid = proc_handle.pgid().ok_or("expected child pgid")?;
 
         let stage = proc_handle
