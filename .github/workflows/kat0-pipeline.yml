@@ -3,16 +3,20 @@
 name: "kat0-nex0 Verification Pipeline"
 
 on:
-  push:
-    branches: [main, development]
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  KAT0_VERSION: "0.17.0"
+  KAT0_VERSION: "0.17.2"
   KAT0_REPO: "luapenguin/kat0-pipeline"
   KAT0_WORKFLOW: "kat0-pipeline.toml"
 
