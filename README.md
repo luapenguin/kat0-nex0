@@ -119,7 +119,7 @@ kat0-pipeline check --strict-portable kat0-pipeline.toml
 kat0-pipeline exec --history-db .kat0/history.db kat0-pipeline.toml
 ```
 
-The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`) and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.17.2 exporter emits checkout v5. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
+The generated workflow at `.github/workflows/kat0-pipeline.yml` runs the same checks on Linux for pull requests targeting `main` (`opened`, `synchronize`, `reopened`, `ready_for_review`) with `cancel-in-progress` concurrency and manual runs (`workflow_dispatch`). It uploads HTML, JSON, and JUnit reports. The `kat0-pipeline` 0.17.2 exporter emits checkout v5. This repository uses Git SHA-256 and requires [checkout v6.0.3](https://github.com/actions/checkout/releases/tag/v6.0.3) to initialize the checkout correctly. Apply the checkout override after export.
 
 ```bash
 kat0-pipeline export-ci --github --check-portable

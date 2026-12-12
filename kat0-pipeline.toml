@@ -20,7 +20,11 @@ enabled = false
 [ci.github.triggers.pull_request]
 enabled = true
 branches = ["main"]
-types = ["opened", "synchronize", "reopened"]
+types = ["opened", "synchronize", "reopened", "ready_for_review"]
+
+[ci.github.concurrency]
+enabled = true
+cancel_in_progress = true
 
 [jobs.fmt]
 title = "Format check"
